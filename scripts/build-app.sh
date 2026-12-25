@@ -1,0 +1,34 @@
+#!/bin/bash
+set -euo pipefail
+PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$PROJECT_DIR"
+bash "$PROJECT_DIR/scripts/build-core.sh"
+BIN_DIR="$PROJECT_DIR/.build/native"
+xcrun swiftc -swift-version 5 -O -target "$(uname -m)-apple-macosx27.0" \
+  -I "$BIN_DIR" -L "$BIN_DIR" -lPhotoBrowserCore \
+  "$PROJECT_DIR"/Sources/PhotoBrowser/*.swift -o "$BIN_DIR/PhotoBrowser"
+APP_DIR="$PROJECT_DIR/dist/RawGlance.app"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+cp "$BIN_DIR/PhotoBrowser" "$APP_DIR/Contents/MacOS/PhotoBrowser"
+cp "$PROJECT_DIR/Resources/Info.plist" "$APP_DIR/Contents/Info.plist"
+cp "$PROJECT_DIR/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
+
+# 主版本号由 Resources/Info.plist 维护（如 1.0.0），build 号随每次 git 提交自动递进，方便系统与信息面板识别更新。
+BUILD_NUMBER=$(( $(git rev-list --count HEAD 2>/dev/null || echo 0) + 1 ))
+if [ "$BUILD_NUMBER" -gt 0 ]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$APP_DIR/Contents/Info.plist"
+fi
+
+codesign --force --sign - "$APP_DIR"
+# 访达显示的是 .app 这个**目录**的时间戳，而上面的 cp 只改目录里的文件，目录自己的时间戳不动，
+# 所以一直显示的是第一次创建它的那天。这里补一次，让"修改日期"跟着这次编译走。
+touch "$APP_DIR"
+# 让 LaunchServices 重新登记，否则访达/信息面板还会拿旧元数据（实测登记的还是 0.1.0）。
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
+  -f "$APP_DIR" >/dev/null 2>&1 || true
+# 再让 Spotlight 重新导入一次：lsregister 只更新启动服务，访达的"版本/修改日期"读的是 Spotlight
+# 的元数据索引（实测不导入的话，那边一直显示 0.1.0 / 9月13日）。
+mdimport "$APP_DIR" >/dev/null 2>&1 || true
+printf '已生成：%s（版本 %s，build %s）\n' "$APP_DIR" \
+  "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_DIR/Contents/Info.plist")" \
+  "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_DIR/Contents/Info.plist")"

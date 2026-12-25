@@ -1,0 +1,815 @@
+import XCTest
+import AppKit
+import ImageIO
+import AVFoundation
+import UniformTypeIdentifiers
+@testable import PhotoBrowser
+@testable import PhotoBrowserCore
+
+final class RefinementTests: WallTestCase {
+    private func fingerprint(_ image: CGImage) -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: 8 * 8 * 4)
+        bytes.withUnsafeMutableBytes { raw in
+            let context = CGContext(data: raw.baseAddress, width: 8, height: 8,
+                bitsPerComponent: 8, bytesPerRow: 32, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            context.draw(image, in: CGRect(x: 0, y: 0, width: 8, height: 8))
+        }
+        return bytes
+    }
+
+    func testAllEightOrientationsAgreeAcrossQuickThumbnailAndOriginal() throws {
+        let context = CGContext(data: nil, width: 900, height: 600, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        for (i, color) in [NSColor.red, .green, .blue, .yellow].enumerated() {
+            context.setFillColor(color.cgColor)
+            context.fill(CGRect(x: (i % 2) * 450, y: (i / 2) * 300, width: 450, height: 300))
+        }
+        let image = context.makeImage()!
+        for orientation in 1...8 {
+            let url = root.appendingPathComponent("orientation-\(orientation).jpg")
+            let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil)!
+            CGImageDestinationAddImage(destination, image, [
+                kCGImagePropertyOrientation: orientation,
+                kCGImageDestinationEmbedThumbnail: true,
+                kCGImageDestinationLossyCompressionQuality: 1.0
+            ] as CFDictionary)
+            XCTAssertTrue(CGImageDestinationFinalize(destination))
+            // Force the bounded path while keeping a complete, valid JPEG before the padding.
+            let handle = try FileHandle(forWritingTo: url)
+            try handle.seekToEnd(); try handle.write(contentsOf: Data(repeating: 0, count: 300_000)); try handle.close()
+            let original = try PreviewDecoder.decode(url: url, maxPixelSize: 256).image
+            let thumbnail = try ThumbnailDecoder.decode(url: url, maxPixelSize: 256).image
+            XCTAssertEqual(original.width > original.height, orientation <= 4)
+            for candidate in [thumbnail, try ThumbnailDecoder.decodeQuickly(url: url, maxPixelSize: 256)?.image].compactMap({ $0 }) {
+                let difference = zip(fingerprint(original), fingerprint(candidate)).map { abs(Int($0) - Int($1)) }.reduce(0, +) / 256
+                XCTAssertLessThan(difference, 12, "Orientation \(orientation): rotated/mirrored pixels must agree")
+            }
+        }
+    }
+
+    func testNewViewportStartsWhileOldReadsAreBlockedAndPauseStopsDispatch() throws {
+        let gate = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var started = Set<String>()
+        let image = try PreviewDecoder.decode(url: library.appendingPathComponent("Photo1.jpg"), maxPixelSize: 32)
+        let pipeline = ThumbnailPipeline(boundedDecode: { url, _ in
+            lock.lock(); started.insert(url.lastPathComponent); lock.unlock()
+            if url.lastPathComponent != "new.jpg" { gate.wait() }
+            return ThumbnailResult(image: image.image, source: .full, bytesRead: 0)
+        })
+        defer { gate.signal(); gate.signal() }
+        pipeline.reset(files: ["old-a.jpg", "old-b.jpg", "new.jpg"].map { root.appendingPathComponent($0) })
+        pipeline.request(indices: [0, 1])
+        XCTAssertTrue(spin { lock.lock(); defer { lock.unlock() }; return started.count == 2 })
+        pipeline.request(indices: [2])
+        XCTAssertTrue(spin(seconds: 2) { pipeline.preview(at: 2) != nil }, "A new viewport has a reserved worker")
+        XCTAssertNil(pipeline.preview(at: 0))
+        pipeline.setPaused(true)
+        gate.signal(); gate.signal()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertNil(pipeline.preview(at: 0), "Obsolete results cannot publish")
+    }
+
+    func testBackgroundPrefetchYieldsToTheViewportAndKeepsWarming() throws {
+        let folder = root.appendingPathComponent("prefetch", isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        for index in 0..<5 {
+            try writeJPEG(folder.appendingPathComponent("\(index).jpg"), width: 32, height: 32)
+        }
+        let items = try MediaEnumerator.scan(folder).sorted { $0.name < $1.name }
+        let image = try PreviewDecoder.decode(url: items[0].url, maxPixelSize: 32)
+        let gate = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var startedBackgroundRead = false
+        let pipeline = ThumbnailPipeline(maxPixelSize: 32, boundedDecode: { url, _ in
+            if url.lastPathComponent == "1.jpg" {
+                lock.withLock { startedBackgroundRead = true }
+                gate.wait()
+            }
+            return ThumbnailResult(image: image.image, source: .full, bytesRead: 0)
+        })
+        defer { pipeline.setPaused(true); gate.signal() }
+        pipeline.reset(items: items, prefetching: IndexSet(items.indices))
+        pipeline.request(indices: [0], prefetchFrom: 1)
+        XCTAssertTrue(spin { lock.withLock { startedBackgroundRead } })
+        XCTAssertEqual(pipeline.wantedIndicesForTesting, [0])
+
+        pipeline.request(indices: [2], prefetchFrom: 3)
+        XCTAssertTrue(spin(seconds: 2) { pipeline.preview(at: 2) != nil },
+                      "滚到新视口时，前一个预热任务还在等也能加载")
+        XCTAssertTrue(spin(seconds: 2) { pipeline.preview(at: 4) != nil },
+                      "视口就绪后逐张预热到末尾，不需要再滚一次")
+        XCTAssertNil(pipeline.preview(at: 1), "旧视口被替换时，过时的预热任务不能发布")
+    }
+
+    func testNewOriginalDoesNotWaitForObsoleteForegroundDecode() throws {
+        let gate = DispatchSemaphore(value: 0)
+        let image = try PreviewDecoder.decode(url: library.appendingPathComponent("Photo1.jpg"), maxPixelSize: 32)
+        let lock = NSLock(); var began = false
+        let pipeline = PreviewPipeline(decode: { url, _ in
+            if url.lastPathComponent == "0.jpg" {
+                lock.lock(); began = true; lock.unlock(); gate.wait()
+            }
+            return image
+        })
+        defer { gate.signal(); pipeline.suspend() }
+        pipeline.reset(files: (0..<8).map { root.appendingPathComponent("\($0).jpg") })
+        _ = pipeline.select(index: 0, pixels: 64, direction: 1)
+        XCTAssertTrue(spin { lock.lock(); defer { lock.unlock() }; return began })
+        var displayed: Int?
+        pipeline.onReady = { index, _ in displayed = index }
+        _ = pipeline.select(index: 7, pixels: 64, direction: 1)
+        XCTAssertTrue(spin(seconds: 2) { displayed == 7 })
+    }
+
+    func testRefreshKeepsSelectionAndDoesNotInvalidateUnchangedListing() throws {
+        // 目录清单的保鲜期（默认 30 秒）会让"刚写进目录的文件"在紧接着的刷新里还看不到——这是
+        // README 里写明的复用取舍，不是刷新语义的一部分。这条用例测的是刷新本身，所以先把保鲜期
+        // 关掉（就是设置页那个开关的同一个 key），用完恢复。
+        UserDefaults.standard.set(0, forKey: DirectoryIndexCache.freshnessKey)
+        defer { UserDefaults.standard.removeObject(forKey: DirectoryIndexCache.freshnessKey) }
+        let session = BrowserSession()
+        session.load(library); XCTAssertTrue(spin { !session.isLoading })
+        session.select(index: 5)
+        let selected = session.currentURL; let revision = session.listingRevision
+        session.refresh()
+        XCTAssertEqual(session.currentURL, selected)
+        XCTAssertTrue(spin { !session.isLoading })
+        XCTAssertEqual(session.currentURL, selected)
+        XCTAssertEqual(session.listingRevision, revision)
+        let newFile = library.appendingPathComponent("new.jpg")
+        try writeJPEG(newFile)
+        session.refresh(); XCTAssertTrue(spin { !session.isLoading })
+        XCTAssertNotNil(session.index(of: newFile)); XCTAssertEqual(session.currentURL, selected)
+        session.load(root.appendingPathComponent("missing"))
+        XCTAssertTrue(spin { !session.isLoading })
+        XCTAssertNotNil(session.loadError); XCTAssertTrue(session.items.isEmpty)
+    }
+
+    func testResizeAndVideoKeepNormalizedObservationCenter() throws {
+        let canvas = ImageCanvas(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+        let image = try PreviewDecoder.decode(url: library.appendingPathComponent("Photo1.jpg"), maxPixelSize: 512).image
+        canvas.display(image); canvas.setZoom(3); canvas.moveImage(dx: 140, dy: -70)
+        let center = canvas.observationCenter
+        canvas.frame.size = CGSize(width: 1000, height: 750); canvas.layout()
+        XCTAssertEqual(canvas.observationCenter.x, center.x, accuracy: 0.001)
+        XCTAssertEqual(canvas.observationCenter.y, center.y, accuracy: 0.001)
+        let player = AVPlayer()
+        let url = root.appendingPathComponent("test.mov")
+        canvas.displayVideo(player: player, size: CGSize(width: 1920, height: 1080), url: url)
+        canvas.setZoom(2); canvas.moveImage(dx: 100, dy: 80)
+        let frame = canvas.imageFrame
+        player.play(); player.pause()
+        canvas.displayVideo(player: player, size: CGSize(width: 1920, height: 1080), url: url)
+        XCTAssertEqual(canvas.imageFrame, frame)
+        XCTAssertEqual(canvas.zoom, 2)
+    }
+
+    func testCachePublishesFirstFileRetainsGeometryAndAlpha() throws {
+        let context = CGContext(data: nil, width: 40, height: 60, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        context.setFillColor(NSColor.red.cgColor); context.fill(CGRect(x: 10, y: 10, width: 20, height: 40))
+        let image = context.makeImage()!
+        let cache = ThumbnailCache(root: root.appendingPathComponent("cache"))
+        let url = library.appendingPathComponent("Transparent.png")
+        try XCTUnwrap(ThumbnailCache.encode(image)).write(to: url)
+        let stamp = ThumbnailCache.stamp(of: url)
+        cache.store(.init(url: url, pixelSize: 60, image: image, fileSize: stamp.size, modified: stamp.modified,
+                          sourceDimensions: (4000, 6000)))
+        cache.flush()
+        let hit = try XCTUnwrap(cache.image(for: .init(url: url, pixelSize: 60)))
+        XCTAssertEqual(hit.sourceDimensions?.height, 6000)
+        XCTAssertEqual(fingerprint(hit.image)[3], 0, "Transparent border must survive disk roundtrip")
+
+        let jpeg = library.appendingPathComponent("Photo1.jpg")
+        let jpegStamp = ThumbnailCache.stamp(of: jpeg)
+        let jpegKey = ThumbnailCache.Key(url: jpeg, pixelSize: 60, stamp: jpegStamp)
+        cache.store(.init(url: jpeg, pixelSize: 60, image: image,
+                          fileSize: jpegStamp.size, modified: jpegStamp.modified))
+        cache.flush()
+        XCTAssertNil(cache.image(for: jpegKey), "JPEG 来源的旧透明缩略图应视为缓存未命中")
+        let complete = try ThumbnailDecoder.decode(url: jpeg, maxPixelSize: 60).image
+        cache.store(.init(url: jpeg, pixelSize: 60, image: complete,
+                          fileSize: jpegStamp.size, modified: jpegStamp.modified))
+        cache.flush()
+        let repaired = try XCTUnwrap(cache.image(for: jpegKey))
+        XCTAssertEqual(fingerprint(repaired.image)[3], 255)
+    }
+
+    /// 右键菜单的现状：选中项那一套给 README 列出的文件操作，空白处那一套给新建文件夹与粘贴。
+    ///
+    /// 这条用例原名 `testReadOnlyMenusHaveNoSourceMutationCommands`，断言"菜单里不许有写操作"——
+    /// 那是应用还是只读浏览器时的契约。剪切／拷贝／粘贴／删除已经按用户要求自己实现（README
+    /// 「文件操作」一节），旧断言不再成立，于是改成断言现在这套动作一个不少。
+    func testContextMenusOfferTheDocumentedOperations() throws {
+        let browser = BrowserController()
+        browser.session.load(library); XCTAssertTrue(spin { !browser.session.isLoading })
+        let item = try XCTUnwrap(browser.session.current, "目录里应当有选中项")
+        let menu = MediaContextMenu.make(browser: browser, clickedItem: item)
+        let titles = menu.items.map(\.title)
+        for expected in ["打开", "打开方式", "在大图中打开", "剪切", "拷贝", "重新命名…",
+                         "移到废纸篓", "显示简介", "快速查看", "在访达中显示"] {
+            XCTAssertTrue(titles.contains(expected), "选中项的菜单缺少「\(expected)」")
+        }
+        let background = MediaContextMenu.make(browser: browser, clickedItem: nil).items.map(\.title)
+        XCTAssertTrue(background.contains("新建文件夹"), "空白处右键应当能新建文件夹")
+        XCTAssertTrue(background.contains("粘贴项目"), "空白处右键应当能粘贴")
+        XCTAssertTrue(background.contains("显示简介"), "空白处右键应当能查看当前文件夹简介")
+    }
+
+    func testCopyOverridesPendingCutWritesThreePasteboardFormatsAndRespectsExternalClipboard() throws {
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let clipboard = FileClipboard(pasteboard: pasteboard)
+        let first = library.appendingPathComponent("Photo1.jpg").standardizedFileURL
+        let second = library.appendingPathComponent("Photo2.JPEG").standardizedFileURL
+        let external = library.appendingPathComponent("Photo3.jpg").standardizedFileURL
+
+        clipboard.cut([first])
+        XCTAssertEqual(clipboard.pending.urls.map(\.standardizedFileURL), [first])
+        XCTAssertTrue(clipboard.pending.move, "剪切应标记为移动")
+
+        clipboard.copy([second])
+        XCTAssertEqual(clipboard.pending.urls.map(\.standardizedFileURL), [second],
+                       "先剪切再拷贝后，待粘贴项必须更新为刚拷贝的文件")
+        XCTAssertFalse(clipboard.pending.move, "先剪切再拷贝后，粘贴不能再把旧文件移走")
+
+        let item = try XCTUnwrap(pasteboard.pasteboardItems?.first)
+        XCTAssertNotNil(item.string(forType: .fileURL))
+        XCTAssertEqual(pasteboard.propertyList(forType: NSPasteboard.PasteboardType("NSFilenamesPboardType")) as? [String],
+                       [second.path])
+        XCTAssertEqual(item.string(forType: .string), second.path)
+
+        // 模拟外部应用（如访达）随后改写了剪贴板：内部旧记录应当让位给外部新内容。
+        pasteboard.clearContents()
+        pasteboard.writeObjects([external as NSURL])
+        XCTAssertEqual(clipboard.pending.urls.map(\.standardizedFileURL), [external])
+        XCTAssertFalse(clipboard.pending.move)
+
+        clipboard.cut([first])
+        clipboard.clear()
+        XCTAssertTrue(clipboard.isEmpty, "剪切粘贴清空后，不应继续把旧路径留在剪贴板里重复粘贴")
+    }
+    private func makeVideo() throws -> URL {
+        let url = root.appendingPathComponent("video.mp4")
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: 320, AVVideoHeightKey: 180
+        ])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input,
+            sourcePixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32ARGB,
+                                          kCVPixelBufferWidthKey as String: 320, kCVPixelBufferHeightKey as String: 180])
+        writer.add(input); XCTAssertTrue(writer.startWriting()); writer.startSession(atSourceTime: .zero)
+        for frame in 0..<24 {
+            XCTAssertTrue(spin { input.isReadyForMoreMediaData })
+            var buffer: CVPixelBuffer?
+            XCTAssertEqual(CVPixelBufferPoolCreatePixelBuffer(nil, try XCTUnwrap(adaptor.pixelBufferPool), &buffer), kCVReturnSuccess)
+            let pixels = try XCTUnwrap(buffer)
+            CVPixelBufferLockBaseAddress(pixels, [])
+            memset(CVPixelBufferGetBaseAddress(pixels), 128, CVPixelBufferGetDataSize(pixels))
+            CVPixelBufferUnlockBaseAddress(pixels, [])
+            XCTAssertTrue(adaptor.append(pixels, withPresentationTime: CMTime(value: Int64(frame), timescale: 12)))
+        }
+        input.markAsFinished()
+        let done = expectation(description: "video fixture encoded")
+        writer.finishWriting { done.fulfill() }
+        wait(for: [done], timeout: 10)
+        XCTAssertEqual(writer.status, .completed)
+        return url
+    }
+
+    func testVideoStartsPausedAndPlaybackSeekingAndEndKeepTheView() throws {
+        let url = try makeVideo()
+        let session = BrowserSession()
+        let controller = SinglePhotoViewController(session: session)
+        _ = controller.view
+        controller.canvas.frame = CGRect(x: 0, y: 0, width: 800, height: 600)
+        controller.setThumbnailsAllowed(true)
+        session.load(root); XCTAssertTrue(spin { !session.isLoading }); session.select(url)
+        controller.showSelection()
+        XCTAssertTrue(spin { controller.playerForTesting?.currentItem?.status == .readyToPlay })
+        let player = try XCTUnwrap(controller.playerForTesting)
+        XCTAssertEqual(player.rate, 0, "Opening a video must not autoplay")
+        controller.canvas.setZoom(2); controller.canvas.moveImage(dx: 110, dy: 60)
+        let frame = controller.canvas.imageFrame
+        XCTAssertTrue(controller.togglePlayback())
+        XCTAssertTrue(spin { player.currentTime().seconds > 0.1 })
+        XCTAssertTrue(controller.togglePlayback())
+        player.seek(to: CMTime(seconds: 1, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        XCTAssertTrue(spin { player.currentTime().seconds > 0.8 })
+        XCTAssertEqual(controller.canvas.imageFrame, frame)
+        _ = controller.togglePlayback()
+        XCTAssertTrue(spin(seconds: 5) { player.rate == 0 && player.currentTime().seconds > 1.7 })
+        XCTAssertEqual(controller.canvas.imageFrame, frame)
+        _ = controller.togglePlayback()
+        XCTAssertTrue(spin { player.rate > 0 && player.currentTime().seconds < 1 })
+        XCTAssertEqual(controller.canvas.imageFrame, frame)
+        controller.setThumbnailsAllowed(false)
+    }
+
+    func testColdSelectionCannotShowPreviousFileUnderNewName() throws {
+        // 读不出来的文件必须在枚举**之前**就位：目录清单有保鲜期（README 写明这是现有复用策略
+        // 的取舍），刚写进目录的文件可能还不在清单里，那时 `select` 不会选中它，这条用例测的
+        // 就不是"选到一张读不出来的图"了。名字排在照片后面，免得它成了目录里第一张可显示的图。
+        let broken = library.appendingPathComponent("zz-broken.jpg")
+        try Data("not an image".utf8).write(to: broken)
+        let session = BrowserSession()
+        let controller = SinglePhotoViewController(session: session)
+        _ = controller.view
+        session.load(library); XCTAssertTrue(spin { !session.isLoading })
+        controller.showSelection()
+        XCTAssertTrue(spin { controller.canvas.displayedImage != nil })
+        session.select(broken)
+        XCTAssertEqual(session.current?.url, broken, "应当选中那张读不出来的文件")
+        controller.showSelection()
+        XCTAssertNil(controller.canvas.displayedImage, "换到读不出来的文件后不能还显示上一张")
+        XCTAssertNil(controller.canvas.displayedURL)
+    }
+
+    func testDiskCacheLatencySample() throws {
+        let url = try writeJPEG(root.appendingPathComponent("benchmark.jpg"), width: 4000, height: 3000)
+        let stamp = ThumbnailCache.stamp(of: url)
+        let cache = ThumbnailCache(root: root.appendingPathComponent("benchmark-cache"))
+        let preview = try ThumbnailDecoder.decode(url: url, maxPixelSize: 1024)
+        cache.store(.init(url: url, pixelSize: 1024, image: preview.image, fileSize: stamp.size, modified: stamp.modified))
+        cache.flush()
+        let key = ThumbnailCache.Key(url: url, pixelSize: 1024)
+        let done = expectation(description: "cache reads")
+        DispatchQueue.global(qos: .userInitiated).async {
+            var samples: [Double] = []
+            for _ in 0..<100 {
+                let start = ProcessInfo.processInfo.systemUptime
+                XCTAssertNotNil(cache.image(for: key))
+                samples.append((ProcessInfo.processInfo.systemUptime - start) * 1000)
+            }
+            samples.sort()
+            print("CACHE_READ_MS p50=\(samples[49]) p95=\(samples[94]) p99=\(samples[98]) n=100 edge=1024 local=warm")
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 20)
+    }
+
+    /// 构造带真实 TIFF IFD0 + SubIFD1 结构的合成 DNG（支持头部 IFD0 与尾部 IFD0 两种相机/Lightroom 布局）。
+    private func writeSyntheticOrientedDNG(to url: URL, previewJPEG: Data, orientation: UInt16,
+                                           tailIFD: Bool) throws {
+        func u16(_ v: UInt16) -> Data {
+            var le = v.littleEndian
+            return Data(bytes: &le, count: 2)
+        }
+        func u32(_ v: UInt32) -> Data {
+            var le = v.littleEndian
+            return Data(bytes: &le, count: 4)
+        }
+        func entry(tag: UInt16, type: UInt16, count: UInt32, value: Data) -> Data {
+            precondition(value.count == 4)
+            var d = Data()
+            d.append(u16(tag)); d.append(u16(type)); d.append(u32(count)); d.append(value)
+            return d
+        }
+        func buildSubIFD(jpegOffset: UInt32, jpegLength: UInt32) -> Data {
+            var sub = Data()
+            sub.append(u16(4))
+            sub.append(entry(tag: 0x00FE, type: 4, count: 1, value: u32(1))) // NewSubfileType = reduced
+            sub.append(entry(tag: 0x0103, type: 3, count: 1, value: u16(7) + u16(0))) // Compression = JPEG
+            sub.append(entry(tag: 0x0201, type: 4, count: 1, value: u32(jpegOffset)))
+            sub.append(entry(tag: 0x0202, type: 4, count: 1, value: u32(jpegLength)))
+            sub.append(u32(0))
+            return sub
+        }
+        func buildRootIFD(subIFDOffset: UInt32) -> Data {
+            var ifd0 = Data()
+            ifd0.append(u16(5))
+            ifd0.append(entry(tag: 0x0100, type: 4, count: 1, value: u32(6000))) // ImageWidth
+            ifd0.append(entry(tag: 0x0101, type: 4, count: 1, value: u32(4000))) // ImageLength
+            ifd0.append(entry(tag: 0x010F, type: 2, count: 4, value: Data("SNY\0".utf8))) // Make
+            ifd0.append(entry(tag: 0x0112, type: 3, count: 1, value: u16(orientation) + u16(0)))
+            ifd0.append(entry(tag: 0x014A, type: 4, count: 1, value: u32(subIFDOffset))) // SubIFDs
+            ifd0.append(u32(0))
+            return ifd0
+        }
+
+        var blob = Data([0x49, 0x49, 0x2A, 0x00]) // II*\0
+        if !tailIFD {
+            let ifd0Offset: UInt32 = 8
+            let subOffset: UInt32 = ifd0Offset + 66
+            let jpegOffset: UInt32 = 200 * 1024
+            blob.append(u32(ifd0Offset))
+            let ifd0 = buildRootIFD(subIFDOffset: subOffset)
+            let sub = buildSubIFD(jpegOffset: jpegOffset, jpegLength: UInt32(previewJPEG.count))
+            blob.append(ifd0)
+            blob.append(sub)
+            blob.append(Data(repeating: 0x5A, count: Int(jpegOffset) - blob.count))
+            blob.append(previewJPEG)
+            blob.append(Data(repeating: 0x5A, count: 3 * 1024 * 1024))
+        } else {
+            let jpegOffset: UInt32 = 240 * 1024
+            let sensorPadding = 3 * 1024 * 1024
+            let ifd0Offset = UInt32(Int(jpegOffset) + previewJPEG.count + sensorPadding)
+            let subOffset = ifd0Offset + 66
+            blob.append(u32(ifd0Offset))
+            blob.append(Data(repeating: 0x5A, count: Int(jpegOffset) - blob.count))
+            blob.append(previewJPEG)
+            blob.append(Data(repeating: 0x5A, count: sensorPadding))
+            blob.append(buildRootIFD(subIFDOffset: subOffset))
+            blob.append(buildSubIFD(jpegOffset: jpegOffset, jpegLength: UInt32(previewJPEG.count)))
+        }
+        try blob.write(to: url)
+    }
+
+    func testOrientedRawPreviewExtractionChunkCancellationAndDualFormatCollageSample() throws {
+        // 1. 验证头部 IFD0 与尾部 IFD0 两种 RAW 布局都能只读几百 KiB 提取旋转后的竖构图预览。
+        let previewURL = root.appendingPathComponent("raw-embedded-preview.jpg")
+        try writeJPEG(previewURL, width: 900, height: 600, number: 8)
+        let previewData = try Data(contentsOf: previewURL)
+
+        for (name, tail) in [("head-ifd.dng", false), ("tail-ifd.dng", true)] {
+            let dng = root.appendingPathComponent(name)
+            try writeSyntheticOrientedDNG(to: dng, previewJPEG: previewData, orientation: 8, tailIFD: tail)
+            let fileSize = (try fm.attributesOfItem(atPath: dng.path)[.size] as? NSNumber)?.intValue ?? 0
+            XCTAssertGreaterThan(fileSize, 3 * 1024 * 1024)
+
+            let decoded = try ThumbnailDecoder.decode(url: dng, maxPixelSize: 512)
+            XCTAssertLessThan(decoded.bytesRead, 700 * 1024,
+                              "\(name) 应只读取头部与 IFD 窗口，不得读完 3 MiB+ 传感器区（实读 \(decoded.bytesRead) 字节）")
+            XCTAssertGreaterThan(decoded.image.height, decoded.image.width,
+                                 "\(name) 容器方向为 8，提取的内嵌横图必须旋转为竖图")
+            XCTAssertEqual(decoded.sourceDimensions?.width, 4000)
+            XCTAssertEqual(decoded.sourceDimensions?.height, 6000)
+        }
+
+        // 2. 验证 256 KiB 分块读取在收到取消信号时立即中断并抛出 CancellationError。
+        let bigJPG = root.appendingPathComponent("chunk-cancel.jpg")
+        let ctx = try XCTUnwrap(CGContext(data: nil, width: 2400, height: 1800, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        var rng: UInt64 = 0x123456789ABCDEF
+        for y in stride(from: 0, to: 1800, by: 8) {
+            for x in stride(from: 0, to: 2400, by: 8) {
+                rng = rng &* 6364136223846793005 &+ 1
+                let c = CGFloat((rng >> 33) % 256) / 255
+                ctx.setFillColor(CGColor(red: c, green: 1 - c, blue: c * 0.5, alpha: 1))
+                ctx.fill(CGRect(x: x, y: y, width: 8, height: 8))
+            }
+        }
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithURL(bigJPG as CFURL, UTType.jpeg.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, try XCTUnwrap(ctx.makeImage()),
+                                   [kCGImageDestinationLossyCompressionQuality: 0.95] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        let bigSize = (try fm.attributesOfItem(atPath: bigJPG.path)[.size] as? NSNumber)?.intValue ?? 0
+        XCTAssertGreaterThan(bigSize, 600 * 1024)
+
+        var checks = 0
+        XCTAssertThrowsError(
+            try ThumbnailDecoder.decode(url: bigJPG, maxPixelSize: 1024, readBudget: 64 * 1024) {
+                checks += 1
+                return checks <= 2
+            }
+        ) { error in
+            XCTAssertTrue(error is CancellationError, "中途取消必须抛出 CancellationError，实际为 \(error)")
+        }
+
+        // 3. 验证 RAW+JPG 双格式目录做文件夹拼贴采样时优先选用轻量 JPG，不解码重型 RAW。
+        let dualFolder = root.appendingPathComponent("DualFormatShoot", isDirectory: true)
+        try fm.createDirectory(at: dualFolder, withIntermediateDirectories: true)
+        for idx in 1...6 {
+            let name = String(format: "DSC0%04d", idx)
+            try Data(repeating: 0x42, count: 1024).write(to: dualFolder.appendingPathComponent("\(name).DNG"))
+            try writeJPEG(dualFolder.appendingPathComponent("\(name).JPG"), width: 320, height: 240, number: idx)
+        }
+        let candidates = try FolderPreviewProvider.pictures(in: dualFolder)
+        XCTAssertGreaterThanOrEqual(candidates.count, 4)
+        XCTAssertTrue(candidates.allSatisfy { $0.kind == .image },
+                      "双格式目录满 4 张 JPG 时拼贴候选应全部优先选 JPG：\(candidates.map(\.name))")
+
+        // 4. 验证流式枚举在网络卷模式下单遍完成、跳过点文件，并在取消时立刻抛出 CancellationError。
+        let netSim = try MediaEnumerator.scanStreaming(dualFolder, volume: .network)
+        XCTAssertEqual(netSim.count, 12)
+        XCTAssertThrowsError(
+            try MediaEnumerator.scanStreaming(dualFolder, volume: .network, shouldContinue: { false })
+        ) { error in
+            XCTAssertTrue(error is CancellationError)
+        }
+    }
+
+    /// 构造符合 ISO-BMFF (`ftypcrx `) 规范的合成佳能 `.CR3` 文件，支持标准前置 PRVW、mdat 后置 PRVW、
+    /// 纯 Track 1 (`CRAW` + `JPEG`) 兜底轨道，以及缺失 `CMT1` IFD0 的伪造容器。
+    private func writeSyntheticCanonCR3(to url: URL,
+                                        previewJPEG: Data,
+                                        thumbJPEG: Data?,
+                                        orientation: UInt16,
+                                        includeValidCMT1: Bool = true,
+                                        includePRVW: Bool = true,
+                                        previewAfterMdat: Bool = false,
+                                        includeJpgTrackInMdat: Bool = false) throws {
+        func be16(_ v: UInt16) -> Data {
+            var be = v.bigEndian
+            return Data(bytes: &be, count: 2)
+        }
+        func be32(_ v: UInt32) -> Data {
+            var be = v.bigEndian
+            return Data(bytes: &be, count: 4)
+        }
+        func be64(_ v: UInt64) -> Data {
+            var be = v.bigEndian
+            return Data(bytes: &be, count: 8)
+        }
+        func le16(_ v: UInt16) -> Data {
+            var le = v.littleEndian
+            return Data(bytes: &le, count: 2)
+        }
+        func le32(_ v: UInt32) -> Data {
+            var le = v.littleEndian
+            return Data(bytes: &le, count: 4)
+        }
+        func box(_ type: String, _ payload: Data) -> Data {
+            precondition(type.utf8.count == 4)
+            var out = Data()
+            out.append(be32(UInt32(8 + payload.count)))
+            out.append(Data(type.utf8))
+            out.append(payload)
+            return out
+        }
+        func uuidBox(_ uuid: [UInt8], _ payload: Data) -> Data {
+            precondition(uuid.count == 16)
+            var out = Data()
+            out.append(be32(UInt32(24 + payload.count)))
+            out.append(Data("uuid".utf8))
+            out.append(contentsOf: uuid)
+            out.append(payload)
+            return out
+        }
+        func tiffEntry(tag: UInt16, type: UInt16, count: UInt32, value: Data) -> Data {
+            precondition(value.count == 4)
+            var d = Data()
+            d.append(le16(tag)); d.append(le16(type)); d.append(le32(count)); d.append(value)
+            return d
+        }
+
+        // 1. `ftyp` (`crx `)
+        var ftypPayload = Data("crx ".utf8)
+        ftypPayload.append(be32(1))
+        ftypPayload.append(Data("crx isom".utf8))
+        let ftyp = box("ftyp", ftypPayload)
+
+        // 2. `CMT1` (IFD0) & `CMT2` (ExifIFD) inside `moov -> uuid(85c0b687-820f-11e0-8111-f4ce462b6a48)`
+        var canonMoovChildren = box("CNCV", Data("CanonCR3_001".utf8))
+        if includeValidCMT1 {
+            var cmt1 = Data([0x49, 0x49, 0x2A, 0x00]) + le32(8)
+            cmt1.append(le16(4))
+            cmt1.append(tiffEntry(tag: 0x0100, type: 4, count: 1, value: le32(6000)))
+            cmt1.append(tiffEntry(tag: 0x0101, type: 4, count: 1, value: le32(4000)))
+            cmt1.append(tiffEntry(tag: 0x010F, type: 2, count: 4, value: Data("CN\0\0".utf8)))
+            cmt1.append(tiffEntry(tag: 0x0112, type: 3, count: 1, value: le16(orientation) + le16(0)))
+            cmt1.append(le32(0))
+            canonMoovChildren.append(box("CMT1", cmt1))
+
+            var cmt2 = Data([0x49, 0x49, 0x2A, 0x00]) + le32(8)
+            cmt2.append(le16(2))
+            cmt2.append(tiffEntry(tag: 0xA002, type: 4, count: 1, value: le32(6000)))
+            cmt2.append(tiffEntry(tag: 0xA003, type: 4, count: 1, value: le32(4000)))
+            cmt2.append(le32(0))
+            canonMoovChildren.append(box("CMT2", cmt2))
+        }
+        if let thumbJPEG {
+            // `S_THMB` (`>LHHLHH`, 16 bytes): u32(0), width(u16), height(u16), jpegSize(u32), u16(0), u16(0)
+            var thmbPayload = be32(0) + be16(160) + be16(120) + be32(UInt32(thumbJPEG.count)) + be16(0) + be16(0)
+            thmbPayload.append(thumbJPEG)
+            canonMoovChildren.append(box("THMB", thmbPayload))
+        }
+        let canonMoovUUID: [UInt8] = [
+            0x85, 0xC0, 0xB6, 0x87, 0x82, 0x0F, 0x11, 0xE0,
+            0x81, 0x11, 0xF4, 0xCE, 0x46, 0x2B, 0x6A, 0x48
+        ]
+
+        // Optional `uuid(eaf42b5e-1c98-4b88-b9fb-b7dc406e4d16)` carrying `PRVW`
+        let previewUUIDBytes: [UInt8] = [
+            0xEA, 0xF4, 0x2B, 0x5E, 0x1C, 0x98, 0x4B, 0x88,
+            0xB9, 0xFB, 0xB7, 0xDC, 0x40, 0x6E, 0x4D, 0x16
+        ]
+        var previewUUID = Data()
+        if includePRVW {
+            // `S_PRVW` (`>LHHHHL`, 16 bytes): u32(0), u16(1), width(u16), height(u16), u16(1), jpegSize(u32)
+            var prvwPayload = be32(0) + be16(1) + be16(900) + be16(600) + be16(1) + be32(UInt32(previewJPEG.count))
+            prvwPayload.append(previewJPEG)
+            let prvwBox = box("PRVW", prvwPayload)
+            let uuidBody = be32(0) + be32(1) + prvwBox
+            previewUUID = uuidBox(previewUUIDBytes, uuidBody)
+        }
+
+        // Build `trak` #1 (`CRAW` + `JPEG` child atom, `stsz`, `co64`) when testing Track 1 `JpgFromRaw`.
+        func buildMoov(jpgChunkOffset: UInt64) -> Data {
+            var moovChildren = uuidBox(canonMoovUUID, canonMoovChildren)
+            if includeJpgTrackInMdat {
+                // 86-byte VisualSampleEntry header (`CRAW`) + `JPEG` child box (12 bytes).
+                var crawPayload = Data(repeating: 0, count: 78) // 8 (box hdr) + 78 = 86 bytes
+                crawPayload.replaceSubrange(24..<26, with: be16(6000)) // offset 32..34 in entry
+                crawPayload.replaceSubrange(26..<28, with: be16(4000)) // offset 34..36 in entry
+                crawPayload.append(box("JPEG", be32(0)))
+                let crawEntry = box("CRAW", crawPayload)
+                let stsd = box("stsd", be32(0) + be32(1) + crawEntry)
+                let stsz = box("stsz", be32(0) + be32(0) + be32(1) + be32(UInt32(previewJPEG.count)))
+                let co64 = box("co64", be32(0) + be32(1) + be64(jpgChunkOffset))
+                let stbl = box("stbl", stsd + stsz + co64)
+                let minf = box("minf", stbl)
+                let mdia = box("mdia", minf)
+                let trak = box("trak", mdia)
+                moovChildren.append(trak)
+            }
+            return box("moov", moovChildren)
+        }
+
+        // Compute deterministic `mdat` payload start so `co64` points to the exact JPEG byte offset.
+        let dummyMoov = buildMoov(jpgChunkOffset: 0)
+        let beforeMdatCount = ftyp.count + dummyMoov.count + (previewAfterMdat ? 0 : previewUUID.count)
+        let mdatPayloadOffset = UInt64(beforeMdatCount + 8)
+        let moov = buildMoov(jpgChunkOffset: mdatPayloadOffset)
+
+        let sensorPadding = Data(repeating: 0x5A, count: 3_500_000)
+        var mdatPayload = Data()
+        if includeJpgTrackInMdat {
+            mdatPayload.append(previewJPEG)
+        }
+        mdatPayload.append(sensorPadding)
+        let mdat = box("mdat", mdatPayload)
+
+        var file = Data()
+        file.append(ftyp)
+        file.append(moov)
+        if !previewAfterMdat, !previewUUID.isEmpty {
+            file.append(previewUUID)
+        }
+        file.append(mdat)
+        if previewAfterMdat, !previewUUID.isEmpty {
+            file.append(previewUUID)
+        }
+        try file.write(to: url)
+    }
+
+    func testCanonCR3PreviewExtractionSkipsMdatAndVerifiesContainerOrientation() throws {
+        // 构造象限分明的 900×600 横图预览 + 160×120 小缩略图，并用标准旋转参考图校验方向与像素象限。
+        let previewURL = root.appendingPathComponent("cr3-prvw-source.jpg")
+        try writeJPEG(previewURL, width: 900, height: 600, number: 3)
+        let previewBytes = try Data(contentsOf: previewURL)
+
+        let thumbURL = root.appendingPathComponent("cr3-thmb-source.jpg")
+        try writeJPEG(thumbURL, width: 160, height: 120)
+        let thumbBytes = try Data(contentsOf: thumbURL)
+
+        // 生成同样四象限配色的参考旋转图像，用来确认方向 8 (逆时针 90°) 与方向 6 (顺时针 90°) 没有转反。
+        func orientedReference(orientation: Int) throws -> CGImage {
+            let refURL = root.appendingPathComponent("cr3-ref-\(orientation).jpg")
+            let src = try XCTUnwrap(CGImageSourceCreateWithData(previewBytes as CFData, nil))
+            let rawImg = try XCTUnwrap(CGImageSourceCreateImageAtIndex(src, 0, nil))
+            let dest = try XCTUnwrap(CGImageDestinationCreateWithURL(
+                refURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil))
+            CGImageDestinationAddImage(dest, rawImg, [
+                kCGImagePropertyOrientation: orientation,
+                kCGImageDestinationLossyCompressionQuality: 0.98
+            ] as CFDictionary)
+            XCTAssertTrue(CGImageDestinationFinalize(dest))
+            return try PreviewDecoder.decode(url: refURL, maxPixelSize: 256).image
+        }
+
+        let ref8 = try orientedReference(orientation: 8)
+        let ref6 = try orientedReference(orientation: 6)
+
+        // 1. 标准 CR3（PRVW 在 mdat 之前）与后置 PRVW（跳过 3.5 MB mdat 定位尾部 uuid）：
+        for (name, afterMdat) in [("canon-standard.cr3", false), ("canon-trailing-prvw.cr3", true)] {
+            let cr3 = root.appendingPathComponent(name)
+            try writeSyntheticCanonCR3(
+                to: cr3, previewJPEG: previewBytes, thumbJPEG: thumbBytes,
+                orientation: 8, includeValidCMT1: true, includePRVW: true,
+                previewAfterMdat: afterMdat, includeJpgTrackInMdat: false
+            )
+            let size = (try fm.attributesOfItem(atPath: cr3.path)[.size] as? NSNumber)?.intValue ?? 0
+            XCTAssertGreaterThan(size, 3_500_000)
+
+            // 若本机装有 exiftool，独立验证合成的 CR3 容器能被 exiftool 按真实 Canon CR3 识别。
+            if !afterMdat, ExifTool.isAvailable {
+                let meta = try ExifTool.extract(url: cr3)
+                XCTAssertTrue(meta.tags.contains { $0.name == "Orientation" },
+                              "exiftool 应能从合成 CR3 的 CMT1 IFD0 读出 Orientation 标签")
+            }
+
+            let decoded = try ThumbnailDecoder.decode(url: cr3, maxPixelSize: 256)
+            XCTAssertLessThan(decoded.bytesRead, 750 * 1024,
+                              "\(name) 必须跳过 3.5 MB mdat 传感器区（实读 \(decoded.bytesRead) 字节）")
+            XCTAssertGreaterThan(decoded.image.height, decoded.image.width,
+                                 "\(name) CMT1 Orientation=8 必须旋转为竖图")
+            XCTAssertGreaterThanOrEqual(max(decoded.image.width, decoded.image.height), 240,
+                                        "\(name) 必须跳过 160×120 THMB、采用清晰 PRVW 预览")
+            XCTAssertEqual(decoded.sourceDimensions?.width, 4000)
+            XCTAssertEqual(decoded.sourceDimensions?.height, 6000)
+
+            let diff = zip(fingerprint(ref8), fingerprint(decoded.image))
+                .map { abs(Int($0) - Int($1)) }.reduce(0, +) / 256
+            XCTAssertLessThan(diff, 14, "\(name) 旋转方向必须与 EXIF Orientation=8 像素一致（diff=\(diff)）")
+
+            let quick = try XCTUnwrap(try ThumbnailDecoder.decodeQuickly(url: cr3, maxPixelSize: 256))
+            XCTAssertLessThan(quick.bytesRead, 750 * 1024)
+            XCTAssertGreaterThan(quick.image.height, quick.image.width)
+        }
+
+        // 2. 无 PRVW 时，回退提取 moov -> trak #1 (`CRAW` + `JPEG` + `co64`) 在 mdat 头部的 JpgFromRaw 切片：
+        let trackOnlyCR3 = root.appendingPathComponent("canon-track1-fallback.cr3")
+        try writeSyntheticCanonCR3(
+            to: trackOnlyCR3, previewJPEG: previewBytes, thumbJPEG: thumbBytes,
+            orientation: 6, includeValidCMT1: true, includePRVW: false,
+            previewAfterMdat: false, includeJpgTrackInMdat: true
+        )
+        let trackDecoded = try ThumbnailDecoder.decode(url: trackOnlyCR3, maxPixelSize: 256)
+        XCTAssertLessThan(trackDecoded.bytesRead, 750 * 1024,
+                          "Track 1 JpgFromRaw 兜底也只应按 stsz 定点读取 JPEG 切片，不读后续 3.5 MB CRX 数据")
+        XCTAssertGreaterThan(trackDecoded.image.height, trackDecoded.image.width)
+        XCTAssertEqual(trackDecoded.sourceDimensions?.width, 4000)
+        XCTAssertEqual(trackDecoded.sourceDimensions?.height, 6000)
+        let diff6 = zip(fingerprint(ref6), fingerprint(trackDecoded.image))
+            .map { abs(Int($0) - Int($1)) }.reduce(0, +) / 256
+        XCTAssertLessThan(diff6, 14, "Track 1 兜底旋转必须与 Orientation=6 像素一致（diff=\(diff6)）")
+
+        // 3. 缺失有效 CMT1 IFD0 的伪造/损坏 CR3 绝不发布方向未经校验的内嵌像素：
+        let malformedCR3 = root.appendingPathComponent("canon-malformed.cr3")
+        try writeSyntheticCanonCR3(
+            to: malformedCR3, previewJPEG: previewBytes, thumbJPEG: nil,
+            orientation: 8, includeValidCMT1: false, includePRVW: true,
+            previewAfterMdat: false, includeJpgTrackInMdat: false
+        )
+        XCTAssertNil(try ThumbnailDecoder.decodeQuickly(url: malformedCR3, maxPixelSize: 256),
+                     "缺失 CMT1 IFD0 校验的 CR3 不得通过快速通道发布方向不明的预览")
+        XCTAssertThrowsError(try ThumbnailDecoder.decode(url: malformedCR3, maxPixelSize: 256),
+                             "缺失有效传感器与 CMT1 结构的伪造 CR3 必须报错而非静默输出错误方向画面")
+    }
+
+    @MainActor
+    func testFileInfoWindowSummarizesSelectionAndUpdatesDefaultOpenWithWithoutCustomShortcuts() throws {
+        let browser = BrowserController()
+        browser.session.load(library)
+        XCTAssertTrue(spin { !browser.session.isLoading && browser.session.items.count >= 4 })
+
+        // 1. 菜单项校验：不绑定自创快捷键（如 ⌘I）。
+        let menus = AppMenus.make(browser: browser)
+        let fileMenu = try XCTUnwrap(menus.items.first { $0.submenu?.title == "文件" }?.submenu)
+        let infoMenuItem = try XCTUnwrap(fileMenu.items.first { $0.action == #selector(BrowserController.showFileInfo) })
+        XCTAssertEqual(infoMenuItem.title, "显示简介")
+        XCTAssertEqual(infoMenuItem.keyEquivalent, "", "遵循项目规范：显示简介不得添加应用自创快捷键")
+        XCTAssertTrue(browser.validateMenuItem(infoMenuItem))
+
+        let infoController = FileInfoWindowController.shared
+        let originalSetter = infoController.defaultAppSetter
+        defer {
+            infoController.defaultAppSetter = originalSetter
+            infoController.closeForTesting()
+        }
+
+        // 2. 单文件简介：展示精确大小、位置与默认打开方式列表。
+        let firstPhoto = try XCTUnwrap(browser.session.items.first { !$0.isDirectory })
+        browser.session.select(firstPhoto.url)
+        browser.showFileInfo()
+        XCTAssertTrue(infoController.isVisibleForTesting)
+        XCTAssertEqual(infoController.windowTitleForTesting, "\(firstPhoto.name) 简介")
+        XCTAssertFalse(infoController.openWithSectionHiddenForTesting)
+        XCTAssertNotNil(infoController.targetUTTypeForTesting)
+        let fields = Dictionary(uniqueKeysWithValues: infoController.summaryFieldsForTesting)
+        XCTAssertTrue(fields["大小"]?.contains("字节") == true)
+        XCTAssertEqual(fields["位置"], firstPhoto.url.deletingLastPathComponent().path)
+
+        // 3. 选入一个不同的应用后「全部更改…」才激活，确认后走注入的关联写入器并刷新「（默认）」标识（不污染用户真实系统设置）。
+        let fakeApp = URL(fileURLWithPath: "/System/Applications/Preview.app")
+        let alternateApp = URL(fileURLWithPath: "/System/Applications/TextEdit.app")
+        let candidateToPick = infoController.openWithAppURLsForTesting.first?.standardizedFileURL == fakeApp.standardizedFileURL
+            ? alternateApp : fakeApp
+        infoController.selectOrInsertCustomApplication(candidateToPick)
+        XCTAssertTrue(infoController.canChangeAllDefaultAppForTesting, "切换到非当前默认应用后应允许点击「全部更改…」")
+
+        var capturedPair: (URL, String)?
+        infoController.defaultAppSetter = { appURL, utType, completion in
+            capturedPair = (appURL, utType.identifier)
+            completion(nil)
+        }
+        let utType = try XCTUnwrap(infoController.targetUTTypeForTesting)
+        infoController.applyDefaultApplication(candidateToPick, for: utType)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(capturedPair?.0.standardizedFileURL, candidateToPick.standardizedFileURL)
+        XCTAssertEqual(capturedPair?.1, utType.identifier)
+        XCTAssertFalse(infoController.canChangeAllDefaultAppForTesting, "应用新默认关联后按钮应恢复置灰")
+        XCTAssertTrue(infoController.openWithTitlesForTesting.first?.contains("（默认）") == true)
+        XCTAssertTrue(infoController.feedbackTextForTesting.contains("默认"))
+
+        // 4. 多选同格式文件：0ms 汇总总字节数并保留该格式的打开方式设置；混选文件夹时隐藏打开方式。
+        browser.session.setSelection(IndexSet([0, 1, 2]))
+        browser.showFileInfo()
+        XCTAssertEqual(infoController.windowTitleForTesting, "3 个项目 简介")
+        let multiFields = Dictionary(uniqueKeysWithValues: infoController.summaryFieldsForTesting)
+        XCTAssertTrue(multiFields["总大小"]?.contains("字节") == true)
+
+        // 5. 当前文件夹简介：隐藏打开方式，0ms 统计当前层清单大小。
+        browser.showCurrentFolderInfo()
+        XCTAssertTrue(infoController.openWithSectionHiddenForTesting)
+        let folderFields = Dictionary(uniqueKeysWithValues: infoController.summaryFieldsForTesting)
+        XCTAssertEqual(folderFields["种类"], "文件夹")
+        XCTAssertTrue(folderFields["大小"]?.contains("当前层") == true)
+    }
+
+}

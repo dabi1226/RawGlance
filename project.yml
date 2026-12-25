@@ -1,0 +1,112 @@
+name: PhotoBrowser
+
+options:
+  bundleIdPrefix: io.github.dabi1226
+  deploymentTarget:
+    macOS: "27.0"
+  createIntermediateGroups: true
+  groupSortPosition: top
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MACOSX_DEPLOYMENT_TARGET: "27.0"
+    # Local-only tool: ad-hoc signing is enough, no team or profile needed.
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "-"
+    CODE_SIGNING_REQUIRED: "YES"
+    CODE_SIGNING_ALLOWED: "YES"
+    DEVELOPMENT_TEAM: ""
+    ENABLE_HARDENED_RUNTIME: "NO"
+    ALWAYS_SEARCH_USER_PATHS: "NO"
+    CLANG_ENABLE_OBJC_ARC: "YES"
+    SWIFT_STRICT_CONCURRENCY: minimal
+    # The XCTest bundle imports both modules with @testable.
+    ENABLE_TESTABILITY: "YES"
+
+targets:
+  PhotoBrowserCore:
+    type: library.static
+    platform: macOS
+    sources:
+      - path: Sources/PhotoBrowserCore
+    settings:
+      base:
+        PRODUCT_NAME: PhotoBrowserCore
+        DEFINES_MODULE: "YES"
+        SKIP_INSTALL: "YES"
+
+  PhotoBrowser:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources/PhotoBrowser
+      - path: Resources/Assets.xcassets
+        buildPhase: resources
+    dependencies:
+      - target: PhotoBrowserCore
+    info:
+      path: Resources/Info.plist
+      properties:
+        CFBundleName: RawGlance
+        CFBundleDisplayName: RawGlance
+        CFBundleExecutable: PhotoBrowser
+        CFBundleIconFile: AppIcon
+        CFBundleIdentifier: io.github.dabi1226.RawGlance
+        CFBundlePackageType: APPL
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "1"
+        CFBundleDevelopmentRegion: zh_CN
+        LSMinimumSystemVersion: "27.0"
+        NSHighResolutionCapable: true
+        NSPrincipalClass: NSApplication
+        NSHumanReadableCopyright: Copyright © 2026 dabi1226 (GPL-3.0)
+    settings:
+      base:
+        PRODUCT_NAME: PhotoBrowser
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.dabi1226.RawGlance
+        ENABLE_TESTABILITY: "YES"
+        COMBINE_HIDPI_IMAGES: "YES"
+
+  PhotoBrowserTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/PhotoBrowserTests
+    dependencies:
+      - target: PhotoBrowser
+      # Built before the tests so the module exists, but deliberately NOT linked: this bundle is
+      # loaded into the app, which already contains the core. Linking the static library twice
+      # registered every core class twice and crashed the test process.
+      - target: PhotoBrowserCore
+        link: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.dabi1226.RawGlanceTests
+        GENERATE_INFOPLIST_FILE: "YES"
+        SWIFT_INCLUDE_PATHS: "$(BUILT_PRODUCTS_DIR)"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/PhotoBrowser.app/Contents/MacOS/PhotoBrowser"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+
+schemes:
+  PhotoBrowser:
+    build:
+      targets:
+        PhotoBrowser: all
+        PhotoBrowserTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      gatherCoverageData: false
+      # The app decodes, enumerates and reads metadata on `.utility` queues while the main thread
+      # waits for the answer — that is the design, and it is what keeps the UI responsive. Under
+      # macOS 27's default the library turns that priority inversion into a warning that XCTest's
+      # checked test scope escalates into a process abort, which killed the whole run and blamed
+      # whichever test happened to be running (`testExifToolExtraction`, 3 runs in a row).
+      environmentVariables:
+        SWIFT_DETERMINISTIC_HASHING: "1"
+      targets:
+        - PhotoBrowserTests
+    profile:
+      config: Release

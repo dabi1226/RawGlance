@@ -1,0 +1,9 @@
+.build/
+.swiftpm/
+dist/
+.DS_Store
+**/.DS_Store
+work/
+
+# Xcode 用户数据（每台机器不同，不进仓库）
+**/xcuserdata/
