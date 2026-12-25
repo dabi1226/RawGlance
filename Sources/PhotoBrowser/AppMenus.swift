@@ -120,6 +120,16 @@ enum AppMenus {
         usage.isEnabled = false
         exifItem.submenu = exifMenu
         menu.addItem(exifItem)
+
+        let windowItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        windowMenu.addItem(.separator())
+        add(windowMenu, "显示主窗口", #selector(BrowserController.showMainWindowAction), "", browser)
+        windowItem.submenu = windowMenu
+        menu.addItem(windowItem)
+        NSApp.windowsMenu = windowMenu
         return menu
     }
 

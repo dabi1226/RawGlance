@@ -742,13 +742,18 @@ enum RawPreviewExtractor {
                 allIFDs.append(parsed)
             }
         }
-        if rootIFD.nextIFD >= 8, rootIFD.nextIFD < fileSize {
-            if let parsed = try parseIFDBlock(
-                at: rootIFD.nextIFD, limitSize: fileSize, littleEndian: littleEndian,
+        var nextIFDOffset = rootIFD.nextIFD
+        var visitedIFDs: Set<Int> = [ifd0Offset]
+        var chainSteps = 0
+        while nextIFDOffset >= 8, nextIFDOffset < fileSize, chainSteps < 4,
+              visitedIFDs.insert(nextIFDOffset).inserted {
+            chainSteps += 1
+            guard let parsed = try parseIFDBlock(
+                at: nextIFDOffset, limitSize: fileSize, littleEndian: littleEndian,
                 isRoot: false, readBytes: readBytes
-            ) {
-                allIFDs.append(parsed)
-            }
+            ) else { break }
+            allIFDs.append(parsed)
+            nextIFDOffset = parsed.nextIFD
         }
 
         let orientation: Int = {
@@ -1306,8 +1311,13 @@ enum RawPreviewExtractor {
                       kCGImageSourceCreateThumbnailWithTransform: false,
                       kCGImageSourceThumbnailMaxPixelSize: max(1, maxPixelSize),
                       kCGImageSourceShouldCacheImmediately: true
-                  ] as CFDictionary),
-                  !ThumbnailDecoder.isPartlyBlack(unrotated) else { continue }
+                  ] as CFDictionary) else { continue }
+            let isCompleteJPEG = jpegData.count == candidate.length
+                && jpegData.count >= 2
+                && jpegData[jpegData.endIndex - 2] == 0xFF
+                && jpegData[jpegData.endIndex - 1] == 0xD9
+                && CGImageSourceGetStatus(source) == .statusComplete
+            guard isCompleteJPEG || !ThumbnailDecoder.isPartlyBlack(unrotated) else { continue }
 
             let effectiveOrientation: Int
             if sensorWidth > 0, sensorHeight > 0, sensorWidth != sensorHeight, unrotated.width != unrotated.height {

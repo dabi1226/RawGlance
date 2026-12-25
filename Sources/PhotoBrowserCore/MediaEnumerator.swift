@@ -141,6 +141,8 @@ public enum MediaEnumerator {
 
     /// 256 KiB is enough for ~500 average entries and keeps the buffer cache-friendly.
     private static let bufferSize = 256 * 1024
+    /// 32 KiB (~300 entries) is plenty for folder-collage head sampling without 256 KiB per-folder allocations.
+    private static let sampleBufferSize = 32 * 1024
 
     /// Size of the object-tag field inside a returned entry.
     ///
@@ -240,8 +242,11 @@ public enum MediaEnumerator {
     ///   稳定（同一目录每次同样的四张），不要求穷举，所以这个偏差是划算的。
     /// * 默认不查隐藏位：查隐藏位要再开一次目录、把整个目录重读一遍（`filterHidden`），
     ///   那就把早停省下来的时间全花回去了。点开头的文件在解析阶段已经被丢掉。
-    public static func sample(_ directory: URL, count: Int, skippingHidden: Bool = true) throws -> [MediaItem] {
+    public static func sample(_ directory: URL, count: Int,
+                              skippingHidden: Bool = true,
+                              shouldContinue: () -> Bool = { true }) throws -> [MediaItem] {
         guard count > 0 else { return [] }
+        guard shouldContinue() else { throw CancellationError() }
         let fd = open(directory.path, O_RDONLY | O_DIRECTORY, 0)
         guard fd >= 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [
@@ -251,13 +256,14 @@ public enum MediaEnumerator {
         defer { close(fd) }
 
         var attrs = makeAttrList()
-        let buffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 8)
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: sampleBufferSize, alignment: 8)
         defer { buffer.deallocate() }
         var found: [MediaItem] = []
         found.reserveCapacity(count)
 
         while found.count < count {
-            let batch = getattrlistbulk(fd, &attrs, buffer, bufferSize, 0)
+            guard shouldContinue() else { throw CancellationError() }
+            let batch = getattrlistbulk(fd, &attrs, buffer, sampleBufferSize, 0)
             if batch == 0 { break }
             if batch < 0 {
                 // 批量枚举不被支持的网络文件系统：退回 Foundation，仍然只取前 count 个。

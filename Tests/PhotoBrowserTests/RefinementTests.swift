@@ -812,4 +812,78 @@ final class RefinementTests: WallTestCase {
         XCTAssertTrue(folderFields["大小"]?.contains("当前层") == true)
     }
 
+    @MainActor
+    func testNightRawPreviewFolderSampleCacheUnifiedGlassAndUserPreferences() throws {
+        // 1. 夜景/深色背景 RAW（内嵌完整 FF D9 JPEG 中 >80% 像素为深黑夜空）不得被误判为截断黑帧而回退整文件解码。
+        let nightCtx = try XCTUnwrap(CGContext(
+            data: nil, width: 960, height: 640, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        nightCtx.setFillColor(NSColor(calibratedRed: 0.01, green: 0.01, blue: 0.015, alpha: 1).cgColor)
+        nightCtx.fill(CGRect(x: 0, y: 0, width: 960, height: 640))
+        nightCtx.setFillColor(NSColor.white.cgColor)
+        nightCtx.fill(CGRect(x: 420, y: 280, width: 80, height: 80))
+        let nightImage = try XCTUnwrap(nightCtx.makeImage())
+        let nightJPEGData = NSMutableData()
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithData(nightJPEGData, "public.jpeg" as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, nightImage, [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+
+        let nightARW = root.appendingPathComponent("NightScene.ARW")
+        try writeSyntheticOrientedDNG(to: nightARW, previewJPEG: nightJPEGData as Data, orientation: 1, tailIFD: false)
+        let extracted = try XCTUnwrap(ThumbnailDecoder.decodeQuickly(url: nightARW, maxPixelSize: 576))
+        XCTAssertEqual(extracted.image.width, 576)
+        XCTAssertLessThan(extracted.bytesRead, 900 * 1024, "完整夜景 RAW 预览必须走头部快取，不得下载数 MB 传感器区")
+
+        // 2. 子目录轻量样本快照：子目录 mtime 不变时 0 次实时枚举直出候选，mtime 变化后立即失效。
+        let idxCache = DirectoryIndexCache(root: root.appendingPathComponent("SampleIdxCache"), persistsToDisk: true)
+        let subFolder = root.appendingPathComponent("2026-10-03", isDirectory: true)
+        try fm.createDirectory(at: subFolder, withIntermediateDirectories: true)
+        let sampleItem = MediaItem(url: subFolder.appendingPathComponent("p1.jpg"), name: "p1.jpg",
+                                   kind: .image, isDirectory: false, size: 1024,
+                                   modified: Date(timeIntervalSince1970: 1000),
+                                   created: Date(timeIntervalSince1970: 1000), fileID: 0)
+        idxCache.storeFolderSample([sampleItem], for: subFolder, directoryModified: 2000.0)
+        XCTAssertEqual(idxCache.cachedFolderSample(for: subFolder, directoryModified: 2000.0)?.count, 1)
+        XCTAssertNil(idxCache.cachedFolderSample(for: subFolder, directoryModified: 2005.0),
+                     "父目录枚举发现子目录修改时间更新时必须作废旧拼贴样本")
+
+        // 3. 顶栏全控件统一液态玻璃（NSGlassEffectView + 交互响应），且排列比例采用 .tabs 液态滑块。
+        let browser = BrowserController()
+        let window = try XCTUnwrap(browser.window)
+        browser.showWindow(nil)
+        window.setFrame(NSRect(x: 0, y: 0, width: 1360, height: 860), display: false)
+        defer { window.orderOut(nil) }
+        window.layoutIfNeeded()
+        let toolbar = try XCTUnwrap(browser.toolbarForTesting)
+        for id: NSToolbarItem.Identifier in [.navigationBack, .navigationForward, .photoInfo] {
+            let item = try XCTUnwrap(toolbar.items.first { $0.itemIdentifier == id } as? GlassButtonToolbarItem)
+            XCTAssertTrue(item.glass.effectIsInteractive)
+        }
+        let searchItem = try XCTUnwrap(toolbar.items.first { $0.itemIdentifier == .photoSearch } as? GlassSearchToolbarItem)
+        XCTAssertTrue(searchItem.glass.effectIsInteractive)
+        let styleItem = try XCTUnwrap(toolbar.items.first { $0.itemIdentifier == .gridStyle } as? GlassToolbarItem)
+        XCTAssertEqual(styleItem.control.role, .tabs)
+
+        // 4. 设置偏好：空格预览方式（内建大图画廊 vs 系统快速查看）与关闭窗口行为（仅关闭窗口 vs 直接退出）持久化往返。
+        let origSpace = UserDefaults.standard.string(forKey: AppPreferences.spacebarModeKey)
+        let origClose = UserDefaults.standard.string(forKey: AppPreferences.closeBehaviorKey)
+        defer {
+            if let origSpace { UserDefaults.standard.set(origSpace, forKey: AppPreferences.spacebarModeKey) }
+            else { UserDefaults.standard.removeObject(forKey: AppPreferences.spacebarModeKey) }
+            if let origClose { UserDefaults.standard.set(origClose, forKey: AppPreferences.closeBehaviorKey) }
+            else { UserDefaults.standard.removeObject(forKey: AppPreferences.closeBehaviorKey) }
+        }
+        let settingsModel = CacheSettingsModel(cache: ThumbnailCache(root: root.appendingPathComponent("PrefCache")))
+        settingsModel.applySpacebarMode(.quickLook)
+        settingsModel.applyCloseBehavior(.quitApp)
+        XCTAssertEqual(AppPreferences.spacebarPreviewMode, .quickLook)
+        XCTAssertEqual(AppPreferences.closeWindowBehavior, .quitApp)
+        settingsModel.applySpacebarMode(.gallery)
+        settingsModel.applyCloseBehavior(.keepRunning)
+        XCTAssertEqual(AppPreferences.spacebarPreviewMode, .gallery)
+        XCTAssertEqual(AppPreferences.closeWindowBehavior, .keepRunning)
+    }
+
 }

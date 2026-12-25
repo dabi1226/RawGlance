@@ -29,9 +29,20 @@ public final class DirectoryIndexCache {
         var items: [MediaItem]
     }
 
+    /// 子目录四宫格拼贴用的前 8 项静态图轻量快照，靠父目录实时枚举出的子目录 `modified` 时间戳精确校验。
+    private struct SampleEntry: Codable {
+        var directoryModified: TimeInterval
+        var items: [MediaItem]
+    }
+
+    private static let samplesFileName = "folder_samples.bin"
+
     private let root: URL
     private let queue = DispatchQueue(label: "PhotoBrowser.directoryIndex", qos: .utility)
     private var memory: [String: Entry] = [:]
+    private var folderSamples: [String: SampleEntry] = [:]
+    private var samplesLoaded = false
+    private var sampleFlushScheduled = false
     private let memoryLock = NSLock()
     private var persistsToDisk: Bool
 
@@ -169,16 +180,97 @@ public final class DirectoryIndexCache {
         }
     }
 
+    /// 复用本机已有的子目录图片采样（由父目录实时扫出的子目录 `directoryModified` 校验）：
+    /// 命中时完全省去跨 SMB 打开子目录跑 `getattrlistbulk` 的网络往返；子目录一旦增删改名文件，`directoryModified` 变化即自动失效。
+    public func cachedFolderSample(for directory: URL, directoryModified: TimeInterval) -> [MediaItem]? {
+        guard directoryModified > 0 else { return nil }
+        let path = directory.standardizedFileURL.path
+        if let fullEntry = load(path: path),
+           abs(fullEntry.directoryModified - directoryModified) < 0.001
+            || (Self.freshnessEnabled && Self.isFresh(fullEntry, now: Date())) {
+            let stills = fullEntry.items.filter { !$0.isDirectory && ($0.kind == .image || $0.kind == .raw) }
+            let regular = stills.filter { $0.kind == .image }
+            return regular.count >= 4 ? Array(regular.prefix(8)) : Array(stills.prefix(8))
+        }
+        memoryLock.lock()
+        ensureSamplesLoadedLocked()
+        let hit = folderSamples[path]
+        memoryLock.unlock()
+        guard let hit, abs(hit.directoryModified - directoryModified) < 0.001 else { return nil }
+        return hit.items
+    }
+
+    public func storeFolderSample(_ items: [MediaItem], for directory: URL, directoryModified: TimeInterval) {
+        guard directoryModified > 0 else { return }
+        let path = directory.standardizedFileURL.path
+        var shouldScheduleFlush = false
+        memoryLock.lock()
+        ensureSamplesLoadedLocked()
+        folderSamples[path] = SampleEntry(directoryModified: directoryModified, items: items)
+        if persistsToDisk, !sampleFlushScheduled {
+            sampleFlushScheduled = true
+            shouldScheduleFlush = true
+        }
+        memoryLock.unlock()
+        guard shouldScheduleFlush else { return }
+        queue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.flushFolderSamplesToDisk()
+        }
+    }
+
+    private func ensureSamplesLoadedLocked() {
+        guard !samplesLoaded else { return }
+        samplesLoaded = true
+        guard persistsToDisk else { return }
+        let url = root.appendingPathComponent(Self.samplesFileName)
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? PropertyListDecoder().decode([String: SampleEntry].self, from: data) else {
+            return
+        }
+        for (k, v) in decoded where folderSamples[k] == nil {
+            folderSamples[k] = v
+        }
+    }
+
+    private func flushFolderSamplesToDisk() {
+        memoryLock.lock()
+        sampleFlushScheduled = false
+        let shouldPersist = persistsToDisk
+        let snapshot = folderSamples
+        memoryLock.unlock()
+        guard shouldPersist else { return }
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let url = root.appendingPathComponent(Self.samplesFileName)
+        if snapshot.isEmpty {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        guard let data = try? encoder.encode(snapshot) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
     /// 硬刷新用：把某棵目录树下的清单全部作废（含目录自身）。
     @discardableResult
     public func removeSubtree(of directory: URL) -> Int {
         let prefix = directory.standardizedFileURL.path
         var removed = 0
+        var removedSamples = false
         memoryLock.lock()
+        ensureSamplesLoadedLocked()
         for key in memory.keys where key == prefix || key.hasPrefix(prefix + "/") {
             memory.removeValue(forKey: key); removed += 1
         }
+        for key in folderSamples.keys where key == prefix || key.hasPrefix(prefix + "/") {
+            folderSamples.removeValue(forKey: key)
+            removedSamples = true
+        }
+        let shouldPersist = persistsToDisk
         memoryLock.unlock()
+        if removedSamples, shouldPersist {
+            queue.async { [weak self] in self?.flushFolderSamplesToDisk() }
+        }
         // 磁盘上的每一份都自带路径，读出来比对前缀即可——清单数量是"进过的目录数"，不是文件数。
         for file in Self.indexFiles(in: root) {
             guard file.pathExtension == "plist",
@@ -196,6 +288,9 @@ public final class DirectoryIndexCache {
     public func removeAll() {
         memoryLock.lock()
         memory.removeAll()
+        folderSamples.removeAll()
+        samplesLoaded = true
+        sampleFlushScheduled = false
         let shouldRecreate = persistsToDisk
         memoryLock.unlock()
         try? FileManager.default.removeItem(at: root)

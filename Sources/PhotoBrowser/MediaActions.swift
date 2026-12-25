@@ -136,26 +136,70 @@ enum MediaContextMenu {
     }
 }
 
-/// 空格键和右键「快速查看」都弹系统 Quick Look 面板，不自己画预览。
+/// 系统原生 Quick Look 面板控制器：支持空格一键开关、主窗口切选实时同步，以及预览窗激活时方向键连续翻看。
 final class QuickLookPresenter: NSObject, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     static let shared = QuickLookPresenter()
     private var items: [URL] = []
+    private weak var ownerBrowser: BrowserController?
+
+    var isVisible: Bool {
+        QLPreviewPanel.sharedPreviewPanelExists() && (QLPreviewPanel.shared()?.isVisible == true)
+    }
+
+    func closeIfVisible() {
+        guard isVisible else { return }
+        QLPreviewPanel.shared()?.orderOut(nil)
+    }
+
+    func toggle(_ urls: [URL], startingAt index: Int, browser: BrowserController? = nil) {
+        if isVisible {
+            closeIfVisible()
+        } else {
+            show(urls, startingAt: index, browser: browser)
+        }
+    }
 
     /// `urls` 是这次可以左右翻的整份列表，`index` 是当前这张在里面的位置。
-    func show(_ urls: [URL], startingAt index: Int) {
+    func show(_ urls: [URL], startingAt index: Int, browser: BrowserController? = nil) {
         guard !urls.isEmpty, let panel = QLPreviewPanel.shared() else { return }
+        if let browser { ownerBrowser = browser }
         items = urls
         panel.dataSource = self
         panel.delegate = self
-        panel.currentPreviewItemIndex = min(max(0, index), urls.count - 1)
         panel.reloadData()
+        panel.currentPreviewItemIndex = min(max(0, index), urls.count - 1)
         panel.makeKeyAndOrderFront(nil)
+    }
+
+    /// Quick Look 已打开时，用户在网格/列表中用方向键或鼠标切换选中项后实时同步预览内容。
+    func syncIfVisible(_ urls: [URL], startingAt index: Int, browser: BrowserController? = nil) {
+        guard isVisible, !urls.isEmpty, let panel = QLPreviewPanel.shared() else { return }
+        if let browser { ownerBrowser = browser }
+        let clamped = min(max(0, index), urls.count - 1)
+        if items == urls, panel.currentPreviewItemIndex == clamped { return }
+        items = urls
+        if panel.dataSource !== self { panel.dataSource = self }
+        if panel.delegate !== self { panel.delegate = self }
+        panel.reloadData()
+        panel.currentPreviewItemIndex = clamped
     }
 
     func numberOfPreviewItems(in panel: QLPreviewPanel) -> Int { items.count }
 
     func previewPanel(_ panel: QLPreviewPanel, previewItemAt index: Int) -> QLPreviewItem {
         items[index] as NSURL
+    }
+
+    func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
+        guard let event, event.type == .keyDown else { return false }
+        if event.keyCode == 49 || event.keyCode == 53 {
+            panel.orderOut(nil)
+            return true
+        }
+        if [123, 124, 125, 126].contains(event.keyCode), let ownerBrowser {
+            return ownerBrowser.forwardNavigationKeyFromQuickLook(event)
+        }
+        return false
     }
 }
 

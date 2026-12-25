@@ -1,11 +1,8 @@
+import AppKit
 import SwiftUI
 import PhotoBrowserCore
 
-/// 设置窗口的内容。刻意用 SwiftUI 写：这一页是"表单 + 状态联动"，正是声明式 UI 的强项，
-/// 而缩略图墙那种像素密集的地方仍然留在 AppKit。
-///
-/// 这一页只做三件事：**看用量、定上限、清缓存**。它不碰网格、不碰解码，改坏了删掉这一个文件
-/// 就能回到原状，所以让新范式从这里开始是最安全的。
+/// 设置与欢迎引导共用模型：统一管理常规交互偏好（空格预览方式、关闭窗口行为）与双模缓存统计。
 @MainActor
 final class CacheSettingsModel: ObservableObject {
     /// 磁盘上限的可选档位，单位 GiB；0 表示「仅内存」（不向本地磁盘写入任何缩略图或目录清单）。默认 2 GiB。
@@ -14,6 +11,10 @@ final class CacheSettingsModel: ObservableObject {
     static let memoryRange: ClosedRange<Double> = 2...16
     /// 设置页要能顺手把管线的内存额度也调了，所以拿得到浏览器。
     weak var browser: BrowserController?
+
+    @Published var selectedTab = 0
+    @Published var spacebarMode: SpacebarPreviewMode = AppPreferences.spacebarPreviewMode
+    @Published var closeBehavior: CloseWindowBehavior = AppPreferences.closeWindowBehavior
 
     @Published var entryCount = 0
     @Published var thumbnailBytes: Int64 = 0
@@ -32,10 +33,10 @@ final class CacheSettingsModel: ObservableObject {
     init(cache: ThumbnailCache = .shared) {
         self.cache = cache
         limitGiB = Self.storedLimitGiB()
+        refreshPreferences()
         refresh()
     }
 
-    /// 上限存在 `UserDefaults`：它是一条用户偏好，不是缓存的一部分，清缓存不该把它抹掉。
     static let limitDefaultsKey = ThumbnailCache.limitDefaultsKey
 
     static func storedLimitGiB() -> Int {
@@ -46,9 +47,28 @@ final class CacheSettingsModel: ObservableObject {
         return limitChoices.contains(stored) ? stored : ThumbnailCache.defaultLimitGiB
     }
 
+    func refreshPreferences() {
+        spacebarMode = AppPreferences.spacebarPreviewMode
+        closeBehavior = AppPreferences.closeWindowBehavior
+        limitGiB = Self.storedLimitGiB()
+    }
+
+    func applySpacebarMode(_ mode: SpacebarPreviewMode) {
+        spacebarMode = mode
+        AppPreferences.spacebarPreviewMode = mode
+        if mode == .gallery {
+            QuickLookPresenter.shared.closeIfVisible()
+        }
+    }
+
+    func applyCloseBehavior(_ behavior: CloseWindowBehavior) {
+        closeBehavior = behavior
+        AppPreferences.closeWindowBehavior = behavior
+    }
+
     func refresh() {
+        refreshPreferences()
         freshnessSeconds = Int(DirectoryIndexCache.freshness)
-        // 显示的是"总内存缓存额度"：共享池是它的 3/4，还原回去才是用户设的那个数。
         memoryGiB = max(2, ThumbnailMemoryStore.shared.budget * 4 / 3 / 1073741824)
         thumbnailBytes = cache.allocatedBytes
         let targetCache = cache
@@ -69,11 +89,6 @@ final class CacheSettingsModel: ObservableObject {
         }
     }
 
-    /// 改内存缓存上限。
-    ///
-    /// 内存里其实有两层：共享像素池（跨视图复用）和每条管线自己的小块缓存。两层都用一份额度的话，
-    /// 实际占用会是设置值的两倍——实测设 2 GiB 时进程 RSS 4.4 GB。所以这里按比例分：共享池拿大头
-    /// （75%），管线那层拿 25%，加起来就是设置的那个数。
     func applyMemoryLimit(_ value: Int) {
         memoryGiB = value
         let bytes = value * 1024 * 1024 * 1024
@@ -85,15 +100,12 @@ final class CacheSettingsModel: ObservableObject {
         message = "内存缓存上限已设为 \(value) GiB（共享池 \(value * 3 / 4) GiB + 各视图自己的小块）。"
     }
 
-    /// 当前缓存全部读进内存大概要多少，给用户一个可判断的数字。
     var memoryHint: String {
-        let perTile = 6.0   // 1536×1024×4 字节 ≈ 6 MB
+        let perTile = 6.0
         let fits = Double(memoryGiB) * 1024 / perTile
         return "一格 1536 档位图约 6 MB：\(memoryGiB) GiB 大约能同时留住 \(Int(fits)) 张。"
     }
 
-    /// 保鲜期开关。打开＝刚扫过的清单在窗口内直接复用，反复进退同一目录不做任何 I/O；
-    /// 关闭＝每次进目录都核对目录 mtime 并抽样验证，最准也最贵。
     func setFreshness(enabled: Bool) {
         freshnessSeconds = enabled ? 30 : 0
         UserDefaults.standard.set(freshnessSeconds, forKey: DirectoryIndexCache.freshnessKey)
@@ -138,18 +150,17 @@ final class CacheSettingsModel: ObservableObject {
         }
     }
 
-    /// 清某一棵目录树。设置页里列出的每一行都能单独清，和"硬刷新"是同一套底层能力。
     func clearSubtree(_ path: String) {
         busy = true
         Task {
             let removed = cache.purgeSubtree(of: URL(fileURLWithPath: path, isDirectory: true))
+            DirectoryIndexCache.shared.removeSubtree(of: URL(fileURLWithPath: path, isDirectory: true))
             await reloadAfterMutation()
             message = "已清空 \((path as NSString).lastPathComponent)：\(removed.count) 张，"
                 + "释放 \(Self.bytes(removed.bytes))。"
         }
     }
 
-    /// 清理是在缓存自己的队列上跑的，界面这一侧的统计要等它跑完再读，否则显示的是旧数。
     private func reloadAfterMutation() async {
         try? await Task.sleep(nanoseconds: 150_000_000)
         refresh()
@@ -172,14 +183,77 @@ struct SettingsView: View {
     var onShowOnboarding: () -> Void
 
     var body: some View {
-        TabView {
+        TabView(selection: $model.selectedTab) {
+            generalTab
+                .tabItem { Label("常规", systemImage: "slider.horizontal.3") }
+                .tag(0)
             cacheTab
                 .tabItem { Label("缓存", systemImage: "internaldrive") }
+                .tag(1)
             aboutTab
                 .tabItem { Label("关于", systemImage: "info.circle") }
+                .tag(2)
         }
-        // 只定宽，高度交给内容：写死高度会让 TabView 比窗口高，上下一起被裁掉一截。
-        .frame(width: 520)
+        .frame(width: 540)
+    }
+
+    private var generalTab: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            GroupBox("空格键预览") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Picker("按空格键时", selection: Binding(
+                        get: { model.spacebarMode },
+                        set: { model.applySpacebarMode($0) })) {
+                        ForEach(SpacebarPreviewMode.allCases, id: \.self) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    Text(model.spacebarMode.detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+            }
+
+            GroupBox("关闭主窗口（× / ⌘W）") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Picker("点击关闭按钮时", selection: Binding(
+                        get: { model.closeBehavior },
+                        set: { model.applyCloseBehavior($0) })) {
+                        ForEach(CloseWindowBehavior.allCases, id: \.self) { behavior in
+                            Text(behavior.title).tag(behavior)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    Text(model.closeBehavior.detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+            }
+
+            GroupBox("操作提示") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("多键鼠标「后退 / 前进」侧键：在大图中按后退退回照片墙，在照片墙中按侧键后退/前进目录。",
+                          systemImage: "computermouse")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Label("右键菜单始终保留「在大图中打开」「快速查看」与「显示简介（可改系统默认打开应用）」。",
+                          systemImage: "contextualmenu.and.cursorarrow")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+            }
+            Spacer()
+        }
+        .padding(16)
     }
 
     private var cacheTab: some View {
@@ -315,18 +389,27 @@ struct SettingsView: View {
     private var aboutTab: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
-                Image(systemName: "photo.on.rectangle.angled")
-                    .font(.system(size: 40)).foregroundStyle(.tint)
+                if let icon = NSApp.applicationIconImage {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 48, height: 48)
+                } else {
+                    Image(systemName: "photo.on.rectangle.angled")
+                        .font(.system(size: 40)).foregroundStyle(.tint)
+                }
                 VStack(alignment: .leading, spacing: 2) {
                     Text("RawGlance").font(.title2.weight(.semibold))
                     Text("版本 \(Self.versionText) · GPL-3.0 开源").font(.callout).foregroundStyle(.secondary)
                 }
             }
-            Text("专为消除 macOS 访达浏览 SMB / NAS 网络共享与本地大目录卡顿而生的原生图片与 RAW 浏览器：不建私有图库、不改原文件，支持缩略图墙、列表、大图胶片带三视图与可选仅内存无痕缓存。")
+            Text("专为消除 macOS 访达浏览 SMB / NAS 网络共享与海量相机 RAW 目录卡顿而生的纯原生图片浏览器：不建私有图库、绝不修改照片原文件、绝不写入 ._ 扩展属性，支持缩略图墙、列表、大图胶片带三视图与可选仅内存无痕模式。")
                 .font(.callout).foregroundStyle(.secondary)
+            Text("实测环境：Apple Silicon · macOS 27.3.1")
+                .font(.caption).foregroundStyle(.tertiary)
             Divider()
             HStack {
-                Button("重新显示引导") { onShowOnboarding() }
+                Button("重新显示欢迎页") { onShowOnboarding() }
                 Spacer()
             }
             Spacer()
@@ -342,45 +425,175 @@ struct SettingsView: View {
     }
 }
 
-/// 首次启动时露一次脸的引导页。不做多步流程：三条规则说完就关。
+/// 首次启动与「使用引导」展示的欢迎页：双列核心特性卡片 + 首日高频交互偏好一键设定。
 struct OnboardingView: View {
+    @ObservedObject var model: CacheSettingsModel
     var onClose: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 12) {
-                Image(systemName: "photo.stack").font(.system(size: 36)).foregroundStyle(.tint)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("RawGlance").font(.title2.weight(.semibold))
-                    Text("三件事，够用了").font(.callout).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 20) {
+            // 顶部品牌头区
+            HStack(spacing: 16) {
+                if let icon = NSApp.applicationIconImage {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 64, height: 64)
+                        .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
+                } else {
+                    Image(systemName: "photo.on.rectangle.angled")
+                        .font(.system(size: 46))
+                        .foregroundStyle(.tint)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("欢迎使用 RawGlance")
+                            .font(.system(size: 24, weight: .bold))
+                        Text("GPL-3.0")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.quaternary, in: Capsule())
+                            .foregroundStyle(.secondary)
+                    }
+                    Text("专为 SMB / NAS 网络共享与相机 RAW 大目录打造的原生极速看图工具")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                 }
             }
-            VStack(alignment: .leading, spacing: 10) {
-                bullet("folder", "从「文件 → 打开文件夹…」开始",
-                       "一行几张是设定的（四档，在工具栏的 −/+ 上选），窗口怎么缩放都不改列数，只改照片大小。")
-                bullet("photo.on.rectangle", "看到的先出来，剩下的自己加载",
-                       "当前屏幕优先解码，铺满之后继续在后台把整个目录解完，不用滚到哪里才解哪里。")
-                bullet("arrow.clockwise", "「重新读取」与「硬刷新」都在文件菜单里",
-                       "硬刷新只丢弃当前目录这棵树的缓存并重新读取；别处的缓存、你的原图都不动。")
+            .padding(.top, 10)
+
+            // 2×2 核心价值卡片
+            Grid(horizontalSpacing: 12, verticalSpacing: 12) {
+                GridRow {
+                    featureCard(
+                        symbol: "bolt.horizontal.icloud.fill",
+                        tint: .blue,
+                        title: "SMB 与相机 RAW 秒开",
+                        detail: "流式批量枚举 + 索尼/佳能/尼康/富士/DNG 跳过传感器直取内嵌预览，省去 95%+ 网络传输；文件夹 2×2 拼贴并发秒出。"
+                    )
+                    featureCard(
+                        symbol: "hand.point.up.left.fill",
+                        tint: .pink,
+                        title: "单手丝滑挑片闭环",
+                        detail: "固定列数原地淡入缩放、访达式底部路径与稳视口排序；大图支持左右宽边悬停翻页、胶片带与鼠标侧键前进/返回。"
+                    )
+                }
+                GridRow {
+                    featureCard(
+                        symbol: "camera.aperture",
+                        tint: .orange,
+                        title: "中文 EXIF & 原生简介",
+                        detail: "右侧栏高清预览并把 exiftool 数百项参数翻译分组；右键「显示简介」支持多选 0ms 容量统计与修改系统默认打开应用。"
+                    )
+                    featureCard(
+                        symbol: "checkmark.shield.fill",
+                        tint: .green,
+                        title: "纯粹只读 · 零垃圾文件",
+                        detail: "不建私有图库、绝不改动原图、绝不向 NAS 写 ._ 扩展属性；默认 2 GiB 本地加速缓存，支持一键切为「仅内存零残留」。"
+                    )
+                }
             }
+
+            // 首次启动即可顺手选好的高频交互偏好
+            VStack(alignment: .leading, spacing: 10) {
+                Text("顺手选好你的操作习惯（随时可在「设置…」中更改）")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 16) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("按空格键时")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Picker("", selection: Binding(
+                            get: { model.spacebarMode },
+                            set: { model.applySpacebarMode($0) })) {
+                            ForEach(SpacebarPreviewMode.allCases, id: \.self) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("点击左上角关闭（×）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Picker("", selection: Binding(
+                            get: { model.closeBehavior },
+                            set: { model.applyCloseBehavior($0) })) {
+                            ForEach(CloseWindowBehavior.allCases, id: \.self) { behavior in
+                                Text(behavior.title).tag(behavior)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(.quaternary.opacity(0.45))
+            )
+
+            // 底部启动栏
             HStack {
+                Text("从左侧边栏选择磁盘/NAS，或「文件 → 打开文件夹…」开始")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
                 Spacer()
-                Button("开始使用") { onClose() }
-                    .keyboardShortcut(.defaultAction)
+                Button {
+                    onClose()
+                } label: {
+                    Text("开始浏览")
+                        .font(.body.weight(.semibold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 2)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(24)
-        .frame(width: 460)
+        .padding(.horizontal, 26)
+        .padding(.top, 20)
+        .padding(.bottom, 22)
+        .frame(width: 590)
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 
-    private func bullet(_ symbol: String, _ title: String, _ detail: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: symbol).frame(width: 20).foregroundStyle(.tint)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.callout.weight(.medium))
-                Text(detail).font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+    private func featureCard(symbol: String, tint: Color, title: String, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: symbol)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .frame(width: 26, height: 26)
+                    .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                Text(title)
+                    .font(.callout.weight(.semibold))
             }
+            Text(detail)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineSpacing(1.5)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
         }
+        .padding(12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(.background.opacity(0.55))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(.primary.opacity(0.08), lineWidth: 1)
+        )
     }
 }

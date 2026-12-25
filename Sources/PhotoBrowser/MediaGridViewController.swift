@@ -87,6 +87,9 @@ final class MediaGridViewController: NSViewController, MediaThumbnailSequence {
     init(session: BrowserSession) {
         self.session = session
         super.init(nibName: nil, bundle: nil)
+        folderPreviews.onUpgrade = { [weak self] folder, tier, preview in
+            self?.deliverUpgradedFolderPreview(folder: folder, tier: tier, preview: preview)
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -147,8 +150,15 @@ final class MediaGridViewController: NSViewController, MediaThumbnailSequence {
         applyGeometry(animated: false)
         return true
     }
-    /// 分栏推拉或交互改宽前短暂延后后台缩略图投递，避免在 160Hz 动画帧间抢占主线程。
+    /// 分栏推拉或交互改宽前短暂延后后台缩略图与拼贴投递，避免在 160Hz 动画帧间抢占主线程。
     func pauseBackgroundWorkForInteractiveResize() {
+        thumbnails.notifyUserInteraction()
+        folderPreviews.notifyUserInteraction()
+    }
+
+    /// 切换目录瞬间立即中止在途子目录拼贴采样与后台读取，把全部 SMB 通道让给新目录枚举。
+    func cancelPendingWorkForNavigation() {
+        folderPreviews.reset()
         thumbnails.notifyUserInteraction()
     }
 
@@ -310,23 +320,37 @@ final class MediaGridViewController: NSViewController, MediaThumbnailSequence {
         return FolderPreviewProvider.tieredQuadrant(quadrant)
     }
 
+    private func currentFolderQuadrant(areaOverride: CGFloat? = nil) -> Int {
+        let scale = view.window?.backingScaleFactor ?? 2
+        let area = areaOverride ?? (collection.collectionViewLayout as? GridLayout)?.photoArea ?? appliedGeometry.area
+        return max(128, Int((area * scale / 2).rounded(.up)))
+    }
+
     /// 请求某个文件夹的拼贴，并且只在格子还指着这个文件夹时交付。
     ///
     /// 每个象限占整格的一半边长，按实际屏幕倍率请求，避免四倍的无效合成像素。
-    private func applyFolderPreview(to cell: MediaGridItem, folder: URL) {
-        let scale = view.window?.backingScaleFactor ?? 2
-        let area = (collection.collectionViewLayout as? GridLayout)?.photoArea ?? 0
-        let quadrant = max(128, Int((area * scale / 2).rounded(.up)))
+    private func applyFolderPreview(to cell: MediaGridItem, item: MediaItem) {
+        let folder = item.url
+        let quadrant = currentFolderQuadrant()
         let tier = FolderPreviewProvider.tieredQuadrant(quadrant)
-        if cell.representedURL == folder, cell.folderRequestSize == tier, cell.folderPreviewImage != nil {
+        if cell.representedURL == folder, cell.folderRequestSize >= tier, cell.folderPreviewImage != nil {
             return
         }
         cell.folderRequestSize = tier
-        folderPreviews.request(folder: folder, quadrant: quadrant, subscriber: ObjectIdentifier(cell)) { [weak cell] preview in
+        folderPreviews.request(folder: folder, quadrant: quadrant, subscriber: ObjectIdentifier(cell),
+                               folderModified: item.modifiedInterval,
+                               isNetwork: session.volume == .network) { [weak cell] preview in
             guard let cell, cell.representedURL == folder, cell.folderRequestSize == tier else {
                 return
             }
             cell.applyFolderPreview(preview?.image)
+        }
+    }
+
+    private func deliverUpgradedFolderPreview(folder: URL, tier: Int, preview: FolderPreviewProvider.Preview) {
+        for case let cell as MediaGridItem in collection.visibleItems()
+        where cell.representedURL == folder && cell.folderRequestSize <= tier {
+            cell.applyFolderPreview(preview.image)
         }
     }
 
@@ -515,6 +539,7 @@ final class MediaGridViewController: NSViewController, MediaThumbnailSequence {
             }
         }
         thumbnails.notifyUserInteraction()
+        folderPreviews.notifyUserInteraction()
         guard !scrollRequestScheduled else { return }
         scrollRequestScheduled = true
         DispatchQueue.main.async { [weak self] in
@@ -593,22 +618,43 @@ final class MediaGridViewController: NSViewController, MediaThumbnailSequence {
         let visible = visibleIndexes
         let layout = collection.collectionViewLayout as? GridLayout
         let area = layout?.photoArea ?? appliedGeometry.area
+        let quadrant = currentFolderQuadrant(areaOverride: area)
+        let isNetwork = session.volume == .network
         lastLayoutDemand = (renderedRevision, visible, currentVisibleFolderTier(area: area, visible: visible))
         let height = scroll.contentView.bounds.height
-        folderPreviews.setVisibleFolders(Set(visible.compactMap { session.item(at: $0) }.filter(\.isDirectory).map(\.url)))
-        for index in visible {
-            guard let media = session.item(at: index), media.isDirectory,
-                  let cell = collection.item(at: IndexPath(item: index, section: 0)) as? MediaGridItem else { continue }
-            applyFolderPreview(to: cell, folder: media.url)
-        }
+
         if let first = visible.first, let last = visible.last,
            let range = Self.thumbnailRange(first: first, last: last,
                                            count: session.items.count, margin: margin) {
+            let orderedIndices = visibleFirstOrder(visible: visible,
+                                                   lower: range.lowerBound,
+                                                   upper: range.upperBound)
+            let activeFolders = orderedIndices.compactMap { session.item(at: $0) }.filter(\.isDirectory)
+            folderPreviews.setVisibleFolders(Set(activeFolders.map(\.url)))
+            let visibleSet = Set(visible)
+            for index in visible {
+                guard let media = session.item(at: index), media.isDirectory,
+                      let cell = collection.item(at: IndexPath(item: index, section: 0)) as? MediaGridItem else { continue }
+                applyFolderPreview(to: cell, item: media)
+            }
+            // 紧邻视口上下 2 行的屏外文件夹紧随可见格子之后提前入队，滑到时直接 0ms 内存上屏。
+            for index in orderedIndices where !visibleSet.contains(index) {
+                guard let media = session.item(at: index), media.isDirectory else { continue }
+                folderPreviews.request(folder: media.url, quadrant: quadrant,
+                                       subscriber: "margin:\(media.url.standardizedFileURL.path)",
+                                       folderModified: media.modifiedInterval,
+                                       isNetwork: isNetwork) { _ in }
+            }
+            let activePaths = Set(activeFolders.map { $0.url.standardizedFileURL.path })
+            let offscreenTargets: [FolderPreviewProvider.PrefetchTarget] = session.items.compactMap { item in
+                guard item.isDirectory, !activePaths.contains(item.url.standardizedFileURL.path) else { return nil }
+                return .init(folder: item.url, modified: item.modifiedInterval)
+            }
+            folderPreviews.setPrefetchFolders(offscreenTargets, quadrant: quadrant, isNetwork: isNetwork)
+
             // Same rule as the wall: the cells on screen come before either side's margin, so
             // scrolling to the middle of a folder does not start with the rows behind it.
-            let onScreen = visibleFirstOrder(visible: visible,
-                                             lower: range.lowerBound,
-                                             upper: range.upperBound).filter(canShowPicture)
+            let onScreen = orderedIndices.filter(canShowPicture)
             // 把落点排在当前视口之后。余下的静态图由管线在有空位时逐张取，每次滚动只更新前景请求。
             thumbnails.request(indices: onScreen + extra, prefetchFrom: range.upperBound + 1)
             return
@@ -619,6 +665,14 @@ final class MediaGridViewController: NSViewController, MediaThumbnailSequence {
         let columns = layout?.columns ?? zoom.columns
         let rows = max(1, layout.map { Int((height - $0.sectionInset.top - $0.sectionInset.bottom) / ($0.photoArea + $0.gap)) } ?? 3)
         let count = min(session.items.count, max(12, columns * max(rows, 1) + margin))
+        let headFolders = (0..<count).compactMap { session.item(at: $0) }.filter(\.isDirectory)
+        folderPreviews.setVisibleFolders(Set(headFolders.map(\.url)))
+        for media in headFolders {
+            folderPreviews.request(folder: media.url, quadrant: quadrant,
+                                   subscriber: "head:\(media.url.standardizedFileURL.path)",
+                                   folderModified: media.modifiedInterval,
+                                   isNetwork: isNetwork) { _ in }
+        }
         thumbnails.request(indices: (0..<count).filter(canShowPicture))
     }
 
@@ -767,11 +821,15 @@ final class MediaGridViewController: NSViewController, MediaThumbnailSequence {
         let path = IndexPath(item: index, section: 0)
         guard collection.indexPathsForVisibleItems().contains(path) else { return }
         if let cell = collection.item(at: path) as? MediaGridItem, let media = session.item(at: index) {
+            let area = (collection.collectionViewLayout as? GridLayout)?.photoArea ?? 0
             cell.applyMetrics(zoom, style: style,
-                              photoArea: (collection.collectionViewLayout as? GridLayout)?.photoArea ?? 0,
+                              photoArea: area,
                               showsFilenames: showsFilenames)
-            cell.configure(item: media, thumbnail: thumbnails.preview(at: index)?.image)
-            if media.isDirectory { applyFolderPreview(to: cell, folder: media.url) }
+            let cachedCollage = media.isDirectory
+                ? folderPreviews.cachedPreview(folder: media.url, quadrant: currentFolderQuadrant(areaOverride: area))?.image
+                : nil
+            cell.configure(item: media, thumbnail: thumbnails.preview(at: index)?.image, folderCollage: cachedCollage)
+            if media.isDirectory { applyFolderPreview(to: cell, item: media) }
         }
     }
 
@@ -902,12 +960,16 @@ extension MediaGridViewController: NSCollectionViewDataSource, NSCollectionViewD
     func collectionView(_ collectionView: NSCollectionView, itemForRepresentedObjectAt indexPath: IndexPath) -> NSCollectionViewItem {
         let item = collectionView.makeItem(withIdentifier: MediaGridItem.identifier, for: indexPath)
         guard let cell = item as? MediaGridItem, let media = session.item(at: indexPath.item) else { return item }
+        let area = (collectionView.collectionViewLayout as? GridLayout)?.photoArea ?? 0
         cell.marqueeSelected = marqueePreview?.contains(indexPath.item)
         cell.applyMetrics(zoom, style: style,
-                          photoArea: (collection.collectionViewLayout as? GridLayout)?.photoArea ?? 0,
+                          photoArea: area,
                           showsFilenames: showsFilenames)
-        cell.configure(item: media, thumbnail: thumbnails.preview(at: indexPath.item)?.image)
-        if media.isDirectory { applyFolderPreview(to: cell, folder: media.url) }
+        let cachedCollage = media.isDirectory
+            ? folderPreviews.cachedPreview(folder: media.url, quadrant: currentFolderQuadrant(areaOverride: area))?.image
+            : nil
+        cell.configure(item: media, thumbnail: thumbnails.preview(at: indexPath.item)?.image, folderCollage: cachedCollage)
+        if media.isDirectory { applyFolderPreview(to: cell, item: media) }
         return cell
     }
 
@@ -1383,13 +1445,16 @@ final class MediaGridItem: NSCollectionViewItem {
         usesDocumentIcon ? zoom.documentIconSide(photoArea: photoArea) : zoom.symbolSide(photoArea: photoArea)
     }
 
-    func configure(item: MediaItem, thumbnail: CGImage?) {
+    private static var symbolCache: [String: NSImage] = [:]
+
+    func configure(item: MediaItem, thumbnail: CGImage?, folderCollage: CGImage? = nil) {
         // 格子会被复用：上一个文件的拼贴只能留在"还是同一个文件夹"的时候，换了 URL 必须清掉。
         // 之前只在照片格子上清，于是换目录后文件夹格子还挂着上一个目录的拼贴。
         if representedURL != item.url {
             thumb.cancelTransition()
             collageImage = nil
             folderImage = false
+            folderRequestSize = 0
         }
         representedURL = item.url
         usesDocumentIcon = MediaIcon.prefersDocumentIcon(for: item)
@@ -1416,9 +1481,10 @@ final class MediaGridItem: NSCollectionViewItem {
             } else {
                 showPlaceholder(for: item)
             }
-        } else if let collage = collageImage {
-            // 文件夹留着它已经拿到的拼贴：别处的缩略图晚到，绝不能重画这一格——那正是滚动时
-            // 文件夹格子一会儿有一会儿没有的原因。
+        } else if let collage = folderCollage ?? collageImage {
+            // 文件夹直接拿已缓存的拼贴上屏（不先挂载占位图标再拆掉），滚动时零闪烁零多余排版。
+            collageImage = collage
+            folderImage = true
             show(collage)
         } else {
             showPlaceholder(for: item)
@@ -1489,8 +1555,17 @@ final class MediaGridItem: NSCollectionViewItem {
             placeholder.image = icon
             placeholder.contentTintColor = nil
         } else {
-            placeholder.image = NSImage(systemSymbolName: MediaIcon.symbolName(for: item),
-                                        accessibilityDescription: item.kind.localizedName)
+            let symName = MediaIcon.symbolName(for: item)
+            let cached: NSImage?
+            if let hit = Self.symbolCache[symName] {
+                cached = hit
+            } else if let created = NSImage(systemSymbolName: symName, accessibilityDescription: item.kind.localizedName) {
+                Self.symbolCache[symName] = created
+                cached = created
+            } else {
+                cached = nil
+            }
+            placeholder.image = cached
             // 文件夹用强调色（访达的图标视图也是这样），其他类型保持中性，免得一墙图标抢画面。
             placeholder.contentTintColor = item.isDirectory ? Theme.accent : Theme.secondaryText
         }

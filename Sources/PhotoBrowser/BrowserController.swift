@@ -39,7 +39,7 @@ private final class BrowserWindow: NSWindow {
 /// `canvas`, `filmstrip` and `pipeline` belong to the single-photo view: the shell exposes them
 /// so the tests and the menu actions address the same views the user is looking at. Keeping a
 /// second, unused copy here meant `canvas.displayedImage` stayed nil while a photo was on screen.
-final class BrowserController: NSWindowController, NSMenuItemValidation {
+final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemValidation {
     let session = BrowserSession()
     var canvas: ImageCanvas { singleController.canvas }
     var pipeline: PreviewPipeline { singleController.previewPipeline }
@@ -104,6 +104,8 @@ final class BrowserController: NSWindowController, NSMenuItemValidation {
         gridController = MediaGridViewController(session: session)
         singleController = SinglePhotoViewController(session: session)
         super.init(window: window)
+        window.isReleasedWhenClosed = false
+        window.delegate = self
         window.onSideButtonNavigate = { [weak self] direction in
             self?.handleMouseSideNavigation(direction)
         }
@@ -139,6 +141,30 @@ final class BrowserController: NSWindowController, NSMenuItemValidation {
     override func showWindow(_ sender: Any?) {
         super.showWindow(sender)
         claimUsableFrame()
+    }
+
+    func showMainWindow() {
+        showWindow(nil)
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        focusContent()
+    }
+
+    @objc func showMainWindowAction() {
+        showMainWindow()
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard sender === window, !AppDelegate.isRunningTests else { return true }
+        QuickLookPresenter.shared.closeIfVisible()
+        switch AppPreferences.closeWindowBehavior {
+        case .keepRunning:
+            sender.orderOut(nil)
+            return false
+        case .quitApp:
+            NSApp.terminate(nil)
+            return false
+        }
     }
 
     /// Restores a previously saved frame when it still fits the screen and is wide enough,
@@ -244,6 +270,10 @@ final class BrowserController: NSWindowController, NSMenuItemValidation {
         searchField.target = self
         searchField.action = #selector(searchChanged)
         searchField.sendsSearchStringImmediately = true
+        searchField.isBordered = false
+        searchField.drawsBackground = false
+        searchField.focusRingType = .none
+        searchField.font = .systemFont(ofSize: 12.5)
     }
 
     /// What the content area shows before a folder is open. System views only.
@@ -611,6 +641,9 @@ final class BrowserController: NSWindowController, NSMenuItemValidation {
             syncModeSelection()
             return
         }
+        if mode == .single {
+            QuickLookPresenter.shared.closeIfVisible()
+        }
         viewMode = mode
         if mode != .single { browseMode = mode }
         syncModeSelection()
@@ -661,7 +694,7 @@ final class BrowserController: NSWindowController, NSMenuItemValidation {
         }
         styleControl.trackingMode = .selectOne
         styleControl.segmentStyle = .automatic
-        styleControl.role = .valueSelection
+        styleControl.role = .tabs
         styleControl.selectedSegment = gridController.style.rawValue
         styleControl.target = self
         styleControl.action = #selector(styleSegmentPressed(_:))
@@ -702,11 +735,15 @@ final class BrowserController: NSWindowController, NSMenuItemValidation {
     }
 
     private func loadFolder(_ folder: URL) {
-        sidebar.selectDirectory(folder)
-        if session.directory != folder {
+        if session.directory?.standardizedFileURL != folder.standardizedFileURL {
+            gridController.cancelPendingWorkForNavigation()
             searchField.stringValue = ""
             session.searchText = ""
         }
+        if !AppDelegate.isRunningTests {
+            AppPreferences.lastOpenedDirectoryPath = folder.standardizedFileURL.path
+        }
+        sidebar.selectDirectory(folder)
         // 只盯这一个目录；换目录时旧的监听随之停掉。
         directoryWatcher.watch(folder)
         session.load(folder)
@@ -961,12 +998,24 @@ final class BrowserController: NSWindowController, NSMenuItemValidation {
         })
     }
 
-    /// 空格和右键「快速查看」：弹系统 Quick Look 面板，不自己画预览。
+    private func quickLookSelectionPayload() -> (urls: [URL], startIndex: Int)? {
+        let selected = session.selectedItems.map(\.url)
+        guard !selected.isEmpty else { return nil }
+        if selected.count > 1 {
+            let start = (session.current?.url).flatMap { selected.firstIndex(of: $0) } ?? 0
+            return (selected, start)
+        }
+        let all = session.items.map(\.url)
+        guard let current = selected.first, let idx = all.firstIndex(of: current) else {
+            return (selected, 0)
+        }
+        return (all, idx)
+    }
+
+    /// 右键与菜单「快速查看」：弹系统 Quick Look 面板，不自己画预览。
     @objc func showQuickLook() {
-        let urls = session.selectedItems.map(\.url)
-        guard !urls.isEmpty else { return }
-        let current = session.current?.url
-        QuickLookPresenter.shared.show(urls, startingAt: current.flatMap { urls.firstIndex(of: $0) } ?? 0)
+        guard let payload = quickLookSelectionPayload() else { return }
+        QuickLookPresenter.shared.show(payload.urls, startingAt: payload.startIndex, browser: self)
     }
 
     /// 右键「显示简介」与菜单「文件 → 显示简介」：支持单文件、文件夹、多选汇总及修改该文件类型的默认打开应用。
@@ -1124,6 +1173,7 @@ final class BrowserController: NSWindowController, NSMenuItemValidation {
             inspector.show(item: session.current)
         }
         inspectorVisible = opening
+        (toolbarItem(.photoInfo) as? GlassButtonToolbarItem)?.setActive(inspectorVisible)
     }
 
     @objc func toggleSidebar() {
@@ -1206,6 +1256,9 @@ final class BrowserController: NSWindowController, NSMenuItemValidation {
     /// Programmatic switch that also keeps the toolbar's view switcher in sync.
     func switchMode(_ mode: ViewMode) {
         guard mode != viewMode else { return }
+        if mode == .single {
+            QuickLookPresenter.shared.closeIfVisible()
+        }
         if mode != .single { browseMode = mode }
         viewMode = mode
         syncModeSelection()
@@ -1238,17 +1291,47 @@ final class BrowserController: NSWindowController, NSMenuItemValidation {
         }
     }
 
-    /// 空格：在列表与缩略图墙里 0ms 秒开内建高清预览（大图 + 胶片带），再按空格或 Esc 立即返回；
-    /// 选中文件夹时退回系统 Quick Look；系统原生快速查看仍保留在右键菜单与「文件 → 快速查看」。
+    /// 空格键：按设置页「空格键预览」偏好进入应用内大图画廊（默认，0ms 缩略图垫底）或开关系统原生 Quick Look。
     private func quickLookFromKeyboard() -> Bool {
-        guard viewMode == .list || viewMode == .grid, !session.selection.isEmpty else { return false }
-        if let item = session.current, !item.isDirectory {
-            switchMode(.single)
-            focusContent()
+        guard viewMode == .list || viewMode == .grid else { return false }
+        if QuickLookPresenter.shared.isVisible {
+            QuickLookPresenter.shared.closeIfVisible()
             return true
         }
-        showQuickLook()
-        return true
+        guard !session.selection.isEmpty else { return false }
+        switch AppPreferences.spacebarPreviewMode {
+        case .gallery:
+            if let item = session.current, !item.isDirectory {
+                switchMode(.single)
+                focusContent()
+                return true
+            }
+            if let payload = quickLookSelectionPayload() {
+                QuickLookPresenter.shared.toggle(payload.urls, startingAt: payload.startIndex, browser: self)
+            }
+            return true
+        case .quickLook:
+            if let payload = quickLookSelectionPayload() {
+                QuickLookPresenter.shared.toggle(payload.urls, startingAt: payload.startIndex, browser: self)
+            }
+            return true
+        }
+    }
+
+    /// 系统 Quick Look 浮窗处于激活态时，把方向键转发回当前照片墙/列表，实现边按方向键边同步切换预览。
+    func forwardNavigationKeyFromQuickLook(_ event: NSEvent) -> Bool {
+        switch viewMode {
+        case .grid:
+            gridController.collection.keyDown(with: event)
+            return true
+        case .list:
+            listController.table.keyDown(with: event)
+            return true
+        case .single:
+            if event.keyCode == 123 { step(-1); return true }
+            if event.keyCode == 124 { step(1); return true }
+            return false
+        }
     }
 
     // MARK: - UI refresh
@@ -1264,6 +1347,7 @@ final class BrowserController: NSWindowController, NSMenuItemValidation {
         window?.toolbar?.validateVisibleItems()
         (toolbarItem(.contentFilter) as? FilterToolbarItem)?.apply(filter: session.filter)
         (toolbarItem(.sortOrder) as? SortToolbarItem)?.apply(sortKey: session.sortKey, ascending: session.ascending)
+        (toolbarItem(.photoInfo) as? GlassButtonToolbarItem)?.setActive(inspectorVisible)
         activate(viewMode)
         switch viewMode {
         case .list:
@@ -1282,6 +1366,9 @@ final class BrowserController: NSWindowController, NSMenuItemValidation {
         updateSelectionLabel()
         emptyState.isHidden = !session.items.isEmpty
         if inspectorVisible { inspector.show(item: session.current) }
+        if QuickLookPresenter.shared.isVisible, let payload = quickLookSelectionPayload() {
+            QuickLookPresenter.shared.syncIfVisible(payload.urls, startingAt: payload.startIndex, browser: self)
+        }
         if emptyState.superview !== contentHost {
             contentHost.addSubview(emptyState)
             NSLayoutConstraint.activate([
@@ -1441,7 +1528,8 @@ final class BrowserController: NSWindowController, NSMenuItemValidation {
         case #selector(goUp):
             guard let directory = session.directory else { return false }
             return directory.path != "/"
-        case #selector(openFolder), #selector(newFolder), #selector(focusSearch), #selector(reloadFolder):
+        case #selector(openFolder), #selector(newFolder), #selector(focusSearch), #selector(reloadFolder),
+             #selector(showMainWindowAction):
             return true
         case #selector(setViewMode):
             if let raw = menuItem.representedObject as? Int {
@@ -1591,13 +1679,17 @@ extension BrowserController: NSToolbarDelegate {
         case .toggleSidebar:
             return NSToolbarItem(itemIdentifier: .toggleSidebar)
         case .navigationBack:
-            let item = button(.navigationBack, symbol: "chevron.left", label: "返回",
-                              toolTip: "返回", action: #selector(goBack))
+            let item = glassButton(.navigationBack, symbol: "chevron.left", label: "返回",
+                                   toolTip: "返回", action: #selector(goBack)) { [weak self] in
+                !(self?.backHistory.isEmpty ?? true)
+            }
             item.isNavigational = true
             return item
         case .navigationForward:
-            let item = button(.navigationForward, symbol: "chevron.right", label: "前进",
-                              toolTip: "前进", action: #selector(goForward))
+            let item = glassButton(.navigationForward, symbol: "chevron.right", label: "前进",
+                                   toolTip: "前进", action: #selector(goForward)) { [weak self] in
+                !(self?.forwardHistory.isEmpty ?? true)
+            }
             item.isNavigational = true
             return item
         case .viewMode:
@@ -1610,7 +1702,7 @@ extension BrowserController: NSToolbarDelegate {
         case .zoomLevel:
             let control = NSSegmentedControl()
             control.segmentCount = 2
-            control.segmentStyle = .automatic
+            control.segmentStyle = .separated
             control.trackingMode = .momentary
             // −/+ 是**照片大小**：− 让照片变小、一行更多张，和苹果相册一致（`GridZoom` 的顺序是
             // 9/7/5/3，`stepZoom(-1)` 走向 9）。以前这里写的是「每行少一张」，方向和实际效果正相反。
@@ -1620,7 +1712,8 @@ extension BrowserController: NSToolbarDelegate {
             control.setToolTip("放大缩略图（一行更少张）", forSegment: 1)
             control.target = self
             control.action = #selector(zoomSegmentPressed(_:))
-            let item = glassItem(.zoomLevel, label: "缩略图大小", control: control, actions: [
+            let item = glassItem(.zoomLevel, label: "缩略图大小", control: control,
+                                 showsInnerTrack: true, actions: [
                 NSMenuItem(title: "缩小缩略图", action: #selector(zoomOut), keyEquivalent: ""),
                 NSMenuItem(title: "放大缩略图", action: #selector(zoomIn), keyEquivalent: "")
             ])
@@ -1644,37 +1737,43 @@ extension BrowserController: NSToolbarDelegate {
         case .photoSearch:
             return makeFixedSearchItem()
         case .photoInfo:
-            return button(.photoInfo, symbol: "sidebar.right", label: "信息",
-                          toolTip: "照片信息", action: #selector(toggleInspector))
+            let item = glassButton(.photoInfo, symbol: "sidebar.right", label: "信息",
+                                   toolTip: "照片信息", action: #selector(toggleInspector))
+            item.setActive(inspectorVisible)
+            return item
         case .openFolder:
-            return button(.openFolder, symbol: "folder.badge.plus", label: "打开",
-                          toolTip: "打开文件夹", action: #selector(openFolder))
+            return glassButton(.openFolder, symbol: "folder.badge.plus", label: "打开",
+                               toolTip: "打开文件夹", action: #selector(openFolder))
         default:
             return nil
         }
     }
 
-    private func button(_ identifier: NSToolbarItem.Identifier, symbol: String, label: String,
-                        toolTip: String, action: Selector) -> NSToolbarItem {
-        let item = NSToolbarItem(itemIdentifier: identifier)
-        item.image = toolbarSymbol(symbol, label: label)
-        item.label = label
-        item.paletteLabel = label
-        item.toolTip = toolTip
-        item.isBordered = true
-        item.target = self
-        item.action = action
+    private func glassButton(_ identifier: NSToolbarItem.Identifier, symbol: String, label: String,
+                             toolTip: String, action: Selector,
+                             isEnabledProvider: (() -> Bool)? = nil) -> GlassButtonToolbarItem {
+        let item = GlassButtonToolbarItem(
+            identifier,
+            image: toolbarSymbol(symbol, label: label),
+            label: label,
+            toolTip: toolTip,
+            target: self,
+            action: action,
+            isEnabledProvider: isEnabledProvider
+        )
         return item
     }
 
     private func toolbarSymbol(_ symbol: String, label: String) -> NSImage? {
         NSImage(systemSymbolName: symbol, accessibilityDescription: label)?
-            .withSymbolConfiguration(.init(pointSize: 16, weight: .medium))
+            .withSymbolConfiguration(.init(pointSize: 15.5, weight: .medium))
     }
 
     private func glassItem(_ identifier: NSToolbarItem.Identifier, label: String,
-                           control: NSSegmentedControl, actions: [NSMenuItem]) -> NSToolbarItem {
-        let item = GlassToolbarItem(identifier, control: control)
+                           control: NSSegmentedControl,
+                           showsInnerTrack: Bool = false,
+                           actions: [NSMenuItem]) -> NSToolbarItem {
+        let item = GlassToolbarItem(identifier, control: control, showsInnerTrack: showsInnerTrack)
         item.label = label
         item.paletteLabel = label
 
@@ -1700,25 +1799,10 @@ extension BrowserController: NSToolbarDelegate {
         return item
     }
 
-    /// 固定宽度的搜索框工具栏项：不再使用会自动折叠成圆图标的 `NSSearchToolbarItem`，彻底杜绝工具栏伸缩跳动。
+    /// 固定宽度的液态玻璃搜索框工具栏项：不再使用会自动折叠成圆图标的 `NSSearchToolbarItem`，彻底杜绝工具栏伸缩跳动。
     private func makeFixedSearchItem() -> NSToolbarItem {
         configureSearchField()
-        searchField.translatesAutoresizingMaskIntoConstraints = false
-        let box = NSView()
-        box.translatesAutoresizingMaskIntoConstraints = false
-        box.addSubview(searchField)
-        NSLayoutConstraint.activate([
-            box.widthAnchor.constraint(equalToConstant: 184),
-            box.heightAnchor.constraint(equalToConstant: 36),
-            searchField.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 4),
-            searchField.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -4),
-            searchField.centerYAnchor.constraint(equalTo: box.centerYAnchor)
-        ])
-        let item = NSToolbarItem(itemIdentifier: .photoSearch)
-        item.view = box
-        item.label = "搜索"
-        item.paletteLabel = "搜索"
-        return item
+        return GlassSearchToolbarItem(.photoSearch, searchField: searchField)
     }
 
     /// 固定宽度的全局「排序」下拉胶囊：与列表表头排序及「显示 → 排序」菜单双向同步，照片墙与列表均可直接一键排序且绝不跳位。
@@ -1757,8 +1841,206 @@ extension BrowserController: NSToolbarDelegate {
     }
 }
 
+/// 统一的内层液态玻璃高光胶囊轨道：
+/// 让非 `.tabs` 类工具栏项（返回/前进、缩放、排序、筛选、搜索、信息栏开关）在深浅色模式下都具备与视图切换器一致的双层玻璃折射边缘与激活液滴质感。
+final class GlassInnerTrackView: NSView {
+    var onAppearanceChange: ((Bool) -> Void)?
+    var isHighlightedGlass = false {
+        didSet {
+            if isHighlightedGlass != oldValue { refreshColors() }
+        }
+    }
+    var showsCenterDivider = false {
+        didSet { dividerLayer.isHidden = !showsCenterDivider }
+    }
+
+    var isDarkAppearance: Bool {
+        effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    }
+
+    private let dividerLayer = CALayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerCurve = .continuous
+        dividerLayer.isHidden = true
+        layer?.addSublayer(dividerLayer)
+        refreshColors()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func layout() {
+        super.layout()
+        layer?.cornerRadius = bounds.height * 0.5
+        let divH = max(12, bounds.height - 12)
+        dividerLayer.frame = CGRect(x: floor(bounds.midX), y: floor((bounds.height - divH) * 0.5),
+                                    width: 1, height: divH)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        refreshColors()
+        onAppearanceChange?(isDarkAppearance)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshColors()
+        onAppearanceChange?(isDarkAppearance)
+    }
+
+    private func refreshColors() {
+        let isDark = isDarkAppearance
+        let fill: NSColor
+        let border: NSColor
+        let divider: NSColor
+        if isDark {
+            fill = isHighlightedGlass
+                ? NSColor(calibratedWhite: 1.0, alpha: 0.20)
+                : NSColor(calibratedWhite: 1.0, alpha: 0.085)
+            border = isHighlightedGlass
+                ? NSColor(calibratedWhite: 1.0, alpha: 0.36)
+                : NSColor(calibratedWhite: 1.0, alpha: 0.18)
+            divider = NSColor(calibratedWhite: 1.0, alpha: 0.16)
+        } else {
+            fill = isHighlightedGlass
+                ? NSColor(calibratedWhite: 1.0, alpha: 0.86)
+                : NSColor(calibratedWhite: 1.0, alpha: 0.52)
+            border = isHighlightedGlass
+                ? NSColor(calibratedWhite: 1.0, alpha: 0.96)
+                : NSColor(calibratedWhite: 0.0, alpha: 0.09)
+            divider = NSColor(calibratedWhite: 0.0, alpha: 0.11)
+        }
+        layer?.backgroundColor = fill.cgColor
+        layer?.borderColor = border.cgColor
+        layer?.borderWidth = 0.75
+        dividerLayer.backgroundColor = divider.cgColor
+    }
+}
+
+final class GlassButtonToolbarItem: NSToolbarItem {
+    let glass = NSGlassEffectView()
+    private let innerTrack = GlassInnerTrackView()
+    private let button = NSButton()
+    private let isEnabledProvider: (() -> Bool)?
+
+    private static let capsuleHeight: CGFloat = 36
+    private static let capsuleWidth: CGFloat = 42
+
+    init(_ identifier: NSToolbarItem.Identifier,
+         image: NSImage?,
+         label: String,
+         toolTip: String,
+         target: AnyObject,
+         action: Selector,
+         isEnabledProvider: (() -> Bool)? = nil) {
+        self.isEnabledProvider = isEnabledProvider
+        super.init(itemIdentifier: identifier)
+
+        innerTrack.translatesAutoresizingMaskIntoConstraints = false
+        button.title = ""
+        button.image = image
+        button.imagePosition = .imageOnly
+        button.isBordered = false
+        button.target = target
+        button.action = action
+        button.toolTip = toolTip
+        button.setAccessibilityLabel(label)
+        button.translatesAutoresizingMaskIntoConstraints = false
+
+        let content = NSView()
+        content.addSubview(innerTrack)
+        content.addSubview(button)
+        NSLayoutConstraint.activate([
+            content.widthAnchor.constraint(equalToConstant: Self.capsuleWidth),
+            content.heightAnchor.constraint(equalToConstant: Self.capsuleHeight),
+            innerTrack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 4),
+            innerTrack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -4),
+            innerTrack.topAnchor.constraint(equalTo: content.topAnchor, constant: 4),
+            innerTrack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -4),
+            button.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            button.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            button.topAnchor.constraint(equalTo: content.topAnchor),
+            button.bottomAnchor.constraint(equalTo: content.bottomAnchor)
+        ])
+
+        glass.cornerRadius = Self.capsuleHeight / 2
+        glass.effectIsInteractive = true
+        glass.contentView = content
+
+        let holder = NSStackView(views: [glass])
+        holder.edgeInsets = NSEdgeInsets(top: 0, left: 3, bottom: 0, right: 3)
+        view = holder
+        isBordered = false
+        self.label = label
+        self.paletteLabel = label
+        self.toolTip = toolTip
+
+        let overflow = NSMenuItem(title: label, action: action, keyEquivalent: "")
+        overflow.target = target
+        menuFormRepresentation = overflow
+    }
+
+    func setActive(_ active: Bool) {
+        innerTrack.isHighlightedGlass = active
+        button.contentTintColor = active ? .controlAccentColor : .labelColor
+    }
+
+    override func validate() {
+        guard let isEnabledProvider else { return }
+        let allowed = isEnabledProvider()
+        isEnabled = allowed
+        button.isEnabled = allowed
+        innerTrack.alphaValue = allowed ? 1.0 : 0.45
+    }
+}
+
+final class GlassSearchToolbarItem: NSToolbarItem {
+    let glass = NSGlassEffectView()
+    private let innerTrack = GlassInnerTrackView()
+
+    private static let capsuleHeight: CGFloat = 36
+    private static let capsuleWidth: CGFloat = 192
+
+    init(_ identifier: NSToolbarItem.Identifier, searchField: NSSearchField) {
+        super.init(itemIdentifier: identifier)
+
+        innerTrack.translatesAutoresizingMaskIntoConstraints = false
+        searchField.translatesAutoresizingMaskIntoConstraints = false
+
+        let content = NSView()
+        content.addSubview(innerTrack)
+        content.addSubview(searchField)
+        NSLayoutConstraint.activate([
+            content.widthAnchor.constraint(equalToConstant: Self.capsuleWidth),
+            content.heightAnchor.constraint(equalToConstant: Self.capsuleHeight),
+            innerTrack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 4),
+            innerTrack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -4),
+            innerTrack.topAnchor.constraint(equalTo: content.topAnchor, constant: 4),
+            innerTrack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -4),
+            searchField.leadingAnchor.constraint(equalTo: innerTrack.leadingAnchor, constant: 8),
+            searchField.trailingAnchor.constraint(equalTo: innerTrack.trailingAnchor, constant: -6),
+            searchField.centerYAnchor.constraint(equalTo: content.centerYAnchor)
+        ])
+
+        glass.cornerRadius = Self.capsuleHeight / 2
+        glass.effectIsInteractive = true
+        glass.contentView = content
+
+        let holder = NSStackView(views: [glass])
+        holder.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 4)
+        view = holder
+        isBordered = false
+        label = "搜索"
+        paletteLabel = "搜索"
+    }
+}
+
 final class FilterToolbarItem: NSToolbarItem {
     let glass = NSGlassEffectView()
+    private let innerTrack = GlassInnerTrackView()
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "筛选")
     private let chevronView = NSImageView()
@@ -1767,12 +2049,13 @@ final class FilterToolbarItem: NSToolbarItem {
     private(set) var currentFilter: ContentFilter = .all
 
     private static let capsuleHeight: CGFloat = 36
-    private static let capsuleWidth: CGFloat = 86
+    private static let capsuleWidth: CGFloat = 90
 
     init(_ identifier: NSToolbarItem.Identifier, onSelect: @escaping (ContentFilter) -> Void) {
         self.onSelect = onSelect
         super.init(itemIdentifier: identifier)
 
+        innerTrack.translatesAutoresizingMaskIntoConstraints = false
         iconView.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.alignment = .center
@@ -1791,15 +2074,19 @@ final class FilterToolbarItem: NSToolbarItem {
         trigger.translatesAutoresizingMaskIntoConstraints = false
 
         let content = NSView()
-        for sub in [iconView, titleLabel, chevronView, trigger] { content.addSubview(sub) }
+        for sub in [innerTrack, iconView, titleLabel, chevronView, trigger] { content.addSubview(sub) }
         NSLayoutConstraint.activate([
             content.widthAnchor.constraint(equalToConstant: Self.capsuleWidth),
             content.heightAnchor.constraint(equalToConstant: Self.capsuleHeight),
-            iconView.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+            innerTrack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 4),
+            innerTrack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -4),
+            innerTrack.topAnchor.constraint(equalTo: content.topAnchor, constant: 4),
+            innerTrack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -4),
+            iconView.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 13),
             iconView.centerYAnchor.constraint(equalTo: content.centerYAnchor),
             iconView.widthAnchor.constraint(equalToConstant: 15),
             iconView.heightAnchor.constraint(equalToConstant: 15),
-            chevronView.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -11),
+            chevronView.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
             chevronView.centerYAnchor.constraint(equalTo: content.centerYAnchor),
             chevronView.widthAnchor.constraint(equalToConstant: 10),
             titleLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 3),
@@ -1816,27 +2103,46 @@ final class FilterToolbarItem: NSToolbarItem {
         glass.contentView = content
 
         let holder = NSStackView(views: [glass])
-        holder.edgeInsets = NSEdgeInsets(top: 0, left: 5, bottom: 0, right: 5)
+        holder.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 4)
         view = holder
         isBordered = false
         label = "筛选"
         paletteLabel = "筛选"
+        innerTrack.onAppearanceChange = { [weak self] _ in
+            guard let self else { return }
+            self.refreshFilterAppearance()
+        }
         apply(filter: .all)
     }
 
     func apply(filter: ContentFilter) {
         currentFilter = filter
-        let active = filter != .all
-        let tint: NSColor = active ? .controlAccentColor : .labelColor
+        refreshFilterAppearance()
+        rebuildOverflowMenu()
+    }
+
+    private func refreshFilterAppearance() {
+        let active = currentFilter != .all
+        innerTrack.isHighlightedGlass = active
+        let isDark = innerTrack.isDarkAppearance
+        let primary = isDark ? NSColor(calibratedWhite: 1.0, alpha: 0.92) : NSColor(calibratedWhite: 0.0, alpha: 0.86)
+        let secondary = isDark ? NSColor(calibratedWhite: 1.0, alpha: 0.65) : NSColor(calibratedWhite: 0.0, alpha: 0.55)
+        let tint: NSColor = active ? .controlAccentColor : primary
         let symbol = active ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease"
         iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "筛选")?
             .withSymbolConfiguration(.init(pointSize: 13.5, weight: .medium))
         iconView.contentTintColor = tint
-        titleLabel.stringValue = active ? filter.title : "筛选"
-        titleLabel.font = .systemFont(ofSize: 12, weight: active ? .semibold : .medium)
-        titleLabel.textColor = tint
-        chevronView.contentTintColor = active ? .controlAccentColor : .secondaryLabelColor
-        rebuildOverflowMenu()
+        let text = active ? currentFilter.title : "筛选"
+        let font = NSFont.systemFont(ofSize: 12, weight: active ? .semibold : .medium)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        paragraph.lineBreakMode = .byClipping
+        titleLabel.attributedStringValue = NSAttributedString(string: text, attributes: [
+            .font: font,
+            .foregroundColor: tint,
+            .paragraphStyle: paragraph
+        ])
+        chevronView.contentTintColor = active ? .controlAccentColor : secondary
     }
 
     private func buildMenu() -> NSMenu {
@@ -1872,6 +2178,7 @@ final class FilterToolbarItem: NSToolbarItem {
 
 final class SortToolbarItem: NSToolbarItem {
     let glass = NSGlassEffectView()
+    private let innerTrack = GlassInnerTrackView()
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "名称 ↑")
     private let chevronView = NSImageView()
@@ -1882,7 +2189,7 @@ final class SortToolbarItem: NSToolbarItem {
     private(set) var currentAscending: Bool = true
 
     private static let capsuleHeight: CGFloat = 36
-    private static let capsuleWidth: CGFloat = 92
+    private static let capsuleWidth: CGFloat = 96
 
     init(_ identifier: NSToolbarItem.Identifier,
          onSelectKey: @escaping (SortKey) -> Void,
@@ -1891,6 +2198,7 @@ final class SortToolbarItem: NSToolbarItem {
         self.onSelectDirection = onSelectDirection
         super.init(itemIdentifier: identifier)
 
+        innerTrack.translatesAutoresizingMaskIntoConstraints = false
         iconView.translatesAutoresizingMaskIntoConstraints = false
         iconView.image = NSImage(systemSymbolName: "arrow.up.arrow.down", accessibilityDescription: "排序")?
             .withSymbolConfiguration(.init(pointSize: 12.5, weight: .medium))
@@ -1917,15 +2225,19 @@ final class SortToolbarItem: NSToolbarItem {
         trigger.translatesAutoresizingMaskIntoConstraints = false
 
         let content = NSView()
-        for sub in [iconView, titleLabel, chevronView, trigger] { content.addSubview(sub) }
+        for sub in [innerTrack, iconView, titleLabel, chevronView, trigger] { content.addSubview(sub) }
         NSLayoutConstraint.activate([
             content.widthAnchor.constraint(equalToConstant: Self.capsuleWidth),
             content.heightAnchor.constraint(equalToConstant: Self.capsuleHeight),
-            iconView.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 11),
+            innerTrack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 4),
+            innerTrack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -4),
+            innerTrack.topAnchor.constraint(equalTo: content.topAnchor, constant: 4),
+            innerTrack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -4),
+            iconView.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
             iconView.centerYAnchor.constraint(equalTo: content.centerYAnchor),
             iconView.widthAnchor.constraint(equalToConstant: 14),
             iconView.heightAnchor.constraint(equalToConstant: 14),
-            chevronView.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -10),
+            chevronView.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -11),
             chevronView.centerYAnchor.constraint(equalTo: content.centerYAnchor),
             chevronView.widthAnchor.constraint(equalToConstant: 10),
             titleLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 2),
@@ -1942,19 +2254,39 @@ final class SortToolbarItem: NSToolbarItem {
         glass.contentView = content
 
         let holder = NSStackView(views: [glass])
-        holder.edgeInsets = NSEdgeInsets(top: 0, left: 5, bottom: 0, right: 5)
+        holder.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 4)
         view = holder
         isBordered = false
         label = "排序"
         paletteLabel = "排序"
+        innerTrack.onAppearanceChange = { [weak self] _ in
+            self?.refreshSortAppearance()
+        }
         apply(sortKey: .name, ascending: true)
     }
 
     func apply(sortKey: SortKey, ascending: Bool) {
         currentKey = sortKey
         currentAscending = ascending
-        titleLabel.stringValue = "\(sortKey.shortTitle)\(ascending ? " ↑" : " ↓")"
+        refreshSortAppearance()
         rebuildOverflowMenu()
+    }
+
+    private func refreshSortAppearance() {
+        let isDark = innerTrack.isDarkAppearance
+        let primary = isDark ? NSColor(calibratedWhite: 1.0, alpha: 0.92) : NSColor(calibratedWhite: 0.0, alpha: 0.86)
+        let secondary = isDark ? NSColor(calibratedWhite: 1.0, alpha: 0.65) : NSColor(calibratedWhite: 0.0, alpha: 0.55)
+        iconView.contentTintColor = primary
+        chevronView.contentTintColor = secondary
+        let text = "\(currentKey.shortTitle)\(currentAscending ? " ↑" : " ↓")"
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        paragraph.lineBreakMode = .byClipping
+        titleLabel.attributedStringValue = NSAttributedString(string: text, attributes: [
+            .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+            .foregroundColor: primary,
+            .paragraphStyle: paragraph
+        ])
     }
 
     private func buildMenu() -> NSMenu {
@@ -2005,17 +2337,29 @@ final class SortToolbarItem: NSToolbarItem {
 final class GlassToolbarItem: NSToolbarItem {
     let control: NSSegmentedControl
     let glass = NSGlassEffectView()
+    private let innerTrack = GlassInnerTrackView()
 
     private static let capsuleHeight: CGFloat = 36
     private static let segmentWidth: CGFloat = 34
 
-    init(_ identifier: NSToolbarItem.Identifier, control: NSSegmentedControl) {
+    init(_ identifier: NSToolbarItem.Identifier, control: NSSegmentedControl, showsInnerTrack: Bool = false) {
         self.control = control
         super.init(itemIdentifier: identifier)
 
         control.controlSize = .large
         for index in 0..<control.segmentCount { control.setWidth(Self.segmentWidth, forSegment: index) }
         let content = NSView()
+        if showsInnerTrack {
+            innerTrack.showsCenterDivider = control.segmentCount == 2
+            innerTrack.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(innerTrack)
+            NSLayoutConstraint.activate([
+                innerTrack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 4),
+                innerTrack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -4),
+                innerTrack.topAnchor.constraint(equalTo: content.topAnchor, constant: 4),
+                innerTrack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -4)
+            ])
+        }
         control.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(control)
         NSLayoutConstraint.activate([
@@ -2024,14 +2368,13 @@ final class GlassToolbarItem: NSToolbarItem {
             control.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 4),
             control.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -4)
         ])
-        // Match the height and centerline of AppKit's native unified toolbar buttons.
         glass.cornerRadius = Self.capsuleHeight / 2
         glass.effectIsInteractive = true
         glass.contentView = content
 
         // 自带材质的工具栏项也需要间距，否则相邻的两组玻璃会融合。
         let holder = NSStackView(views: [glass])
-        holder.edgeInsets = NSEdgeInsets(top: 0, left: 5, bottom: 0, right: 5)
+        holder.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 4)
         view = holder
         isBordered = false
     }
