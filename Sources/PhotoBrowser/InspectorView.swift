@@ -55,7 +55,7 @@ final class InspectorView: AppearanceAwareView {
 
     /// 参照访达右侧预览栏：顶部直接显示选中文件的高清缩略图，下方保留完整可过滤的 EXIFTool 元数据。
     var previewImageProvider: ((MediaItem) -> CGImage?)?
-    private let previewContainer = NSView()
+    private let previewContainer = AppearanceAwareView()
     private let previewCanvas = InspectorPreviewCanvas()
     private let previewDecodeQueue = DispatchQueue(label: "PhotoBrowser.inspectorPreview", qos: .userInitiated)
     private let titleLabel = Theme.label("元数据", size: 13, weight: .semibold, color: Theme.primaryText)
@@ -116,10 +116,9 @@ final class InspectorView: AppearanceAwareView {
         statusLabel.lineBreakMode = .byTruncatingTail
 
         previewContainer.translatesAutoresizingMaskIntoConstraints = false
-        previewContainer.wantsLayer = true
+        previewContainer.fillColor = NSColor.labelColor.withAlphaComponent(0.04)
         previewContainer.layer?.cornerRadius = 8
         previewContainer.layer?.masksToBounds = true
-        previewContainer.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.04).cgColor
         previewContainer.isHidden = true
 
         previewCanvas.translatesAutoresizingMaskIntoConstraints = false

@@ -255,6 +255,11 @@ private final class SidebarCell: NSTableCellView {
         didSet { applyColors() }
     }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyColors()
+    }
+
     func configure(_ title: String, symbol: String, isSection: Bool, isVolume: Bool) {
         label.stringValue = isSection ? title.uppercased() : title
         icon.isHidden = isSection

@@ -89,6 +89,7 @@ public final class ThumbnailPipeline {
     public var diskCache: ThumbnailCache?
     public private(set) var readBudget: Int
     public var targetPixelSize = 0
+    public var maxConcurrentJobs = 2
     public var requestedPixelSize: ((Int) -> Int)?
     public var maxPixelSize: Int {
         didSet {
@@ -279,7 +280,8 @@ public final class ThumbnailPipeline {
     private func pump() {
         guard !paused else { return }
         let stale = inFlight.contains { !isNeeded($0) }
-        let limit = stale ? 3 : 2
+        let base = max(1, maxConcurrentJobs)
+        let limit = stale ? base + 1 : base
         guard inFlight.count < limit else { return }
         var foregroundPending = false
         for index in wanted {

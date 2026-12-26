@@ -1481,6 +1481,15 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         (toolbarItem(.contentFilter) as? FilterToolbarItem)?.apply(filter: session.filter)
     }
 
+    @objc func setAppearanceMode(_ sender: Any?) {
+        guard let raw = (sender as? NSMenuItem)?.representedObject as? String,
+              let mode = AppAppearanceMode(rawValue: raw) else { return }
+        AppPreferences.appearanceMode = mode
+        Task { @MainActor in
+            SettingsWindowController.shared.model.refreshPreferences()
+        }
+    }
+
     @objc private func searchChanged() {
         session.searchText = searchField.stringValue
     }
@@ -1534,6 +1543,11 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         case #selector(setViewMode):
             if let raw = menuItem.representedObject as? Int {
                 menuItem.state = raw == viewMode.rawValue ? .on : .off
+            }
+            return true
+        case #selector(setAppearanceMode):
+            if let raw = menuItem.representedObject as? String {
+                menuItem.state = raw == AppPreferences.appearanceMode.rawValue ? .on : .off
             }
             return true
         case #selector(setContentFilter):

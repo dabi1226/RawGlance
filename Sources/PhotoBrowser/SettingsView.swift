@@ -13,6 +13,7 @@ final class CacheSettingsModel: ObservableObject {
     weak var browser: BrowserController?
 
     @Published var selectedTab = 0
+    @Published var appearanceMode: AppAppearanceMode = AppPreferences.appearanceMode
     @Published var spacebarMode: SpacebarPreviewMode = AppPreferences.spacebarPreviewMode
     @Published var closeBehavior: CloseWindowBehavior = AppPreferences.closeWindowBehavior
 
@@ -48,9 +49,15 @@ final class CacheSettingsModel: ObservableObject {
     }
 
     func refreshPreferences() {
+        appearanceMode = AppPreferences.appearanceMode
         spacebarMode = AppPreferences.spacebarPreviewMode
         closeBehavior = AppPreferences.closeWindowBehavior
         limitGiB = Self.storedLimitGiB()
+    }
+
+    func applyAppearanceMode(_ mode: AppAppearanceMode) {
+        appearanceMode = mode
+        AppPreferences.appearanceMode = mode
     }
 
     func applySpacebarMode(_ mode: SpacebarPreviewMode) {
@@ -198,7 +205,27 @@ struct SettingsView: View {
     }
 
     private var generalTab: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
+            GroupBox("外观主题") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Picker("界面外观", selection: Binding(
+                        get: { model.appearanceMode },
+                        set: { model.applyAppearanceMode($0) })) {
+                        ForEach(AppAppearanceMode.allCases, id: \.self) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    Text(model.appearanceMode.detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+            }
+
             GroupBox("空格键预览") {
                 VStack(alignment: .leading, spacing: 10) {
                     Picker("按空格键时", selection: Binding(
@@ -501,7 +528,23 @@ struct OnboardingView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
 
-                HStack(spacing: 16) {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("界面外观")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Picker("", selection: Binding(
+                            get: { model.appearanceMode },
+                            set: { model.applyAppearanceMode($0) })) {
+                            ForEach(AppAppearanceMode.allCases, id: \.self) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
                     VStack(alignment: .leading, spacing: 4) {
                         Text("按空格键时")
                             .font(.caption)
@@ -563,7 +606,7 @@ struct OnboardingView: View {
         .padding(.horizontal, 26)
         .padding(.top, 20)
         .padding(.bottom, 22)
-        .frame(width: 590)
+        .frame(width: 672)
         .background(Color(nsColor: .windowBackgroundColor))
     }
 

@@ -1,6 +1,39 @@
 import AppKit
 
-/// 全局交互偏好：供设置页、欢迎页、主窗口与快捷键分发共同读写。
+/// 全局交互与外观偏好：供设置页、欢迎页、主窗口与菜单栏共同读写。
+enum AppAppearanceMode: String, CaseIterable {
+    case system = "system"
+    case light = "light"
+    case dark = "dark"
+
+    var title: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light: return "浅色"
+        case .dark: return "深色"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .system:
+            return "自动跟随 macOS 系统外观设置，日间与夜间切换时界面实时同步换色。"
+        case .light:
+            return "始终保持清爽的日间浅色界面，不受系统深色模式影响。"
+        case .dark:
+            return "始终保持暗房级深色界面，方便白天在浅色系统下专注审片与判断曝光。"
+        }
+    }
+
+    var nsAppearance: NSAppearance? {
+        switch self {
+        case .system: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
+        }
+    }
+}
+
 enum SpacebarPreviewMode: String, CaseIterable {
     case gallery = "gallery"
     case quickLook = "quickLook"
@@ -44,9 +77,32 @@ enum CloseWindowBehavior: String, CaseIterable {
 }
 
 enum AppPreferences {
+    static let appearanceModeKey = "AppAppearanceMode"
     static let spacebarModeKey = "SpacebarPreviewMode"
     static let closeBehaviorKey = "CloseWindowBehavior"
     static let lastDirectoryKey = "LastOpenedDirectoryPath"
+
+    static var appearanceMode: AppAppearanceMode {
+        get {
+            guard let raw = UserDefaults.standard.string(forKey: appearanceModeKey),
+                  let mode = AppAppearanceMode(rawValue: raw) else { return .system }
+            return mode
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: appearanceModeKey)
+            applyAppearance(newValue)
+        }
+    }
+
+    static func applyAppearance(_ mode: AppAppearanceMode = appearanceMode) {
+        let target = mode.nsAppearance
+        NSApp?.appearance = target
+        for window in NSApp?.windows ?? [] {
+            window.appearance = target
+            window.contentView?.needsDisplay = true
+            window.toolbar?.validateVisibleItems()
+        }
+    }
 
     static var spacebarPreviewMode: SpacebarPreviewMode {
         get {
@@ -107,6 +163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard !Self.isRunningTests else { return }
         AppDelegate.shared = self
+        AppPreferences.applyAppearance()
         browser = BrowserController()
         NSApp.mainMenu = AppMenus.make(browser: browser)
         browser.showWindow(nil)

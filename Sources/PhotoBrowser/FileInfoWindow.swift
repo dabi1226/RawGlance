@@ -427,10 +427,9 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
 
         let card = AppearanceAwareView()
         card.fillColor = NSColor.controlBackgroundColor
-        card.wantsLayer = true
+        card.borderColor = NSColor.separatorColor.withAlphaComponent(0.45)
         card.layer?.cornerRadius = 10
         card.layer?.borderWidth = 0.5
-        card.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
         card.translatesAutoresizingMaskIntoConstraints = false
 
         content.translatesAutoresizingMaskIntoConstraints = false

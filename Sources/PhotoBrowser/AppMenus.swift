@@ -89,6 +89,18 @@ enum AppMenus {
         add(viewMenu, "显示 / 隐藏侧边栏", #selector(BrowserController.toggleSidebar), "", browser)
         add(viewMenu, "显示 / 隐藏元数据面板", #selector(BrowserController.toggleInspector), "", browser)
         viewMenu.addItem(.separator())
+        let appearanceItem = NSMenuItem(title: "外观", action: nil, keyEquivalent: "")
+        let appearanceMenu = NSMenu(title: "外观")
+        for mode in AppAppearanceMode.allCases {
+            let item = appearanceMenu.addItem(withTitle: mode.title,
+                                              action: #selector(BrowserController.setAppearanceMode(_:)),
+                                              keyEquivalent: "")
+            item.target = browser
+            item.representedObject = mode.rawValue
+        }
+        appearanceItem.submenu = appearanceMenu
+        viewMenu.addItem(appearanceItem)
+        viewMenu.addItem(.separator())
         let filterItem = NSMenuItem(title: "筛选", action: nil, keyEquivalent: "")
         let filterMenu = NSMenu(title: "筛选")
         for filter in ContentFilter.allCases {

@@ -28,11 +28,14 @@ final class MediaGridViewController: NSViewController, MediaThumbnailSequence {
                 return try ThumbnailDecoder.decode(url: url, maxPixelSize: edge, satisfies: edge)
             },
             quickDecode: { url, edge in
-                guard MediaKind(extension: url.pathExtension) != .video else { return nil }
-                return try ThumbnailDecoder.decodeQuickly(url: url, maxPixelSize: edge, minimumEdge: 96)
+                // 照片墙直接展示高清正常比例缩略图：仅对内置高清预览的 RAW 容器走头部快取，
+                // 不再把普通 JPEG 里 160×120 的低清/4:3 信箱缩略图先塞上墙引起二次跳变。
+                guard ThumbnailDecoder.rawExtensions.contains(url.pathExtension.lowercased()) else { return nil }
+                return try ThumbnailDecoder.decodeQuickly(url: url, maxPixelSize: edge, minimumEdge: 320)
             },
             upgradesThumbnails: true
         )
+        pipeline.maxConcurrentJobs = 3
         pipeline.cancellableBoundedDecode = { [weak self] url, edge, knownSize, shouldContinue in
             if MediaKind(extension: url.pathExtension) == .video {
                 let poster = try VideoPosterStore.shared.poster(for: url, maxPixelSize: edge)
@@ -47,12 +50,12 @@ final class MediaGridViewController: NSViewController, MediaThumbnailSequence {
                                                shouldContinue: shouldContinue)
         }
         pipeline.cancellableQuickDecode = { [weak self] url, edge, knownSize, shouldContinue in
-            guard MediaKind(extension: url.pathExtension) != .video else { return nil }
+            guard ThumbnailDecoder.rawExtensions.contains(url.pathExtension.lowercased()) else { return nil }
             let budget = self?.session.volume == .network
                 ? ThumbnailDecoder.networkReadBudget
                 : ThumbnailDecoder.defaultReadBudget
             return try ThumbnailDecoder.decodeQuickly(url: url, maxPixelSize: edge, readBudget: budget,
-                                                      minimumEdge: 96, knownFileSize: knownSize,
+                                                      minimumEdge: 320, knownFileSize: knownSize,
                                                       shouldContinue: shouldContinue)
         }
         return pipeline
@@ -1097,7 +1100,9 @@ final class FillImageView: NSView {
     func setOutline(selected: Bool, folder: Bool) {
         CATransaction.begin(); CATransaction.setDisableActions(true)
         silhouette.borderWidth = selected ? 3 : (folder ? 1 : 0)
-        silhouette.borderColor = (selected ? NSColor.controlAccentColor : Theme.separator).cgColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            silhouette.borderColor = (selected ? NSColor.controlAccentColor : Theme.separator).cgColor
+        }
         CATransaction.commit()
     }
 

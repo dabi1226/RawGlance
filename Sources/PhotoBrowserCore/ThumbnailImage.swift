@@ -416,20 +416,182 @@ public enum ThumbnailDecoder {
     ///     file really carries, not of what ImageIO could have synthesized from the image.
     public static func embeddedThumbnail(in data: Data, edge: Int, usableAs required: Int = 0) -> CGImage? {
         guard !data.isEmpty else { return nil }
-        let bytes = isJPEG(data) ? jpegMetadata(data) : data
+        let isJPEGBuffer = isJPEG(data)
+        let bytes = isJPEGBuffer ? jpegMetadata(data) : data
         let source = CGImageSourceCreateIncremental([kCGImageSourceShouldCache: false] as CFDictionary)
         CGImageSourceUpdateData(source, bytes as CFData, false)
         guard CGImageSourceGetCount(source) > 0 else { return nil }
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let imageIOHadOrientation = (props?[kCGImagePropertyOrientation] as? NSNumber) != nil
+        guard var image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
             kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: max(1, edge),
             kCGImageSourceShouldCacheImmediately: true
         ] as CFDictionary) else { return nil }
+
+        // 1. 裁掉相机 DCF 规范在 4:3 (160×120) 内嵌缩略图上下（或预旋转后左右）填充的对称纯黑边，还原真实 3:2 / 16:9 画幅。
+        image = trimDCFBlackBars(image)
+
+        // 2. 真实相机 JPEG（如索尼/理光）的 APP1+APP2 头部常超过 64 KiB，`jpegMetadata` 在 SOF0 之前截断时
+        //    ImageIO 读不出主图 IFD0 的 Orientation（返回 nil），导致竖拍内嵌缩略图横躺。此时直接从 APP1 TIFF IFD0 补齐方向。
+        if isJPEGBuffer, !imageIOHadOrientation,
+           let exifOrientation = jpegExifOrientation(in: bytes),
+           (2...8).contains(exifOrientation) {
+            let needsAxisSwap = (5...8).contains(exifOrientation)
+            if !needsAxisSwap || image.width >= image.height,
+               let rotated = RawPreviewExtractor.orient(image, exifOrientation: exifOrientation) {
+                image = rotated
+            }
+        }
+
         guard required > 0 else { return image }
         // Within one rounding step of the request is enough: ImageIO answers a request for 480
         // with the exact size when the image has it, and with something smaller when it does not.
         guard min(image.width, image.height) >= Int(Double(required) * 0.9) else { return nil }
+        return image
+    }
+
+    /// 从 JPEG 头部的 `APP1 (Exif\0\0)` 段直接解析 TIFF `IFD0` 的 `Orientation (0x0112)` 标签。
+    private static func jpegExifOrientation(in data: Data) -> Int? {
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Int? in
+            guard let bytes = raw.bindMemory(to: UInt8.self).baseAddress else { return nil }
+            let count = raw.count
+            guard count > 16, bytes[0] == 0xFF, bytes[1] == 0xD8 else { return nil }
+            var offset = 2
+            while offset + 4 <= count, bytes[offset] == 0xFF {
+                while offset < count, bytes[offset] == 0xFF { offset += 1 }
+                if offset >= count { break }
+                let marker = bytes[offset]
+                offset += 1
+                if marker == 0xDA || marker == 0xD9 { break }
+                if marker == 0xD8 || (0xD0...0xD7).contains(marker) { continue }
+                guard offset + 2 <= count else { break }
+                let segLen = (Int(bytes[offset]) << 8) | Int(bytes[offset + 1])
+                guard segLen >= 2, offset + segLen <= count else { break }
+                let payloadStart = offset + 2
+                let payloadLen = segLen - 2
+                if marker == 0xE1, payloadLen >= 14,
+                   bytes[payloadStart] == 0x45,     // 'E'
+                   bytes[payloadStart + 1] == 0x78, // 'x'
+                   bytes[payloadStart + 2] == 0x69, // 'i'
+                   bytes[payloadStart + 3] == 0x66, // 'f'
+                   bytes[payloadStart + 4] == 0x00,
+                   bytes[payloadStart + 5] == 0x00 {
+                    let tiffStart = data.startIndex + payloadStart + 6
+                    let tiffEnd = data.startIndex + payloadStart + payloadLen
+                    let tiffSlice = data.subdata(in: tiffStart..<tiffEnd)
+                    if let ifd0 = RawPreviewExtractor.parseStandaloneTIFF(tiffSlice, requireAuthenticRoot: false),
+                       let orient = ifd0.tags[0x0112]?.first,
+                       (1...8).contains(Int(orient)) {
+                        return Int(orient)
+                    }
+                }
+                offset += segLen
+            }
+            return nil
+        }
+    }
+
+    /// 自动裁切相机在 160×120 / 320×240 等小尺寸 EXIF 缩略图上下或左右填充的对称纯黑信箱黑边。
+    private static func trimDCFBlackBars(_ image: CGImage) -> CGImage {
+        let w = image.width, h = image.height
+        guard w >= 64, h >= 48, max(w, h) <= 640 else { return image }
+        var rgba = [UInt8](repeating: 0, count: w * h * 4)
+        let rendered = rgba.withUnsafeMutableBytes { raw -> Bool in
+            guard let ctx = CGContext(
+                data: raw.baseAddress, width: w, height: h,
+                bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return false }
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard rendered else { return image }
+
+        func isBlackRow(_ y: Int) -> Bool {
+            var brightPixels = 0
+            var lumaSum = 0
+            let rowBase = y * w * 4
+            for x in 0..<w {
+                let i = rowBase + x * 4
+                let m = max(rgba[i], max(rgba[i + 1], rgba[i + 2]))
+                lumaSum += Int(m)
+                if m > 16 { brightPixels += 1 }
+            }
+            return brightPixels * 33 <= w && (lumaSum / w) <= 5
+        }
+
+        func rowHasContent(_ y: Int) -> Bool {
+            guard y >= 0, y < h else { return false }
+            var maxVal = 0
+            var sum = 0
+            let rowBase = y * w * 4
+            for x in 0..<w {
+                let i = rowBase + x * 4
+                let m = Int(max(rgba[i], max(rgba[i + 1], rgba[i + 2])))
+                sum += m
+                if m > maxVal { maxVal = m }
+            }
+            return (sum / w) >= 8 || maxVal >= 26
+        }
+
+        let maxRowBar = h / 4
+        var topBar = 0
+        while topBar < maxRowBar && isBlackRow(topBar) { topBar += 1 }
+        var bottomBar = 0
+        while bottomBar < maxRowBar && isBlackRow(h - 1 - bottomBar) { bottomBar += 1 }
+
+        if topBar >= 3, bottomBar >= 3, abs(topBar - bottomBar) <= 2,
+           rowHasContent(topBar) || rowHasContent(h - 1 - bottomBar) {
+            let bar = min(topBar, bottomBar)
+            if h - bar * 2 >= 48,
+               let cropped = image.cropping(to: CGRect(x: 0, y: bar, width: w, height: h - bar * 2)) {
+                return cropped
+            }
+        }
+
+        func isBlackCol(_ x: Int) -> Bool {
+            var brightPixels = 0
+            var lumaSum = 0
+            for y in 0..<h {
+                let i = (y * w + x) * 4
+                let m = max(rgba[i], max(rgba[i + 1], rgba[i + 2]))
+                lumaSum += Int(m)
+                if m > 16 { brightPixels += 1 }
+            }
+            return brightPixels * 33 <= h && (lumaSum / h) <= 5
+        }
+
+        func colHasContent(_ x: Int) -> Bool {
+            guard x >= 0, x < w else { return false }
+            var maxVal = 0
+            var sum = 0
+            for y in 0..<h {
+                let i = (y * w + x) * 4
+                let m = Int(max(rgba[i], max(rgba[i + 1], rgba[i + 2])))
+                sum += m
+                if m > maxVal { maxVal = m }
+            }
+            return (sum / h) >= 8 || maxVal >= 26
+        }
+
+        let maxColBar = w / 4
+        var leftBar = 0
+        while leftBar < maxColBar && isBlackCol(leftBar) { leftBar += 1 }
+        var rightBar = 0
+        while rightBar < maxColBar && isBlackCol(w - 1 - rightBar) { rightBar += 1 }
+
+        if leftBar >= 3, rightBar >= 3, abs(leftBar - rightBar) <= 2,
+           colHasContent(leftBar) || colHasContent(w - 1 - rightBar) {
+            let bar = min(leftBar, rightBar)
+            if w - bar * 2 >= 48,
+               let cropped = image.cropping(to: CGRect(x: bar, y: 0, width: w - bar * 2, height: h)) {
+                return cropped
+            }
+        }
+
         return image
     }
 
@@ -623,7 +785,7 @@ enum RawPreviewExtractor {
         let height: Int
     }
 
-    private struct IFDRecord {
+    struct IFDRecord {
         var tags: [UInt16: [UInt32]] = [:]
         var nextIFD: Int = 0
         var authenticHits: Int = 0
@@ -913,7 +1075,7 @@ enum RawPreviewExtractor {
                        headerLength: headerLen, type: type, uuid: uuid)
     }
 
-    private static func parseStandaloneTIFF(_ tiffData: Data, requireAuthenticRoot: Bool) -> IFDRecord? {
+    static func parseStandaloneTIFF(_ tiffData: Data, requireAuthenticRoot: Bool) -> IFDRecord? {
         guard tiffData.count >= 16 else { return nil }
         let b0 = tiffData[tiffData.startIndex]
         let b1 = tiffData[tiffData.startIndex + 1]

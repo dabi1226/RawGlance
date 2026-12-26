@@ -63,16 +63,32 @@ final class StableViewRowView: NSTableRowView {
 /// `viewDidChangeEffectiveAppearance()`, which this class does.
 class AppearanceAwareView: NSView {
     var fillColor: NSColor = .clear {
-        didSet { applyFillColor() }
+        didSet { applyLayerColors() }
+    }
+    var borderColor: NSColor? {
+        didSet { applyLayerColors() }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        applyLayerColors()
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        applyFillColor()
+        applyLayerColors()
     }
 
-    private func applyFillColor() {
+    private func applyLayerColors() {
         wantsLayer = true
-        layer?.backgroundColor = fillColor.cgColor
+        // `NSColor.cgColor` 解析的是 `NSAppearance.currentDrawing()` 而非视图自身的 `effectiveAppearance`；
+        // 在 `viewDidChangeEffectiveAppearance()` 回调中必须显式切入当前 `effectiveAppearance`，
+        // 否则系统实时切换日/夜间模式时 CALayer 会一直残留旧模式的背景色。
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = fillColor.cgColor
+            if let borderColor {
+                layer?.borderColor = borderColor.cgColor
+            }
+        }
     }
 }

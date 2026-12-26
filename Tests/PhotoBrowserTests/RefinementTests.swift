@@ -866,16 +866,41 @@ final class RefinementTests: WallTestCase {
         let styleItem = try XCTUnwrap(toolbar.items.first { $0.itemIdentifier == .gridStyle } as? GlassToolbarItem)
         XCTAssertEqual(styleItem.control.role, .tabs)
 
-        // 4. 设置偏好：空格预览方式（内建大图画廊 vs 系统快速查看）与关闭窗口行为（仅关闭窗口 vs 直接退出）持久化往返。
+        // 4. 设置偏好：外观主题（跟随系统/浅色/深色）、空格预览方式与关闭窗口行为持久化往返，以及实时切换日/夜间模式时侧栏与底栏背景色同步刷新。
+        let origAppearance = UserDefaults.standard.string(forKey: AppPreferences.appearanceModeKey)
         let origSpace = UserDefaults.standard.string(forKey: AppPreferences.spacebarModeKey)
         let origClose = UserDefaults.standard.string(forKey: AppPreferences.closeBehaviorKey)
         defer {
+            if let origAppearance { UserDefaults.standard.set(origAppearance, forKey: AppPreferences.appearanceModeKey) }
+            else { UserDefaults.standard.removeObject(forKey: AppPreferences.appearanceModeKey) }
+            AppPreferences.applyAppearance()
             if let origSpace { UserDefaults.standard.set(origSpace, forKey: AppPreferences.spacebarModeKey) }
             else { UserDefaults.standard.removeObject(forKey: AppPreferences.spacebarModeKey) }
             if let origClose { UserDefaults.standard.set(origClose, forKey: AppPreferences.closeBehaviorKey) }
             else { UserDefaults.standard.removeObject(forKey: AppPreferences.closeBehaviorKey) }
         }
+        func layerBrightness(_ cgColor: CGColor?) throws -> CGFloat {
+            let color = try XCTUnwrap(cgColor.flatMap { NSColor(cgColor: $0)?.usingColorSpace(.sRGB) })
+            return color.brightnessComponent
+        }
         let settingsModel = CacheSettingsModel(cache: ThumbnailCache(root: root.appendingPathComponent("PrefCache")))
+        settingsModel.applyAppearanceMode(.dark)
+        XCTAssertEqual(AppPreferences.appearanceMode, .dark)
+        window.displayIfNeeded()
+        let darkSidebarLuma = try layerBrightness(browser.sidebar.layer?.backgroundColor)
+        let darkStatusLuma = try layerBrightness(browser.statusBarForTesting.superview?.layer?.backgroundColor)
+        settingsModel.applyAppearanceMode(.light)
+        XCTAssertEqual(AppPreferences.appearanceMode, .light)
+        window.displayIfNeeded()
+        let lightSidebarLuma = try layerBrightness(browser.sidebar.layer?.backgroundColor)
+        let lightStatusLuma = try layerBrightness(browser.statusBarForTesting.superview?.layer?.backgroundColor)
+        XCTAssertGreaterThan(lightSidebarLuma, darkSidebarLuma + 0.4,
+                             "从深色切到浅色模式后，左侧栏背景色必须实时变为浅色（dark=\(darkSidebarLuma), light=\(lightSidebarLuma)）")
+        XCTAssertGreaterThan(lightStatusLuma, darkStatusLuma + 0.4,
+                             "从深色切到浅色模式后，底部路径栏背景色必须实时变为浅色（dark=\(darkStatusLuma), light=\(lightStatusLuma)）")
+        settingsModel.applyAppearanceMode(.system)
+        XCTAssertEqual(AppPreferences.appearanceMode, .system)
+
         settingsModel.applySpacebarMode(.quickLook)
         settingsModel.applyCloseBehavior(.quitApp)
         XCTAssertEqual(AppPreferences.spacebarPreviewMode, .quickLook)
@@ -884,6 +909,72 @@ final class RefinementTests: WallTestCase {
         settingsModel.applyCloseBehavior(.keepRunning)
         XCTAssertEqual(AppPreferences.spacebarPreviewMode, .gallery)
         XCTAssertEqual(AppPreferences.closeWindowBehavior, .keepRunning)
+
+        // 5. 相机 DCF 4:3 (160×120) 上下纯黑边 + 超长 APP2 挤出 SOF0 后的竖拍方向修正，以及照片墙不闪低清 JPEG 过渡态。
+        let thumbCtx = try XCTUnwrap(CGContext(
+            data: nil, width: 160, height: 120, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        thumbCtx.setFillColor(NSColor.black.cgColor)
+        thumbCtx.fill(CGRect(x: 0, y: 0, width: 160, height: 120))
+        thumbCtx.setFillColor(NSColor(calibratedRed: 0.25, green: 0.55, blue: 0.85, alpha: 1).cgColor)
+        thumbCtx.fill(CGRect(x: 0, y: 8, width: 160, height: 104))
+        let thumbJPEG = NSMutableData()
+        let thumbDest = try XCTUnwrap(CGImageDestinationCreateWithData(thumbJPEG, "public.jpeg" as CFString, 1, nil))
+        CGImageDestinationAddImage(thumbDest, try XCTUnwrap(thumbCtx.makeImage()),
+                                   [kCGImageDestinationLossyCompressionQuality: 0.95] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(thumbDest))
+
+        let syntheticCameraJPG = try buildCameraJPEGWithLetterboxExifAndLargeAPP2(
+            at: root.appendingPathComponent("RicohPortrait.JPG"),
+            embeddedThumb: thumbJPEG as Data,
+            orientation: 8
+        )
+        let fixedQuick = try XCTUnwrap(ThumbnailDecoder.decodeQuickly(
+            url: syntheticCameraJPG, maxPixelSize: 256, readBudget: 64 * 1024, minimumEdge: 96
+        ))
+        XCTAssertLessThan(fixedQuick.image.width, fixedQuick.image.height,
+                          "SOF0 被大段 APP2 挤出 64KB 窗口时，竖拍 JPEG 内嵌缩略图仍必须按 APP1 IFD0 旋转为竖图")
+        XCTAssertLessThanOrEqual(fixedQuick.image.width, 108,
+                                 "相机 DCF 160×120 上下各 8px 纯黑边必须被自动裁除（实际宽=\(fixedQuick.image.width)）")
+    }
+
+    /// 构造模拟索尼/理光真机的 JPEG：APP1 (IFD0 Orientation + IFD1 160×120 黑边缩略图) + 40KB APP2（把 SOF0 挤到 64KB 之后）。
+    private func buildCameraJPEGWithLetterboxExifAndLargeAPP2(at url: URL, embeddedThumb: Data, orientation: UInt16) throws -> URL {
+        let baseURL = root.appendingPathComponent("base-body.jpg")
+        try writeJPEG(baseURL, width: 600, height: 900, number: 5)
+        let baseBytes = try Data(contentsOf: baseURL)
+
+        func le16(_ v: UInt16) -> Data { var x = v.littleEndian; return Data(bytes: &x, count: 2) }
+        func le32(_ v: UInt32) -> Data { var x = v.littleEndian; return Data(bytes: &x, count: 4) }
+        func be16(_ v: UInt16) -> Data { var x = v.bigEndian; return Data(bytes: &x, count: 2) }
+
+        // TIFF: header(8) + IFD0(2 + 2*12 + 4 = 30 -> offset 8..38) + IFD1(2 + 3*12 + 4 = 42 -> offset 38..80) + thumb(offset 80..)
+        var tiff = Data([0x49, 0x49, 0x2A, 0x00]) + le32(8)
+        // IFD0: Make(0x010F), Orientation(0x0112), nextIFD = 38
+        tiff.append(le16(2))
+        tiff.append(le16(0x010F) + le16(2) + le32(4) + Data("RIC\0".utf8))
+        tiff.append(le16(0x0112) + le16(3) + le32(1) + le16(orientation) + le16(0))
+        tiff.append(le32(38))
+        // IFD1: Compression=6(0x0103), JPEGInterchangeFormat=80(0x0201), Length(0x0202)
+        tiff.append(le16(3))
+        tiff.append(le16(0x0103) + le16(3) + le32(1) + le16(6) + le16(0))
+        tiff.append(le16(0x0201) + le16(4) + le32(1) + le32(80))
+        tiff.append(le16(0x0202) + le16(4) + le32(1) + le32(UInt32(embeddedThumb.count)))
+        tiff.append(le32(0))
+        tiff.append(embeddedThumb)
+
+        let app1Payload = Data("Exif\0\0".utf8) + tiff
+        let app2Payload = Data("MPF\0".utf8) + Data(repeating: 0x33, count: 60 * 1024)
+
+        var out = Data([0xFF, 0xD8])
+        out.append(Data([0xFF, 0xE1]) + be16(UInt16(app1Payload.count + 2)) + app1Payload)
+        out.append(Data([0xFF, 0xE2]) + be16(UInt16(app2Payload.count + 2)) + app2Payload)
+        // Append everything from baseBytes after SOI (0xFF 0xD8)
+        out.append(baseBytes.dropFirst(2))
+        try out.write(to: url)
+        return url
     }
 
 }

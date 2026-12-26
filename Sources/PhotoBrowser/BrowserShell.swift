@@ -185,6 +185,11 @@ final class FolderAddressBar: NSPathControl, NSTextFieldDelegate {
         if editor.isHidden { super.draw(dirtyRect) }
     }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
     override func mouseDown(with event: NSEvent) {
         guard editor.isHidden else { return }
         let point = convert(event.locationInWindow, from: nil)
