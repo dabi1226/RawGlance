@@ -49,11 +49,11 @@ public enum MediaKind: String, CaseIterable, Codable {
 
     public var localizedName: String {
         switch self {
-        case .image: return "图片"
+        case .image: return L("图像")
         case .raw: return "RAW"
-        case .video: return "视频"
-        case .audio: return "音频"
-        case .other: return "其他"
+        case .video: return L("视频")
+        case .audio: return L("音频")
+        case .other: return L("其他")
         }
     }
 }
@@ -103,14 +103,10 @@ public struct MediaItem: Equatable, Codable {
 public enum MediaEnumerator {
     /// Ordered as requested: `ATTR_CMN_RETURNED_ATTRS` is always first so the parser can
     /// tell which attributes are actually present.
-    /// The attributes whose values were confirmed correct in every combination.
-    ///
-    /// `ATTR_CMN_FILEID` and `ATTR_CMN_FLAGS` are deliberately absent. The macOS SMB client
-    /// returns both of them wrong when they are requested in the same call — every entry came
-    /// back with a garbage identifier and a garbage flag word, which made 99 of 192 files look
-    /// hidden and disappear from the listing. Each one alone is correct, so they are fetched in
-    /// a second pass and joined by name.
-    private static func makeAttrList() -> attrlist {
+    /// On local disks the file ID lets a later edit detect a replacement with the
+    /// same name, length and timestamps. Keep the SMB request unchanged: combining
+    /// IDs and hidden flags has returned invalid fields on network volumes.
+    private static func makeAttrList(includeID: Bool = false) -> attrlist {
         var attrs = attrlist()
         attrs.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
         var common = attrgroup_t(0)
@@ -120,6 +116,7 @@ public enum MediaEnumerator {
         common |= attrgroup_t(ATTR_CMN_OBJTAG)
         common |= attrgroup_t(ATTR_CMN_MODTIME)
         common |= attrgroup_t(ATTR_CMN_CRTIME)
+        if includeID { common |= attrgroup_t(ATTR_CMN_FILEID) }
         attrs.commonattr = common
         var file = attrgroup_t(0)
         file |= attrgroup_t(ATTR_FILE_DATALENGTH)
@@ -161,7 +158,7 @@ public enum MediaEnumerator {
         guard fd >= 0 else {
             let code = errno
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [
-                NSLocalizedDescriptionKey: "无法打开目录（\(String(cString: strerror(code)))）"
+                NSLocalizedDescriptionKey: L("无法打开目录（%@）", String(cString: strerror(code)))
             ])
         }
         return fd
@@ -185,7 +182,8 @@ public enum MediaEnumerator {
         let fd = try openDirectory(directory)
         defer { close(fd) }
 
-        var attrs = makeAttrList()
+        let resolvedVolume = volume ?? VolumeKind.of(directory)
+        var attrs = makeAttrList(includeID: resolvedVolume == .local || resolvedVolume == .removable)
         let buffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 8)
         defer { buffer.deallocate() }
         var items: [MediaItem] = []
@@ -224,7 +222,6 @@ public enum MediaEnumerator {
             }
         }
         guard shouldContinue() else { throw CancellationError() }
-        let resolvedVolume = volume ?? VolumeKind.of(directory)
         if resolvedVolume == .network {
             return items
         }
@@ -250,7 +247,7 @@ public enum MediaEnumerator {
         let fd = open(directory.path, O_RDONLY | O_DIRECTORY, 0)
         guard fd >= 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [
-                NSLocalizedDescriptionKey: "无法打开目录（\(String(cString: strerror(errno)))）"
+                NSLocalizedDescriptionKey: L("无法打开目录（%@）", String(cString: strerror(errno)))
             ])
         }
         defer { close(fd) }
@@ -383,6 +380,11 @@ public enum MediaEnumerator {
             modified = Date(timeIntervalSinceReferenceDate: TimeInterval(seconds) - Date.timeIntervalBetween1970AndReferenceDate + TimeInterval(nanos) / 1_000_000_000)
             offset += 16
         }
+        var fileID: UInt64 = 0
+        if has(ATTR_CMN_FILEID) {
+            fileID = cursor.loadUnaligned(fromByteOffset: offset, as: UInt64.self)
+            offset += MemoryLayout<UInt64>.size
+        }
         if returned.fileattr & attrgroup_t(ATTR_FILE_DATALENGTH) != 0 {
             size = cursor.loadUnaligned(fromByteOffset: offset, as: Int64.self)
             offset += MemoryLayout<Int64>.size
@@ -396,7 +398,7 @@ public enum MediaEnumerator {
         let kind = isDirectory ? MediaKind.other : MediaKind(extension: (name as NSString).pathExtension)
         return MediaItem(url: directory.appendingPathComponent(name), name: name, kind: kind,
             isDirectory: isDirectory, size: isDirectory ? 0 : size,
-            modified: modified, created: created, fileID: 0)
+            modified: modified, created: created, fileID: fileID)
     }
 
     /// Used when the filesystem has no `getattrlistbulk` (some network mounts).

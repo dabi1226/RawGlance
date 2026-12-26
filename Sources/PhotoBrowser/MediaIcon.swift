@@ -4,11 +4,8 @@ import UniformTypeIdentifiers
 
 /// How a file is drawn when its tile has no pixels of its own.
 ///
-/// The wall, the list and the filmstrip all show the same thing for the same file, so the decision
-/// lives here rather than in three places: media kinds get an SF Symbol in the app's own visual
-/// language, and everything else gets the system's icon for its type — the same document, archive
-/// or script icon Finder shows — plus its extension in text, because a wall of unknown files with
-/// one generic glyph says nothing at all.
+/// The wall and list share icons. Media use SF Symbols, documents use the
+/// system icon for their type and an extension label.
 enum MediaIcon {
     /// SF Symbol for a kind that has one. Always non-empty so a cell can fall back to it.
     static func symbolName(forKind kind: MediaKind) -> String {
@@ -64,16 +61,17 @@ enum MediaIcon {
     static func badgeText(forKind kind: MediaKind, fileExtension ext: String) -> String? {
         let upper = ext.uppercased()
         if !upper.isEmpty { return upper }
-        return kind == .other ? "文件" : kind.localizedName
+        return kind == .other ? L("文件") : kind.localizedName
     }
 
     /// Tooltip for a tile: the name, plus what a double click does and anything the user cannot
     /// see from the tile itself.
     static func toolTip(for item: MediaItem) -> String {
-        if item.isDirectory { return item.name + " · 双击打开文件夹" }
+        if item.isDirectory { return item.name + L(" · 双击打开文件夹") }
         if item.kind == .video, !item.isNativelyPlayableVideo {
-            return item.name + " · 系统无法直接播放，双击用默认应用打开"
+            return item.name + L(" · 系统无法直接播放，双击用默认应用打开")
         }
-        return item.name + " · 双击用默认应用打开"
+        if item.kind == .other { return item.name + L(" · 双击用默认应用打开") }
+        return item.name
     }
 }

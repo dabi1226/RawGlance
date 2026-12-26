@@ -114,10 +114,16 @@ final class SelectionLabelTests: WallTestCase {
     private func makeBrowser(mode: ViewMode) throws -> BrowserController {
         let browser = BrowserController()
         browser.showWindow(nil)
-        browser.switchMode(mode)
+        if mode != .single { browser.switchMode(mode) }
         browser.open(library)
         XCTAssertTrue(spin { !browser.scanning && browser.session.items.count >= 12 },
                       "夹具目录必须先枚举完成")
+        XCTAssertTrue(browser.session.selection.isEmpty)
+        if mode == .single {
+            browser.session.selectFirst()
+            browser.openSelection()
+        }
+        XCTAssertEqual(browser.viewModeForTesting, "\(mode)")
         browser.window?.contentView?.layoutSubtreeIfNeeded()
         return browser
     }

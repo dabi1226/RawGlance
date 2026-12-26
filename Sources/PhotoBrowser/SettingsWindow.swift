@@ -1,81 +1,166 @@
 import AppKit
+import PhotoBrowserCore
 import SwiftUI
 
-/// 把 SwiftUI 的设置页和引导页包成 AppKit 窗口。
-///
-/// macOS 上 SwiftUI 的 `Settings` 场景只在 `App` 生命周期里有效，而这个 App 是 `NSApplicationMain`
-/// 的 AppKit 结构，所以这里直接建窗口、用 `NSHostingView` 装 SwiftUI 视图。互操作是官方支持的
-/// 路径，也是"新界面用 SwiftUI、老界面保持 AppKit"这两条线之间的接缝。
+/// 原生偏好设置工具栏负责切页。两页共用模型，切页不提交也不丢失缓存草稿。
 @MainActor
-final class SettingsWindowController {
+final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate {
     static let shared = SettingsWindowController()
     private static let onboardingShownKey = "HasShownOnboarding"
 
-    enum Section: Int, Hashable { case general, cache, about }
+    enum Section: String, CaseIterable {
+        case general, cache
+
+        var identifier: NSToolbarItem.Identifier { NSToolbarItem.Identifier(rawValue) }
+        var title: String { self == .general ? L("常规") : L("缓存") }
+        var symbol: String { self == .general ? "gearshape" : "internaldrive" }
+    }
 
     private var settingsWindow: NSWindow?
     private var onboardingWindow: NSWindow?
-    let model = CacheSettingsModel()
+    private weak var browser: BrowserController?
+    private var currentSection: Section?
+    lazy var model: CacheSettingsModel = {
+        let model = CacheSettingsModel()
+        model.presentConfirmation = { [weak self] request in self?.confirm(request) }
+        return model
+    }()
+    // 没有打开过设置时，退出不应为查询状态而初始化缓存。
+    var pendingCacheWrite: Task<Void, Never>? {
+        settingsWindow == nil ? nil : model.pendingWrite
+    }
+
+    func memoryPressureChanged(_ level: MemoryPressureLevel) {
+        if settingsWindow != nil { model.memoryPressureChanged(level) }
+    }
 
     func show(selecting section: Section = .general, browser: BrowserController? = nil) {
-        if let browser { model.browser = browser }
-        model.selectedTab = section.rawValue
-        model.refresh()
+        if let browser { self.browser = browser }
+        model.browser = self.browser
+        model.refreshPreferences()
         if let window = settingsWindow {
+            if window.attachedSheet == nil { display(section, in: window) }
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
         }
-        let view = SettingsView(model: model) { [weak self] in self?.showOnboarding() }
-        let hosting = NSHostingView(rootView: view)
-        let fitting = hosting.fittingSize
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0,
-                                                  width: max(540, fitting.width),
-                                                  height: max(460, fitting.height)),
-                              styleMask: [.titled, .closable],
-                              backing: .buffered, defer: false)
-        window.title = "设置"
-        hosting.frame = window.contentView?.bounds ?? hosting.frame
-        hosting.autoresizingMask = [.width, .height]
-        window.contentView = hosting
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: SettingsView.contentWidth, height: 180),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
+        window.delegate = self
+        let toolbar = NSToolbar(identifier: "RawGlance.Settings")
+        toolbar.delegate = self
+        toolbar.displayMode = .iconAndLabel
+        window.toolbarStyle = .preference
+        window.toolbar = toolbar
+        settingsWindow = window
+        display(section, in: window)
         window.center()
         window.makeKeyAndOrderFront(nil)
-        settingsWindow = window
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    /// 只在第一次运行时自动露面；之后从菜单或设置页里叫出来。
-    func showOnboardingIfNeeded(browser: BrowserController? = nil) {
-        if let browser { model.browser = browser }
+    private func display(_ section: Section, in window: NSWindow) {
+        if section == .cache { model.refreshUsage() }
+        guard currentSection != section else { return }
+        currentSection = section
+        window.toolbar?.selectedItemIdentifier = section.identifier
+        window.title = section.title
+        let hosting = NSHostingView(rootView: SettingsView(model: model, section: section))
+        let size = hosting.fittingSize
+        hosting.sizingOptions = []
+        let top = window.frame.maxY
+        var frame = window.frame
+        frame.size = window.frameRect(forContentRect: NSRect(origin: .zero, size: size)).size
+        frame.origin.y = top - frame.height
+        window.contentView = hosting
+        window.setFrame(window.constrainFrameRect(frame, to: window.screen), display: true)
+    }
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        Section.allCases.map(\.identifier)
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarDefaultItemIdentifiers(toolbar)
+    }
+
+    func toolbarSelectableItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarDefaultItemIdentifiers(toolbar)
+    }
+
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
+                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        guard let section = Section(rawValue: identifier.rawValue) else { return nil }
+        let item = NSToolbarItem(itemIdentifier: identifier)
+        item.label = section.title
+        item.image = NSImage(systemSymbolName: section.symbol, accessibilityDescription: section.title)
+        item.target = self
+        item.action = #selector(selectSection(_:))
+        return item
+    }
+
+    @objc private func selectSection(_ sender: NSToolbarItem) {
+        guard let window = settingsWindow, let section = Section(rawValue: sender.itemIdentifier.rawValue) else { return }
+        display(section, in: window)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === settingsWindow else { return }
+        model.cancelChanges()
+    }
+
+    private func confirm(_ request: CacheSettingsModel.Confirmation) {
+        guard let window = settingsWindow, window.isVisible else { model.cancelConfirmation(); return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = request.title
+        alert.informativeText = request.detail
+        alert.addButton(withTitle: L("取消"))
+        let destructive = alert.addButton(withTitle: request.action)
+        destructive.hasDestructiveAction = true
+        alert.beginSheetModal(for: window.attachedSheet ?? window) { [weak self] response in
+            if response == .alertSecondButtonReturn {
+                self?.model.confirm()
+            } else {
+                self?.model.cancelConfirmation()
+            }
+        }
+    }
+
+    func showOnboardingIfNeeded(browser: BrowserController) {
+        self.browser = browser
         guard !UserDefaults.standard.bool(forKey: Self.onboardingShownKey) else { return }
         UserDefaults.standard.set(true, forKey: Self.onboardingShownKey)
         showOnboarding()
     }
 
     func showOnboarding() {
-        model.refreshPreferences()
         if let window = onboardingWindow {
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
         }
-        let view = OnboardingView(model: model) { [weak self] in
+        let view = OnboardingView(openFolder: { [weak self] in
             self?.onboardingWindow?.close()
-        }
+            self?.browser?.showMainWindow()
+            self?.browser?.openFolder()
+        }, resume: { [weak self] in
+            self?.onboardingWindow?.close()
+            self?.browser?.showMainWindow()
+        }, settings: { [weak self] in
+            self?.onboardingWindow?.close()
+            self?.show()
+        })
         let hosting = NSHostingView(rootView: view)
-        let fitting = hosting.fittingSize
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0,
-                                                  width: max(580, fitting.width),
-                                                  height: max(500, fitting.height)),
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: hosting.fittingSize),
                               styleMask: [.titled, .closable, .fullSizeContentView],
                               backing: .buffered, defer: false)
-        window.title = "欢迎使用 RawGlance"
+        window.title = L("欢迎使用 RawGlance")
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = true
-        hosting.frame = window.contentView?.bounds ?? hosting.frame
-        hosting.autoresizingMask = [.width, .height]
         window.contentView = hosting
         window.isReleasedWhenClosed = false
         window.center()

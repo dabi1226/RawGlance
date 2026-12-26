@@ -230,6 +230,15 @@ extension ThumbnailCacheTests {
         second.reset(items: try MediaEnumerator.scan(root).filter { $0.url == item.url })
         second.request(indices: [0])
         XCTAssertNotNil(second.preview(at: 0), "A warm memory hit publishes synchronously")
+        XCTAssertNotNil(second.preview(at: 0, matching: item))
+        let replacement = MediaItem(url: item.url, name: item.name, kind: item.kind, isDirectory: false,
+                                    size: item.size + 1, modified: item.modified, created: item.created,
+                                    fileID: item.fileID)
+        XCTAssertNil(second.preview(at: 0, matching: replacement), "原地替换后不能借用旧像素")
+        let other = MediaItem(url: root.appendingPathComponent("other.jpg"), name: "other.jpg",
+                              kind: item.kind, isDirectory: false, size: item.size,
+                              modified: item.modified, created: item.created, fileID: item.fileID)
+        XCTAssertNil(second.preview(at: 0, matching: other), "隐藏视图的同一索引可能指向另一张照片")
         XCTAssertEqual(second.memoryHits, 1)
         XCTAssertEqual(second.diskHits, 0)
         XCTAssertEqual(second.sourceDecodes, 0)
@@ -264,7 +273,6 @@ extension ThumbnailCacheTests {
         let indexCache = DirectoryIndexCache(root: idxRoot, persistsToDisk: true)
         let items = try MediaEnumerator.scan(root)
         indexCache.store(items, for: root)
-        Thread.sleep(forTimeInterval: 0.1)
         XCTAssertEqual(indexCache.entryCount, 1)
 
         indexCache.setDiskPersistenceEnabled(false)
@@ -275,7 +283,175 @@ extension ThumbnailCacheTests {
         let child = root.appendingPathComponent("Sub", isDirectory: true)
         try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
         indexCache.store([], for: child)
-        Thread.sleep(forTimeInterval: 0.1)
         XCTAssertEqual(indexCache.entryCount, 0, "仅内存模式下浏览新目录不得在磁盘生成 .plist")
+    }
+
+    func testReenablingDiskKeepsEarlierFolderSamplesInMemoryOnly() {
+        let index = DirectoryIndexCache(root: cacheRoot)
+        let before = root.appendingPathComponent("before", isDirectory: true)
+        let during = root.appendingPathComponent("during", isDirectory: true)
+        let after = root.appendingPathComponent("after", isDirectory: true)
+        let removed = root.appendingPathComponent("removed", isDirectory: true)
+        index.storeFolderSample([], for: before, directoryModified: 1)
+        XCTAssertTrue(index.setDiskPersistenceEnabled(false).succeeded)
+        index.storeFolderSample([], for: during, directoryModified: 1)
+        XCTAssertTrue(index.setDiskPersistenceEnabled(true).succeeded)
+        index.storeFolderSample([], for: after, directoryModified: 1)
+        // 删除第四个样本触发同步重写，无需依赖异步合并写入的延时。
+        index.storeFolderSample([], for: removed, directoryModified: 1)
+        XCTAssertTrue(index.purgeSubtree(of: removed).succeeded)
+        let reopened = DirectoryIndexCache(root: cacheRoot)
+        for folder in [before, during] {
+            XCTAssertNotNil(index.cachedFolderSample(for: folder, directoryModified: 1))
+            XCTAssertNil(reopened.cachedFolderSample(for: folder, directoryModified: 1))
+        }
+        XCTAssertNotNil(reopened.cachedFolderSample(for: after, directoryModified: 1))
+    }
+
+    func testDisabledCacheDrainsQueuedWritesAndReopensWithoutOldFiles() throws {
+        let cache = ThumbnailCache(root: cacheRoot, byteLimit: 0)
+        cache.flush()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cacheRoot.path))
+        XCTAssertTrue(cache.setByteLimit(8 * 1024 * 1024).succeeded)
+        for edge in 128..<144 { cache.store(try entry(pixelSize: edge)) }
+
+        // 故意不调 flush。切换操作的返回值就是 UI 应等待的完成信号。
+        let removed = cache.setByteLimit(0)
+        XCTAssertTrue(removed.succeeded, removed.failures.joined())
+        XCTAssertEqual(removed.count, 16)
+        XCTAssertGreaterThan(removed.bytes, 0)
+        XCTAssertEqual(cache.currentByteLimit, 0)
+        XCTAssertEqual(cache.entryCount, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cache.databasePath))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cache.thumbsRoot.path))
+        XCTAssertTrue(cache.setByteLimit(8 * 1024 * 1024).succeeded)
+        cache.store(try entry(pixelSize: 256))
+        cache.flush()
+        XCTAssertEqual(cache.entryCount, 1)
+        XCTAssertTrue(cache.contains(.init(url: photo, pixelSize: 256)))
+    }
+
+    func testApplyingSmallerLimitWaitsForAllBatchesAndKeepsNewest() throws {
+        let cache = ThumbnailCache(root: cacheRoot)
+        let image = try makeImage(64)
+        let stamp = ThumbnailCache.stamp(of: photo)
+        for edge in 1...80 {
+            cache.store(.init(url: photo, pixelSize: edge, image: image,
+                              fileSize: stamp.size, modified: stamp.modified))
+        }
+        cache.flush()
+        XCTAssertEqual(cache.entryCount, 80)
+        let before = cache.allocatedBytes
+        let limit = before / 8
+        let result = cache.setByteLimit(limit)
+        XCTAssertTrue(result.succeeded, result.failures.joined())
+        XCTAssertEqual(result.count, 70)
+        XCTAssertEqual(cache.entryCount, 10)
+        XCTAssertEqual(cache.allocatedBytes, limit)
+        XCTAssertEqual(result.bytes, before - limit)
+        XCTAssertTrue(cache.contains(.init(url: photo, pixelSize: 80)))
+    }
+
+    func testSubtreeRowsMatchWhatIsClearedAndPreserveSiblings() throws {
+        let cache = ThumbnailCache(root: cacheRoot)
+        let indexes = DirectoryIndexCache(root: root.appendingPathComponent("Indexes"))
+        let image = try makeImage(64)
+        let names = ["A_%", "A_%/child", "A_%/child/leaf", "A_%2", "a_%", "Axy"]
+        for name in names {
+            let directory = root.appendingPathComponent(name, isDirectory: true)
+            cache.store(.init(url: directory.appendingPathComponent("photo.jpg"), pixelSize: 64,
+                              image: image, fileSize: 42, modified: 1))
+            indexes.store([], for: directory)
+        }
+        cache.flush()
+        let parent = root.appendingPathComponent(names[0], isDirectory: true)
+        let rows = cache.topLevelUsage()
+        let row = try XCTUnwrap(rows.first { $0.path == parent.standardizedFileURL.path })
+        XCTAssertEqual(rows.count, names.count)
+        XCTAssertEqual(row.count, 3)
+        XCTAssertEqual(cache.cachedSubtree(of: parent).bytes, row.bytes)
+        let result = cache.purgeSubtree(of: parent)
+        XCTAssertTrue(result.succeeded, result.failures.joined())
+        XCTAssertEqual(result.count, row.count)
+        XCTAssertEqual(result.bytes, row.bytes)
+        XCTAssertEqual(cache.entryCount, 3)
+        let dropped = indexes.purgeSubtree(of: parent)
+        XCTAssertTrue(dropped.succeeded, dropped.failures.joined())
+        XCTAssertEqual(dropped.count, 3, "一份清单在内存和磁盘中只统计一次")
+        XCTAssertEqual(indexes.entryCount, 3)
+        XCTAssertNil(indexes.localSnapshot(for: parent))
+        let sibling = root.appendingPathComponent(names[3], isDirectory: true)
+        XCTAssertNotNil(indexes.localSnapshot(for: sibling))
+        indexes.invalidateDirectory(sibling)
+        XCTAssertNil(indexes.localSnapshot(for: sibling))
+        XCTAssertEqual(indexes.removeAll().count, 2)
+        XCTAssertEqual(indexes.entryCount, 0)
+        XCTAssertEqual(cache.purgeAll().count, 3)
+        XCTAssertEqual(cache.entryCount, 0)
+    }
+
+    func testPersistenceFailureKeepsMemoryModeAndReportsError() throws {
+        // 用普通文件占住缓存目录的位置，不依赖当前用户的文件权限。
+        try Data("sentinel".utf8).write(to: cacheRoot)
+        let cache = ThumbnailCache(root: cacheRoot, byteLimit: 0)
+        let indexes = DirectoryIndexCache(root: cacheRoot, persistsToDisk: false)
+        XCTAssertFalse(cache.setByteLimit(1_073_741_824).succeeded)
+        XCTAssertEqual(cache.currentByteLimit, 0)
+        XCTAssertFalse(indexes.setDiskPersistenceEnabled(true).succeeded)
+        XCTAssertFalse(indexes.diskPersistenceEnabled)
+        XCTAssertEqual(try Data(contentsOf: cacheRoot), Data("sentinel".utf8))
+    }
+
+    func testStoredMemoryBudgetIsTheTotalAcrossAllThumbnailPools() throws {
+        let suite = "ThumbnailBudgetTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertEqual(ThumbnailMemoryBudget.choicesGiB, [0.5] + (1...16).map { Double($0) })
+        for gib in ThumbnailMemoryBudget.choicesGiB {
+            let live = ThumbnailMemoryBudget(totalGiB: gib)
+            defaults.set(live.totalGiB, forKey: ThumbnailMemoryStore.memoryBudgetKey)
+            let restored = ThumbnailMemoryStore.memoryBudget(defaults: defaults)
+            XCTAssertEqual(restored.totalGiB, gib)
+            XCTAssertEqual(restored.sharedBytes, live.sharedBytes)
+            XCTAssertEqual(restored.sharedBytes + restored.gridBytes + restored.listBytes,
+                           Int(gib * 1_073_741_824))
+        }
+        let smallest = ThumbnailMemoryBudget(totalGiB: 0.5)
+        XCTAssertEqual(smallest.sharedBytes, 320 * 1_048_576)
+        XCTAssertEqual(smallest.gridBytes, 160 * 1_048_576)
+        XCTAssertEqual(smallest.listBytes, 32 * 1_048_576)
+    }
+
+    func testDynamicMemoryBudgetTracksPressureWithoutOverwritingManualChoices() throws {
+        let suite = "DynamicBudgetTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let key = ThumbnailMemoryStore.memoryBudgetKey
+        func budget(_ physicalGiB: UInt64, _ pressure: MemoryPressureLevel) -> Double {
+            ThumbnailMemoryStore.memoryBudget(defaults: defaults,
+                                              physicalMemory: physicalGiB * 1_073_741_824,
+                                              pressure: pressure).totalGiB
+        }
+        XCTAssertNil(ThumbnailMemoryStore.manualMemoryGiB(defaults: defaults))
+        XCTAssertEqual(budget(8, .normal), 1)
+        XCTAssertEqual(budget(8, .warning), 0.5)
+        XCTAssertEqual(budget(8, .critical), 0.5)
+        XCTAssertEqual(budget(12, .warning), 1, "向下取整到可选档")
+        XCTAssertEqual(budget(16, .normal), 4)
+        XCTAssertEqual(budget(16, .warning), 2)
+        XCTAssertEqual(budget(16, .critical), 0.5)
+        XCTAssertEqual(budget(16, .normal), 4)
+        XCTAssertEqual(budget(128, .normal), 16)
+        XCTAssertEqual(budget(128, .warning), 8)
+        XCTAssertNil(defaults.object(forKey: key))
+
+        for oldChoice in [2, 4] {
+            defaults.set(oldChoice, forKey: key)
+            XCTAssertEqual(ThumbnailMemoryStore.manualMemoryGiB(defaults: defaults), Double(oldChoice))
+            for level in [MemoryPressureLevel.normal, .warning, .critical, .normal] {
+                XCTAssertEqual(budget(8, level), Double(oldChoice))
+                XCTAssertEqual(defaults.integer(forKey: key), oldChoice)
+            }
+        }
     }
 }

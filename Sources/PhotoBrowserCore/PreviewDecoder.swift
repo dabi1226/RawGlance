@@ -10,7 +10,10 @@ public final class DecodedPreview {
     /// lands, so a quick preview is never treated as the finished answer.
     public let isQuick: Bool
 
-    public init(image: CGImage, isQuick: Bool = false) {
+    public let metadata: PhotoMetadata?
+
+    public init(image: CGImage, isQuick: Bool = false, metadata: PhotoMetadata? = nil) {
+        self.metadata = metadata
         self.image = image
         self.isQuick = isQuick
     }
@@ -20,20 +23,23 @@ public enum PreviewDecoder {
     public static func decode(url: URL, maxPixelSize: Int) throws -> DecodedPreview {
         try autoreleasepool {
             let cacheOff = [kCGImageSourceShouldCache: false] as CFDictionary
-            guard let urlSource = CGImageSourceCreateWithURL(url as CFURL, cacheOff) else {
-                throw failure("无法读取图片（文件可能已移动或网络已断开）")
-            }
-            if let decoded = try decode(source: urlSource, maxPixelSize: maxPixelSize) {
+            let urlSource = CGImageSourceCreateWithURL(url as CFURL, cacheOff)
+            if let urlSource, let decoded = try decode(source: urlSource, maxPixelSize: maxPixelSize) {
                 return decoded
             }
             // CGImageSourceCreateWithURL uses the filename extension as a type hint, which fails
             // when a file's actual magic bytes differ (e.g. a TIFF/JPEG saved with a RAW/wrong extension).
-            if let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
-               let dataSource = CGImageSourceCreateWithData(data as CFData, cacheOff),
+            // Retry once from a file-backed provider. Data(mappedIfSafe:) may allocate the entire
+            // file on a network volume when memory mapping isn't available.
+            if let provider = CGDataProvider(url: url as CFURL),
+               let dataSource = CGImageSourceCreateWithDataProvider(provider, cacheOff),
                let decoded = try decode(source: dataSource, maxPixelSize: maxPixelSize) {
                 return decoded
             }
-            throw failure("图片损坏或无法解码")
+            if urlSource == nil {
+                throw failure(L("无法读取图片（文件可能已移动或网络已断开）"))
+            }
+            throw failure(L("图片损坏或无法解码"))
         }
     }
 
@@ -53,10 +59,12 @@ public enum PreviewDecoder {
         ]
         guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
         else { return nil }
+        let metadata = properties.map { PhotoMetadata(properties: $0) }
         if thumbnail.colorSpace?.name == CGColorSpace.sRGB, thumbnail.bitsPerComponent == 8 {
-            return DecodedPreview(image: thumbnail)
+            return DecodedPreview(image: thumbnail, metadata: metadata)
         }
-        return try resize(image: thumbnail, maxPixelSize: boundedEdge)
+        let resized = try resize(image: thumbnail, maxPixelSize: boundedEdge)
+        return DecodedPreview(image: resized.image, metadata: metadata)
     }
 
     /// Independent storage prevents thumbnails from retaining the full preview bitmap.
@@ -68,10 +76,10 @@ public enum PreviewDecoder {
               let bitmap = CGContext(data: nil, width: width, height: height,
                 bitsPerComponent: 8, bytesPerRow: 0, space: colorSpace,
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
-        else { throw failure("无法生成预览") }
+        else { throw failure(L("无法生成预览")) }
         bitmap.interpolationQuality = .high
         bitmap.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-        guard let decoded = bitmap.makeImage() else { throw failure("无法生成预览") }
+        guard let decoded = bitmap.makeImage() else { throw failure(L("无法生成预览")) }
         return DecodedPreview(image: decoded)
     }
 

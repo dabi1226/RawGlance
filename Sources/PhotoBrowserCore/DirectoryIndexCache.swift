@@ -41,10 +41,14 @@ public final class DirectoryIndexCache {
     private let queue = DispatchQueue(label: "PhotoBrowser.directoryIndex", qos: .utility)
     private var memory: [String: Entry] = [:]
     private var folderSamples: [String: SampleEntry] = [:]
+    /// 样本按整份字典写入。恢复磁盘缓存后，旧会话命中不应被另一目录的写入顺带存回磁盘。
+    private var memoryOnlySamples = Set<String>()
     private var samplesLoaded = false
     private var sampleFlushScheduled = false
     private let memoryLock = NSLock()
     private var persistsToDisk: Bool
+    /// 确保文件被作废时，正在读取旧磁盘清单的线程不会随后把它放回内存。
+    private var invalidationGeneration: UInt = 0
 
     public private(set) var hits = 0
     public private(set) var misses = 0
@@ -59,17 +63,30 @@ public final class DirectoryIndexCache {
         }
     }
 
-    /// 切换是否把目录清单落盘。关闭时保留当前会话内存里的清单（当次浏览来回进退仍 0ms），但立刻清除磁盘上的 `.plist` 文件且后续不再写盘。
-    public func setDiskPersistenceEnabled(_ enabled: Bool) {
-        memoryLock.lock()
-        persistsToDisk = enabled
-        memoryLock.unlock()
-        if enabled {
-            try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        } else {
-            queue.sync {
-                try? FileManager.default.removeItem(at: root)
+    public var diskPersistenceEnabled: Bool {
+        memoryLock.lock(); defer { memoryLock.unlock() }
+        return persistsToDisk
+    }
+
+    /// 和写入共用串行队列。关闭仅清磁盘，保留当前会话的清单；回滚一次失败的开启无需清理。
+    @discardableResult
+    public func setDiskPersistenceEnabled(_ enabled: Bool, clearDiskOnDisable: Bool = true) -> CacheMutationResult {
+        queue.sync {
+            var result = CacheMutationResult()
+            if enabled {
+                do {
+                    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+                } catch {
+                    result.recordFailure(L("无法创建目录缓存（%@）", error.localizedDescription))
+                    return result
+                }
             }
+            memoryLock.lock()
+            persistsToDisk = enabled
+            if !enabled { memoryOnlySamples = Set(folderSamples.keys) }
+            memoryLock.unlock()
+            if !enabled && clearDiskOnDisable { return purge(onDiskOnly: true) }
+            return result
         }
     }
 
@@ -119,19 +136,26 @@ public final class DirectoryIndexCache {
         }
         let liveVolume = VolumeKind.of(directory)
         guard entry.volume == liveVolume else {
-            staleDrops += 1; remove(path: path); misses += 1; return nil
+            staleDrops += 1; remove(path: path, scannedAt: entry.scannedAt); misses += 1; return nil
         }
         let live = Self.directoryModified(directory)
         guard let live, abs(live - entry.directoryModified) < 0.001 else {
-            staleDrops += 1; remove(path: path); misses += 1; return nil
+            staleDrops += 1; remove(path: path, scannedAt: entry.scannedAt); misses += 1; return nil
         }
         // 网络卷只做目录 mtime 单次校验，避免每次过保鲜期又串行发 8 次文件 stat 往返；
         // 本地/外置卷 stat 仅微秒级，继续保留前 8 个文件抽样以捕获原地改写。
-        if validate, liveVolume != .network, !Self.samplesStillMatch(entry.items, in: directory) {
-            staleDrops += 1; remove(path: path); misses += 1; return nil
+        if liveVolume != .network, !Self.samplesStillMatch(entry.items, in: directory) {
+            staleDrops += 1; remove(path: path, scannedAt: entry.scannedAt); misses += 1; return nil
+        }
+        memoryLock.lock()
+        // 网络验证期间，清理或更新后的清单不能被旧结果重新覆盖。
+        guard memory[path]?.scannedAt == entry.scannedAt else {
+            memoryLock.unlock()
+            return nil
         }
         entry.scannedAt = Date()
-        memoryLock.lock(); memory[path] = entry; memoryLock.unlock()
+        memory[path] = entry
+        memoryLock.unlock()
         hits += 1
         return entry.items
     }
@@ -167,11 +191,15 @@ public final class DirectoryIndexCache {
     public func store(_ entry: Entry) {
         let path = entry.directory
         memoryLock.lock()
+        defer { memoryLock.unlock() }
         memory[path] = entry
-        let shouldPersist = persistsToDisk
-        memoryLock.unlock()
-        guard shouldPersist else { return }
-        queue.async { [root] in
+        guard persistsToDisk else { return }
+        queue.async { [self] in
+            // 已经排队的清单在关闭缓存或清理后不再落盘。
+            memoryLock.lock()
+            let current = persistsToDisk && memory[path] != nil
+            memoryLock.unlock()
+            guard current else { return }
             try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             let url = root.appendingPathComponent(Self.fileName(for: path))
             guard let data = try? PropertyListEncoder().encode(entry) else { return }
@@ -207,6 +235,8 @@ public final class DirectoryIndexCache {
         memoryLock.lock()
         ensureSamplesLoadedLocked()
         folderSamples[path] = SampleEntry(directoryModified: directoryModified, items: items)
+        if persistsToDisk { memoryOnlySamples.remove(path) }
+        else { memoryOnlySamples.insert(path) }
         if persistsToDisk, !sampleFlushScheduled {
             sampleFlushScheduled = true
             shouldScheduleFlush = true
@@ -232,79 +262,128 @@ public final class DirectoryIndexCache {
         }
     }
 
-    private func flushFolderSamplesToDisk() {
+    @discardableResult
+    private func flushFolderSamplesToDisk() -> CacheMutationResult {
         memoryLock.lock()
         sampleFlushScheduled = false
         let shouldPersist = persistsToDisk
-        let snapshot = folderSamples
+        let samples = folderSamples
+        let excluded = memoryOnlySamples
         memoryLock.unlock()
-        guard shouldPersist else { return }
-        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        var result = CacheMutationResult()
+        guard shouldPersist else { return result }
+        let snapshot = excluded.isEmpty ? samples : samples.filter { !excluded.contains($0.key) }
         let url = root.appendingPathComponent(Self.samplesFileName)
         if snapshot.isEmpty {
-            try? FileManager.default.removeItem(at: url)
-            return
-        }
-        let encoder = PropertyListEncoder()
-        encoder.outputFormat = .binary
-        guard let data = try? encoder.encode(snapshot) else { return }
-        try? data.write(to: url, options: .atomic)
-    }
-
-    /// 硬刷新用：把某棵目录树下的清单全部作废（含目录自身）。
-    @discardableResult
-    public func removeSubtree(of directory: URL) -> Int {
-        let prefix = directory.standardizedFileURL.path
-        var removed = 0
-        var removedSamples = false
-        memoryLock.lock()
-        ensureSamplesLoadedLocked()
-        for key in memory.keys where key == prefix || key.hasPrefix(prefix + "/") {
-            memory.removeValue(forKey: key); removed += 1
-        }
-        for key in folderSamples.keys where key == prefix || key.hasPrefix(prefix + "/") {
-            folderSamples.removeValue(forKey: key)
-            removedSamples = true
-        }
-        let shouldPersist = persistsToDisk
-        memoryLock.unlock()
-        if removedSamples, shouldPersist {
-            queue.async { [weak self] in self?.flushFolderSamplesToDisk() }
-        }
-        // 磁盘上的每一份都自带路径，读出来比对前缀即可——清单数量是"进过的目录数"，不是文件数。
-        for file in Self.indexFiles(in: root) {
-            guard file.pathExtension == "plist",
-                  let data = try? Data(contentsOf: file),
-                  let entry = try? PropertyListDecoder().decode(Entry.self, from: data) else { continue }
-            let directoryPath = entry.directory
-            if directoryPath == prefix || directoryPath.hasPrefix(prefix + "/") {
-                try? FileManager.default.removeItem(at: file)
-                removed += 1
+            result.removeFile(url)
+        } else {
+            do {
+                try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+                let encoder = PropertyListEncoder()
+                encoder.outputFormat = .binary
+                try encoder.encode(snapshot).write(to: url, options: .atomic)
+            } catch {
+                result.recordFailure(L("无法更新文件夹预览缓存（%@）", error.localizedDescription))
             }
         }
-        return removed
+        return result
     }
 
-    public func removeAll() {
-        memoryLock.lock()
-        memory.removeAll()
-        folderSamples.removeAll()
-        samplesLoaded = true
-        sampleFlushScheduled = false
-        let shouldRecreate = persistsToDisk
-        memoryLock.unlock()
-        try? FileManager.default.removeItem(at: root)
-        if shouldRecreate {
-            try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    /// 移动、删除等已知写入后立即使本层失效。磁盘删除排在下一次磁盘读取之前。
+    public func invalidateDirectory(_ directory: URL) {
+        remove(path: directory.standardizedFileURL.path)
+    }
+
+    @discardableResult
+    public func removeSubtree(of directory: URL) -> Int {
+        purgeSubtree(of: directory).count
+    }
+
+    @discardableResult
+    public func purgeSubtree(of directory: URL) -> CacheMutationResult {
+        queue.sync { purge(subtree: directory.standardizedFileURL.path) }
+    }
+
+    @discardableResult
+    public func removeAll() -> CacheMutationResult {
+        queue.sync { purge() }
+    }
+
+    /// 仅在 queue 上调用。用缓存文件名去重，同一份清单在内存和磁盘各有一份时只计一次。
+    private func purge(subtree: String? = nil, onDiskOnly: Bool = false) -> CacheMutationResult {
+        func matches(_ path: String) -> Bool {
+            guard let subtree else { return true }
+            return subtree == "/" || path == subtree || path.hasPrefix(subtree + "/")
         }
+
+        var removed = Set<String>()
+        var result = CacheMutationResult()
+        if !onDiskOnly {
+            memoryLock.lock()
+            if subtree == nil {
+                samplesLoaded = true
+                sampleFlushScheduled = false
+            } else {
+                ensureSamplesLoadedLocked()
+            }
+            for path in memory.keys where matches(path) {
+                removed.insert(Self.fileName(for: path))
+                memory.removeValue(forKey: path)
+            }
+            let sampleCount = folderSamples.count
+            for path in folderSamples.keys where matches(path) {
+                folderSamples.removeValue(forKey: path)
+                memoryOnlySamples.remove(path)
+            }
+            let updateSamples = subtree != nil && folderSamples.count != sampleCount
+            memoryLock.unlock()
+            if updateSamples { result = flushFolderSamplesToDisk() }
+        }
+
+        // 子树只解码目录名，避免把所有未打开目录的完整媒体清单加载到内存。
+        struct Header: Decodable { let directory: String }
+        do {
+            let files = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.fileSizeKey])
+            for file in files {
+                let name = file.lastPathComponent
+                let isIndex = file.pathExtension == "plist"
+                if subtree != nil {
+                    guard isIndex else { continue }
+                    guard let data = try? Data(contentsOf: file),
+                          let info = try? PropertyListDecoder().decode(Header.self, from: data) else {
+                        result.recordFailure(L("部分目录清单无法读取，未能确定清理范围。"))
+                        continue
+                    }
+                    guard matches(info.directory) else { continue }
+                } else if !isIndex && name != Self.samplesFileName && !name.contains(".plist.sb-") {
+                    continue
+                }
+                let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                if result.removeFile(file) {
+                    if isIndex { removed.insert(name) }
+                    result.bytes += Int64(size)
+                }
+            }
+        } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
+            // 从未开启过落盘或目录已由系统清理。
+        } catch {
+            result.recordFailure(L("无法读取目录缓存（%@）", error.localizedDescription))
+        }
+        result.count = removed.count
+        return result
     }
 
-    public var entryCount: Int { Self.indexFiles(in: root).count }
+    public var entryCount: Int { queue.sync { Self.indexFiles(in: root).count } }
 
+    /// 拼贴采样也占磁盘，但不计入访问过的目录份数。
     public func allocatedBytes() -> Int64 {
-        Self.indexFiles(in: root, keys: [.fileSizeKey]).reduce(Int64(0)) { total, file in
-            let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            return total + Int64(size)
+        queue.sync {
+            let samples = root.appendingPathComponent(Self.samplesFileName)
+            let sampleBytes = (try? samples.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            return Self.indexFiles(in: root, keys: [.fileSizeKey]).reduce(Int64(sampleBytes)) { total, file in
+                let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                return total + Int64(size)
+            }
         }
     }
 
@@ -331,18 +410,42 @@ public final class DirectoryIndexCache {
         memoryLock.lock()
         if let cached = memory[path] { memoryLock.unlock(); return cached }
         let shouldReadDisk = persistsToDisk
+        let generation = invalidationGeneration
         memoryLock.unlock()
         guard shouldReadDisk else { return nil }
-        let url = root.appendingPathComponent(Self.fileName(for: path))
-        guard let data = try? Data(contentsOf: url),
-              let entry = try? PropertyListDecoder().decode(Entry.self, from: data) else { return nil }
-        memoryLock.lock(); memory[path] = entry; memoryLock.unlock()
-        return entry
+        return queue.sync {
+            memoryLock.lock()
+            if let cached = memory[path] { memoryLock.unlock(); return cached }
+            memoryLock.unlock()
+            guard diskPersistenceEnabled else { return nil }
+            let url = root.appendingPathComponent(Self.fileName(for: path))
+            guard let data = try? Data(contentsOf: url),
+                  let entry = try? PropertyListDecoder().decode(Entry.self, from: data) else { return nil }
+            memoryLock.lock(); defer { memoryLock.unlock() }
+            if let cached = memory[path] { return cached }
+            guard generation == invalidationGeneration else { return nil }
+            memory[path] = entry
+            return entry
+        }
     }
 
-    private func remove(path: String) {
-        memoryLock.lock(); memory.removeValue(forKey: path); memoryLock.unlock()
-        try? FileManager.default.removeItem(at: root.appendingPathComponent(Self.fileName(for: path)))
+    private func remove(path: String, scannedAt: Date? = nil) {
+        memoryLock.lock(); defer { memoryLock.unlock() }
+        if let scannedAt, memory[path]?.scannedAt != scannedAt { return }
+        invalidationGeneration &+= 1
+        memory.removeValue(forKey: path)
+        let removedSample = folderSamples.removeValue(forKey: path) != nil
+        memoryOnlySamples.remove(path)
+        queue.async { [self] in
+            guard diskPersistenceEnabled else { return }
+            try? FileManager.default.removeItem(at: root.appendingPathComponent(Self.fileName(for: path)))
+            memoryLock.lock()
+            ensureSamplesLoadedLocked()
+            let removedFromDisk = folderSamples.removeValue(forKey: path) != nil
+            memoryOnlySamples.remove(path)
+            memoryLock.unlock()
+            if removedSample || removedFromDisk { flushFolderSamplesToDisk() }
+        }
     }
 
     static func fileName(for path: String) -> String {

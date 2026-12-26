@@ -17,6 +17,26 @@ final class LiveRefreshTests: WallTestCase {
 
     // MARK: - 目录监听
 
+    func testWatcherCanReleaseItsLastReferenceOnTheStreamQueue() throws {
+        let folder = try makeFolder("watcher-release")
+        let queue = DispatchQueue(label: "RawGlance.tests.watcher-release")
+        let released = expectation(description: "监听器在自己的串行队列上释放，后续任务仍可执行")
+        queue.async {
+            let watcher = DirectoryWatcher(queue: queue)
+            watcher.watch(folder)
+            // watch 已经在这条队列排好安装。下面这项持有最后一个强引用，
+            // 退出时一定在同一条队列上析构，旧的 queue.sync 在这里会自等并崩溃。
+            queue.async { [watcher] in
+                XCTAssertEqual(watcher.watched, folder.standardizedFileURL)
+                queue.async { [weak watcher] in
+                    XCTAssertNil(watcher, "FSEvents 上下文不能强持有监听器")
+                    released.fulfill()
+                }
+            }
+        }
+        wait(for: [released], timeout: 3)
+    }
+
     func testWatcherReportsChangesToDirectChildren() throws {
         let folder = try makeFolder("watched")
         let watcher = DirectoryWatcher()

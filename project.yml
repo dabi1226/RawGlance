@@ -3,14 +3,15 @@ name: PhotoBrowser
 options:
   bundleIdPrefix: io.github.dabi1226
   deploymentTarget:
-    macOS: "27.0"
+    macOS: "15.0"
   createIntermediateGroups: true
   groupSortPosition: top
 
 settings:
   base:
+    ARCHS: arm64
     SWIFT_VERSION: "5.0"
-    MACOSX_DEPLOYMENT_TARGET: "27.0"
+    MACOSX_DEPLOYMENT_TARGET: "15.0"
     # Local-only tool: ad-hoc signing is enough, no team or profile needed.
     CODE_SIGN_STYLE: Manual
     CODE_SIGN_IDENTITY: "-"
@@ -30,6 +31,7 @@ targets:
     platform: macOS
     sources:
       - path: Sources/PhotoBrowserCore
+        excludes: [Resources]
     settings:
       base:
         PRODUCT_NAME: PhotoBrowserCore
@@ -41,6 +43,8 @@ targets:
     platform: macOS
     sources:
       - path: Sources/PhotoBrowser
+      - path: Sources/PhotoBrowserCore/Resources
+        buildPhase: resources
       - path: Resources/Assets.xcassets
         buildPhase: resources
     dependencies:
@@ -54,10 +58,10 @@ targets:
         CFBundleIconFile: AppIcon
         CFBundleIdentifier: io.github.dabi1226.RawGlance
         CFBundlePackageType: APPL
-        CFBundleShortVersionString: "1.0.0"
-        CFBundleVersion: "1"
-        CFBundleDevelopmentRegion: zh_CN
-        LSMinimumSystemVersion: "27.0"
+        CFBundleShortVersionString: "1.1.0"
+        CFBundleVersion: "99"
+        CFBundleDevelopmentRegion: en
+        LSMinimumSystemVersion: "15.0"
         NSHighResolutionCapable: true
         NSPrincipalClass: NSApplication
         NSHumanReadableCopyright: Copyright © 2026 dabi1226 (GPL-3.0)
@@ -99,6 +103,9 @@ schemes:
     test:
       config: Debug
       gatherCoverageData: false
+      # Existing UI assertions check the Simplified Chinese labels explicitly.
+      commandLineArguments:
+        "-AppleLanguages (zh-Hans)": true
       # The app decodes, enumerates and reads metadata on `.utility` queues while the main thread
       # waits for the answer — that is the design, and it is what keeps the UI responsive. Under
       # macOS 27's default the library turns that priority inversion into a warning that XCTest's

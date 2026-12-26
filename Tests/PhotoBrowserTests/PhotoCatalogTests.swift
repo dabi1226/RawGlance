@@ -1,0 +1,190 @@
+import XCTest
+import ImageIO
+import UniformTypeIdentifiers
+@testable import PhotoBrowser
+@testable import PhotoBrowserCore
+
+final class PhotoCatalogTests: WallTestCase {
+    private func load(_ session: BrowserSession, _ folder: URL) {
+        session.load(folder)
+        XCTAssertTrue(spin { !session.isLoading && !session.photoCatalog.loadingCache })
+        XCTAssertNil(session.loadError)
+    }
+
+    private var cacheDir: URL { root.appendingPathComponent("Cache", isDirectory: true) }
+
+    func testMultiValueFiltersUseCameraDateAndUnfilteredCounts() throws {
+        let session = BrowserSession(cache: ThumbnailCache(root: cacheDir)) { _, _ in
+            XCTFail("打开目录、搜索、排序都不得补读原件")
+            return []
+        }
+        load(session, library)
+        let photos = session.items.filter(\.isPhoto)
+        XCTAssertEqual(photos.count, 12)
+        XCTAssertEqual(session.photoCatalog.pendingCount, 12)
+        let first = PhotoMetadata(camera: "Alpha", lens: "35", date: "2023:05:19 23:59:59")
+        let second = PhotoMetadata(camera: "Beta", lens: "35", date: "2023-05-20")
+        for (photo, details) in zip(photos, [first, second, first, PhotoMetadata(camera: "Alpha", lens: "50")]) {
+            session.mergeMetadata(details, for: photo)
+        }
+
+        session.filters = PhotoFilters(extensions: ["JPG", "JPEG"], cameras: ["Alpha", "Beta"], lenses: ["35"],
+                                       dates: ["2023-05-19", "2023-05-20"])
+        XCTAssertEqual(session.items.filter(\.isPhoto), Array(photos.prefix(3)))
+        XCTAssertEqual(session.photoCatalog.counts.cameras, ["Alpha": 3, "Beta": 1])
+        XCTAssertEqual(session.photoCatalog.pendingCount, 9)
+        session.filters.dates = ["2023-05-19"]
+        XCTAssertEqual(session.items.filter(\.isPhoto), [photos[0], photos[2]])
+        session.selectAll()
+        XCTAssertEqual(session.selectedItems.count, 2)
+        XCTAssertFalse(session.selectedItems.contains(where: \.isDirectory))
+        session.searchText = photos[2].name
+        XCTAssertEqual(session.items, [photos[2]])
+        XCTAssertEqual(session.photoCatalog.counts.lenses["35"], 3)
+        session.searchText = ""
+        session.filters = PhotoFilters(lenses: [""])
+        XCTAssertTrue(session.items.allSatisfy(\.isDirectory), "未读不等于无镜头记录")
+        session.mergeMetadata(PhotoMetadata(inspected: true), for: photos[5])
+        XCTAssertTrue(spin { session.items.contains(photos[5]) })
+        XCTAssertEqual(session.items.filter(\.isPhoto), [photos[5]])
+        session.filters = PhotoFilters()
+        XCTAssertEqual(session.items, session.unfilteredItems.sorted { a, b in
+            if a.isDirectory != b.isDirectory { return a.isDirectory }
+            return a.name.localizedStandardCompare(b.name) == .orderedAscending
+        })
+    }
+
+    func testManualReadingSkipsKnownAndNonPhotosAndSurvivesRelaunch() throws {
+        let cache = ThumbnailCache(root: cacheDir)
+        let all = try MediaEnumerator.scan(library).filter(\.isPhoto)
+        let known = try XCTUnwrap(all.first)
+        let unknown = try XCTUnwrap(all.last)
+        let details = PhotoMetadata(camera: "One", lens: "35mm", date: "2026-12-26")
+        cache.mergePhotoMetadata(all.dropLast().map { ($0, details) } + [(unknown, PhotoMetadata(camera: "Two"))])
+        let session = BrowserSession(cache: cache) { batch, _ in
+            XCTAssertFalse(Thread.isMainThread)
+            XCTAssertEqual(batch, [unknown])
+            return [(unknown, PhotoMetadata(lens: "50mm", inspected: true))]
+        }
+        load(session, library)
+        XCTAssertEqual(session.photoCatalog.pendingCount, 1)
+        session.filters.cameras = ["One"]
+        session.photoCatalog.inspectMissing()
+        XCTAssertTrue(spin { session.photoCatalog.progress == nil })
+        XCTAssertEqual(session.photoCatalog.pendingCount, 0)
+        XCTAssertEqual(session.metadata(for: unknown)?.camera, "Two")
+        XCTAssertEqual(session.metadata(for: unknown)?.lens, "50mm")
+        XCTAssertNil(session.photoCatalog.failure)
+        XCTAssertTrue(session.items.contains(known))
+        let reopened = BrowserSession(cache: ThumbnailCache(root: cacheDir))
+        load(reopened, library)
+        XCTAssertEqual(reopened.photoCatalog.pendingCount, 0)
+        XCTAssertEqual(reopened.photoCatalog.counts.dates[""], 1)
+        reopened.filters.dates = [""]
+        XCTAssertEqual(reopened.items.filter(\.isPhoto), [unknown])
+        XCTAssertTrue(cache.purgeAll().succeeded)
+    }
+
+    func testRefreshPreservesSelectionAndRejectsOldVersionAndPurgedMetadata() throws {
+        let cache = ThumbnailCache(root: cacheDir)
+        let session = BrowserSession(cache: cache)
+        load(session, library)
+        let photos = session.items.filter(\.isPhoto)
+        let info = PhotoMetadata(camera: "A", lens: "B", date: "2010:06:07")
+        for photo in photos { session.mergeMetadata(info, for: photo) }
+        session.filters.cameras = ["A"]
+        let kept = photos[8]
+        session.select(kept.url)
+        let stale = photos[0]
+        try Data("replaced".utf8).write(to: stale.url)
+        session.refresh(trustingCache: false, forceRescan: true)
+        XCTAssertTrue(spin { !session.isLoading && !session.photoCatalog.loadingCache })
+        XCTAssertEqual(session.current, kept)
+        session.mergeMetadata(info, for: stale)
+        XCTAssertEqual(session.photoCatalog.counts.cameras["A"], 11)
+        XCTAssertFalse(session.items.contains { $0.url == stale.url })
+        XCTAssertTrue(cache.purgeSubtree(of: library).succeeded)
+        XCTAssertTrue(spin { session.photoCatalog.counts.cameras.isEmpty })
+        XCTAssertEqual(session.photoCatalog.pendingCount, 12)
+        XCTAssertTrue(session.items.allSatisfy(\.isDirectory))
+    }
+
+    func testSwitchingDirectoriesCancelsInspectionAndDoesNotStoreLateResults() throws {
+        let cache = ThumbnailCache(root: cacheDir)
+        let started = expectation(description: "Reader started")
+        let stopped = expectation(description: "Reader stopped")
+        let session = BrowserSession(cache: cache) { batch, cancelled in
+            started.fulfill()
+            let end = Date().addingTimeInterval(3)
+            while !cancelled() && Date() < end { Thread.sleep(forTimeInterval: 0.005) }
+            XCTAssertTrue(cancelled())
+            stopped.fulfill()
+            return batch.map { ($0, PhotoMetadata(camera: "late", inspected: true)) }
+        }
+        load(session, library)
+        let old = session.items
+        session.photoCatalog.inspectMissing()
+        wait(for: [started], timeout: 2)
+        load(session, library.appendingPathComponent("folder.jpg", isDirectory: true))
+        wait(for: [stopped], timeout: 3)
+        XCTAssertNil(session.photoCatalog.progress)
+        XCTAssertTrue(session.photoCatalog.counts.cameras.isEmpty)
+        XCTAssertTrue(cache.photoMetadata(for: old).isEmpty)
+    }
+
+    func testManualReaderUsesOriginalDayAndOnlyMarksReadableFiles() throws {
+        let path = library.appendingPathComponent("样例 01.jpg")
+        let image = try PreviewDecoder.decode(url: library.appendingPathComponent("Photo1.jpg"), maxPixelSize: 80)
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(path as CFURL, UTType.jpeg.identifier as CFString, 1, nil))
+        let fields: [CFString: Any] = [
+            kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFModel: "Camera Y"],
+            kCGImagePropertyExifDictionary: [kCGImagePropertyExifLensModel: "Prime 50",
+                                              kCGImagePropertyExifDateTimeOriginal: "2001:01:02 09:18:34"]
+        ]
+        CGImageDestinationAddImage(destination, image.image, fields as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        let items = try MediaEnumerator.scan(library)
+        let target = try XCTUnwrap(items.first { $0.url == path })
+        let missing = try XCTUnwrap(items.first { $0.name == "Photo2.JPEG" })
+        try fm.removeItem(at: missing.url)
+        let done = expectation(description: "Batch")
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { done.fulfill() }
+            do {
+                let results = try PhotoMetadataInspector.read(items: [missing, target], cancelled: { false })
+                XCTAssertEqual(results.map(\.0), [target])
+                XCTAssertEqual(results.first?.1, PhotoMetadata(camera: "Camera Y", lens: "Prime 50",
+                                                              date: "2001-01-02 09:18:34", inspected: true))
+                XCTAssertEqual(results.first?.1.date, "2001-01-02")
+                XCTAssertEqual(results.first?.1.captureTimestamp, "2001-01-02 09:18:34")
+            } catch { XCTFail(error.localizedDescription) }
+        }
+        wait(for: [done], timeout: 8)
+    }
+
+    func testLiveTagsRequireOneVerifiedMovieAndNeverHideOriginalFiles() throws {
+        let session = BrowserSession(cache: ThumbnailCache(root: cacheDir, byteLimit: 0))
+        for name in ["Photo1.MOV", "Photo1.HEIC", "copy.MOV"] {
+            try Data().write(to: library.appendingPathComponent(name))
+        }
+        load(session, library)
+        let original = session.items
+        func file(_ name: String) throws -> MediaItem { try XCTUnwrap(original.first { $0.name == name }) }
+        let jpg = try file("Photo1.jpg"), heic = try file("Photo1.HEIC")
+        let mov = try file("Photo1.MOV"), other = try file("copy.MOV")
+        for still in [jpg, heic] { session.mergeMetadata(PhotoMetadata(liveID: "unique"), for: still) }
+        XCTAssertFalse(session.photoCatalog.isLiveComponent(jpg))
+        session.mergeMetadata(PhotoMetadata(liveID: "unique"), for: mov)
+        for item in [jpg, heic, mov] { XCTAssertTrue(session.photoCatalog.isLiveComponent(item)) }
+        XCTAssertEqual(session.items, original)
+        session.selectedExtensions = ["jpg"]
+        XCTAssertTrue(session.photoCatalog.isLiveComponent(mov))
+        XCTAssertFalse(session.items.contains(mov))
+        session.mergeMetadata(PhotoMetadata(liveID: "unique"), for: other)
+        XCTAssertTrue(session.photoCatalog.isLiveComponent(jpg), "角标表示已确认属于实况，不代表已选好播放版本")
+        XCTAssertEqual(LivePhotoCatalog(session.unfilteredItems).choice(for: jpg, metadata: session.metadata(for:)),
+                       .choose, "不为重复视频猜配")
+        session.selectedExtensions = []
+        XCTAssertEqual(session.items, original)
+    }
+}

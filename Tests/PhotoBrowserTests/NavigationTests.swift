@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 @testable import PhotoBrowser
 @testable import PhotoBrowserCore
 
-/// The window, the four view modes, and the listing rules behind them.
+/// The two folder views, their shared detail view and the listing rules behind them.
 ///
 /// Ported from the legacy `Tests/ui.swift` suite; the assertions and their messages are the ones
 /// that suite made.
@@ -20,20 +20,37 @@ class NavigationTestCase: WallTestCase {
         browser.canvas.keyDown(with: event)
     }
 
-    /// Opens the fixture in the single-photo view and waits for the first image to appear.
+    /// Explicitly select the first displayable item, then open its detail.
     func makeSingle(showing folder: URL? = nil) throws -> BrowserController {
         let browser = BrowserController()
         browser.showWindow(nil)
         browser.window?.contentView?.layoutSubtreeIfNeeded()
-        browser.switchMode(.single)
         browser.open(folder ?? library)
-        XCTAssertTrue(spin { browser.displayedIndex != nil || !browser.session.items.isEmpty },
-                      "窗口必须先枚举目录")
+        XCTAssertTrue(spin { !browser.scanning && !browser.session.items.isEmpty }, "窗口必须先枚举目录")
+        XCTAssertTrue(browser.session.selection.isEmpty)
+        browser.session.selectFirst()
+        browser.openSelection()
+        XCTAssertTrue(browser.singleControllerIsVisible)
         return browser
     }
 }
 
 final class AddressBarTests: WallTestCase {
+    func testWindowDefersIconUntilLocalFolderHasLoaded() throws {
+        let browser = BrowserController()
+        let window = try XCTUnwrap(browser.window)
+        defer { window.orderOut(nil) }
+        let remote = URL(fileURLWithPath: "/Volumes/TestShare/Photos", isDirectory: true)
+        XCTAssertNil(BrowserController.titlebarURL(remote, volume: .network, failed: false))
+        XCTAssertNil(BrowserController.titlebarURL(remote, volume: .unknown, failed: false))
+        XCTAssertNil(BrowserController.titlebarURL(library, volume: .local, failed: true))
+        browser.open(library)
+        XCTAssertEqual(window.title, library.lastPathComponent)
+        XCTAssertNil(window.representedURL, "扫描完成前不能让标题栏同步读取文件夹标签")
+        XCTAssertTrue(spin { !browser.session.isLoading })
+        XCTAssertEqual(window.representedURL?.standardizedFileURL.path, library.standardizedFileURL.path)
+    }
+
     func testTypedAddressKeepsCurrentFolderOnFailureAndRecordsSuccessfulNavigation() throws {
         let destination = root.appendingPathComponent("相册 11", isDirectory: true)
         try fm.createDirectory(at: destination, withIntermediateDirectories: true)
@@ -43,9 +60,10 @@ final class AddressBarTests: WallTestCase {
         window.setContentSize(BrowserController.openingSize)
         defer { window.orderOut(nil) }
         browser.open(library)
-        XCTAssertTrue(spin { !browser.scanning && browser.session.currentURL != nil })
+        XCTAssertTrue(spin { !browser.scanning && !browser.session.items.isEmpty })
+        browser.session.selectFirst()
         window.layoutIfNeeded()
-        let selected = browser.session.currentURL
+        let selected = try XCTUnwrap(browser.session.currentURL)
         let toolbar = try XCTUnwrap(window.toolbar)
         XCTAssertFalse(toolbar.items.contains { $0.itemIdentifier == .folderPath },
                        "路径栏已移至底部状态栏，顶部工具栏不应再放路径栏")
@@ -133,13 +151,31 @@ final class AddressBarTests: WallTestCase {
 /// Window and single-photo view behaviour.
 final class WindowAndSingleViewTests: NavigationTestCase {
 
+    func testReselectingInUnchangedDirectoryRestoresPhotoAndFollowsResort() throws {
+        let browser = try makeSingle()
+        defer { browser.window?.orderOut(nil) }
+        let session = browser.session
+        XCTAssertTrue(spin { !session.isLoading && browser.displayedIndex != nil })
+        let original = try XCTUnwrap(session.currentURL)
+        let revision = session.listingRevision
+        session.setSelection([])
+        XCTAssertNil(session.current)
+        session.select(original)
+        if !browser.singleControllerIsVisible { browser.openSelection() }
+        XCTAssertEqual(session.listingRevision, revision)
+        XCTAssertTrue(spin { browser.displayedIndex == session.selection.first && browser.canvas.displayedURL == original })
+        session.ascending.toggle()
+        XCTAssertEqual(session.currentURL, original)
+        XCTAssertTrue(spin { browser.displayedIndex == session.selection.first && browser.canvas.displayedURL == original })
+    }
+
     func testWindowEnumeratesAndDisplaysTheFirstPhoto() throws {
         let browser = try makeSingle()
         defer { browser.window?.orderOut(nil) }
 
         XCTAssertTrue(spin { browser.displayedIndex != nil }, "窗口应当枚举并显示一张图片")
         XCTAssertEqual(browser.session.current?.name, "Photo1.jpg",
-                       "选中项应当落在第一张可显示的照片上，而不是目录或非媒体文件")
+                       "主动选取首张可显示的照片时应跳过目录和非媒体文件")
         XCTAssertTrue(spin { browser.canvas.displayedImage != nil },
                       "画布必须持有选中项的解码像素")
         XCTAssertGreaterThanOrEqual(browser.files.count, 12,
@@ -183,11 +219,17 @@ final class WindowAndSingleViewTests: NavigationTestCase {
         XCTAssertTrue(spin { browser.displayedIndex == firstPhotoIndex },
                       "左键应当回到第一张照片")
 
-        let hitsBefore = browser.pipeline.cacheHits
         let secondPhotoIndex = try XCTUnwrap(
             browser.session.items.indices.first { $0 > firstPhotoIndex
                 && browser.session.items[$0].isDisplayable },
             "第一张照片之后必须还有一张可显示的照片")
+        // A thumbnail can satisfy displayedIndex before the full preview is decoded.
+        // Verify both entries at the active size before counting warm cache hits.
+        XCTAssertTrue(spin {
+            browser.pipeline.cachedPreview(index: firstPhotoIndex) != nil &&
+                browser.pipeline.cachedPreview(index: secondPhotoIndex) != nil
+        }, "两张照片在当前窗口尺寸下都应当完成大图预热")
+        let hitsBefore = browser.pipeline.cacheHits
         var allSynchronous = true
         for _ in 0..<100 {
             press(124, on: browser, repeatEvent: true)
@@ -251,7 +293,7 @@ final class WindowAndSingleViewTests: NavigationTestCase {
         defer { browser.window?.orderOut(nil) }
 
         XCTAssertTrue(spin { browser.displayedIndex != nil && browser.canvas.displayedImage != nil },
-                      "大图模式应当直接选中并解码目录中的第一张 RAW 照片")
+                      "选中第一张 RAW 照片后应在大图中解码显示")
         XCTAssertEqual(browser.session.current?.name, "01-shot.DNG")
         XCTAssertEqual(browser.session.current?.kind, .raw)
 
@@ -291,7 +333,7 @@ final class WindowAndSingleViewTests: NavigationTestCase {
                                             isARepeat: false, keyCode: 49) {
             NSApp.sendEvent(spaceDown)
         }
-        XCTAssertTrue(browser.singleControllerIsVisible, "网格里按空格应立即进入内建大图+胶片带预览")
+        XCTAssertTrue(browser.singleControllerIsVisible, "网格里按空格应立即进入内建大图")
         XCTAssertNotNil(browser.canvas.displayedImage, "进入预览首帧即应有 0ms 缓存图像垫底，不能黑屏白等")
 
         // 验证第一张照片时左侧上一张隐藏、右侧下一张可用，悬停右缘浮现并支持纯鼠标点击翻页。
@@ -310,25 +352,23 @@ final class WindowAndSingleViewTests: NavigationTestCase {
         single.clickPreviousOverlayForTesting()
         XCTAssertEqual(browser.session.current?.name, firstName, "点击左侧悬浮按钮必须翻回上一张")
 
-        // 放大到 2x 后：第一次 Esc 先复位缩放适应窗口，第二次 Esc 退出预览回到缩略图墙。
+        // 详情只有一级，即使放大后也能直接返回原视图。
         XCTAssertTrue(spin { browser.canvas.displayedImage != nil })
         browser.canvas.setZoom(2.0)
         XCTAssertEqual(browser.canvas.zoom, 2.0, accuracy: 0.01)
-        press(53, on: browser) // Esc #1 -> zoom 1
-        XCTAssertTrue(browser.singleControllerIsVisible, "放大状态下第一次 Esc 只复位缩放")
-        XCTAssertEqual(browser.canvas.zoom, 1.0, accuracy: 0.01)
-        press(53, on: browser) // Esc #2 -> exit back to grid
-        XCTAssertTrue(browser.gridControllerIsVisible, "未放大状态下按 Esc 必须退回缩略图墙")
+        press(53, on: browser)
+        XCTAssertTrue(browser.gridControllerIsVisible, "放大状态下按一次 Esc 就应返回缩略图墙")
 
         // 再次进入后按空格也能一键退回缩略图墙。
-        browser.switchMode(.single)
+        browser.openSelection()
         XCTAssertTrue(browser.singleControllerIsVisible)
+        XCTAssertEqual(browser.canvas.zoom, 1.0, accuracy: 0.01, "重新打开应适应窗口")
         press(49, on: browser) // Space -> exit back to grid on still photo
         XCTAssertTrue(browser.gridControllerIsVisible, "静态照片预览下按空格应秒退回之前的浏览视图")
     }
 }
 
-/// The four modes and what each one installs.
+/// Either folder layout can open the same detail view.
 final class ViewModeTests: NavigationTestCase {
 
     func testEachModeInstallsItsOwnView() throws {
@@ -363,10 +403,10 @@ final class ListingRulesTests: NavigationTestCase {
         let browser = try makeSingle()
         defer { browser.window?.orderOut(nil) }
 
-        browser.session.filter = .videos
+        browser.session.selectedExtensions = ["mov"]
         XCTAssertTrue(browser.session.items.allSatisfy { $0.isDirectory },
-                      "视频筛选应当藏起照片，但保留可进入的目录")
-        browser.session.filter = .all
+                      "没有 MOV 文件时仍应保留可进入的目录")
+        browser.session.selectedExtensions = []
 
         browser.session.searchText = "Photo1"
         XCTAssertEqual(browser.session.items.count, 4,
@@ -390,10 +430,166 @@ final class ListingRulesTests: NavigationTestCase {
         XCTAssertEqual(browser.session.items.first?.isDirectory, true,
                        "目录应当排在列表最前，与访达一致")
     }
+
+    func testExtensionCountsSelectionsAndNavigation() throws {
+        let directory = root.appendingPathComponent("混合格式", isDirectory: true)
+        let nested = directory.appendingPathComponent("子目录.jpg", isDirectory: true)
+        try fm.createDirectory(at: nested, withIntermediateDirectories: true)
+        defer {
+            DirectoryIndexCache.shared.invalidateDirectory(directory)
+            DirectoryIndexCache.shared.invalidateDirectory(nested)
+        }
+        for name in ["旅行.JPG", "街拍.jpg", "旅行.JPEG", "旅行.ArW", "清单", "一.xmp", "二.XMP", "三.Xmp"] {
+            try Data().write(to: directory.appendingPathComponent(name))
+        }
+        try Data().write(to: nested.appendingPathComponent("唯一.png"))
+        let session = BrowserSession()
+        session.load(directory)
+        XCTAssertTrue(spin { !session.isLoading })
+        XCTAssertEqual(BrowserSession.extensionTitle("jpg"), "JPG")
+        XCTAssertEqual(BrowserSession.extensionTitle(""), "无后缀")
+
+        func counts() -> [String: Int] {
+            Dictionary(uniqueKeysWithValues: session.availableExtensions.map { ($0.suffix, $0.count) })
+        }
+        let all = ["jpg": 2, "jpeg": 1, "arw": 1, "xmp": 3, "": 1]
+        XCTAssertEqual(counts(), all, "目录名带点也不能算进 JPG 文件数")
+        XCTAssertEqual(session.availableExtensions.map { $0.count }, [3, 2, 1, 1, 1])
+        XCTAssertEqual(session.availableExtensions.compactMap { $0.suffix.isEmpty ? nil : $0.suffix },
+                       ["xmp", "jpg", "arw", "jpeg"])
+
+        session.select(nested)
+        session.selectedExtensions = ["JPG", "jpg", "arw"]
+        XCTAssertFalse(session.selectedItems.contains(where: \.isDirectory))
+        session.selectAll()
+        XCTAssertEqual(session.selectedItems.count, 3, "按后缀全选时不应包括子目录")
+        XCTAssertEqual(session.selectedExtensions, ["jpg", "arw"])
+        XCTAssertEqual(Set(session.items.map(\.name)), ["子目录.jpg", "旅行.JPG", "街拍.jpg", "旅行.ArW"])
+        session.searchText = "旅行"
+        XCTAssertEqual(Set(session.items.map(\.name)), ["旅行.JPG", "旅行.ArW"])
+        session.toggleSort(.size)
+        XCTAssertEqual(counts(), all, "搜索和筛选不能缩小可选后缀的范围")
+        session.searchText = ""
+        session.selectedExtensions = [""]
+        XCTAssertEqual(Set(session.items.map(\.name)), ["子目录.jpg", "清单"])
+        session.selectedExtensions = ["jpeg", "xmp"]
+        session.load(nested)
+        XCTAssertTrue(spin { !session.isLoading })
+        XCTAssertEqual(session.selectedExtensions, ["jpeg", "xmp"])
+        XCTAssertTrue(session.items.isEmpty)
+        XCTAssertEqual(counts(), ["png": 1])
+        session.selectedExtensions = []
+        XCTAssertEqual(session.items.map(\.name), ["唯一.png"])
+
+        session.load(directory)
+        XCTAssertTrue(spin { !session.isLoading })
+        XCTAssertEqual(counts(), all)
+        session.selectedExtensions = ["jpeg"]
+        session.forget([directory.appendingPathComponent("街拍.jpg")])
+        XCTAssertEqual(counts()["jpg"], 1, "移走目前不可见的文件也应更新后缀计数")
+        session.forget([directory.appendingPathComponent("旅行.JPEG")])
+        XCTAssertNil(counts()["jpeg"])
+        XCTAssertTrue(session.items.allSatisfy(\.isDirectory))
+        XCTAssertTrue(session.selection.isEmpty, "最后一张匹配的文件移走后不得转选文件夹")
+        XCTAssertEqual(session.selectedExtensions, ["jpeg"])
+    }
 }
 
 /// Opening folders and photos, and the navigation history.
 final class DirectoryNavigationTests: NavigationTestCase {
+
+    func testGridDoubleClickKeepsTheFolderAndReturnsToThePhotoVisitedInDetail() throws {
+        let browser = BrowserController()
+        let window = try XCTUnwrap(browser.window)
+        browser.showWindow(nil)
+        defer { window.orderOut(nil) }
+        browser.open(library)
+        XCTAssertTrue(spin { !browser.scanning && !browser.session.items.isEmpty })
+        XCTAssertTrue(browser.session.selection.isEmpty)
+        let session = browser.session
+        session.searchText = "Photo"
+        session.selectedExtensions = ["jpg", "jpeg"]
+        session.ascending = false
+        let grid = browser.gridController
+        grid.setStyle(.square)
+        window.layoutIfNeeded()
+        let container = try XCTUnwrap(window.contentView)
+        let index = 2
+        let photo = try XCTUnwrap(session.item(at: index))
+        XCTAssertTrue(spin {
+            guard let source = grid.transitionSource(at: index, in: container) else { return false }
+            return source.imageFrame.width > source.frame.width && abs(source.frame.width - source.frame.height) < 1
+        }, "正方形格子的转场应同时保留裁切边界和未裁切的原图比例")
+        let source = try XCTUnwrap(grid.transitionSource(at: index, in: container))
+        let clickPoint = container.convert(NSPoint(x: source.frame.midX, y: source.frame.midY), to: nil)
+        let event = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: clickPoint,
+            modifierFlags: [], timestamp: 1, windowNumber: window.windowNumber, context: nil, eventNumber: 1,
+            clickCount: 2, pressure: 1))
+        let offset = grid.collection.visibleRect.minY
+        let zoom = grid.zoom
+        grid.collection.mouseDown(with: event)
+        XCTAssertTrue(browser.singleControllerIsVisible)
+        XCTAssertEqual(session.currentURL, photo.url)
+        XCTAssertTrue(spin { browser.canvas.displayedURL == photo.url })
+        browser.step(1)
+        let visited = try XCTUnwrap(session.item(at: index + 1))
+        XCTAssertTrue(spin { browser.canvas.displayedURL == visited.url })
+        browser.goBack()
+        window.layoutIfNeeded()
+        XCTAssertTrue(browser.gridControllerIsVisible)
+        XCTAssertEqual(session.currentURL, visited.url)
+        XCTAssertEqual(session.directory, library)
+        XCTAssertEqual(session.searchText, "Photo")
+        XCTAssertEqual(session.selectedExtensions, ["jpg", "jpeg"])
+        XCTAssertFalse(session.ascending)
+        XCTAssertEqual(grid.zoom, zoom)
+        XCTAssertEqual(grid.style, .square)
+        XCTAssertEqual(grid.collection.visibleRect.minY, offset, accuracy: 0.5, "当前照片已可见时不移动视口")
+    }
+
+    func testReturningFromDistantDetailRevealsTheVisitedRowOrTile() throws {
+        let source = library.appendingPathComponent("Photo1.jpg")
+        for i in 13...110 {
+            try fm.copyItem(at: source, to: library.appendingPathComponent("Photo\(i).jpg"))
+        }
+        let browser = BrowserController()
+        let window = try XCTUnwrap(browser.window)
+        browser.showWindow(nil)
+        defer { window.orderOut(nil) }
+        browser.open(library)
+        XCTAssertTrue(spin { !browser.scanning && browser.session.items.count > 100 })
+        let session = browser.session
+        let first = try XCTUnwrap(session.items.firstIndex { $0.isDisplayable })
+        let last = try XCTUnwrap(session.items.lastIndex { $0.isDisplayable })
+        for mode in [ViewMode.grid, .list] {
+            browser.switchMode(mode)
+            session.select(index: first)
+            browser.openSelection()
+            XCTAssertTrue(browser.singleControllerIsVisible)
+            if mode == .list {
+                // A resize can notify the mounted table even when detail covers it.
+                let list = browser.listController
+                list.scrollToOffsetForTesting(1_100)
+                list.requestVisibleThumbnails()
+                XCTAssertTrue(list.thumbnails.isPausedForTesting, "隐藏列表不能因视口变化重新启动预读")
+            }
+            press(119, on: browser)
+            XCTAssertEqual(session.selection.first, last)
+            browser.goBack()
+            window.layoutIfNeeded()
+            XCTAssertEqual(session.selection.first, last)
+            switch mode {
+            case .grid:
+                XCTAssertTrue(browser.gridControllerIsVisible)
+                XCTAssertTrue(browser.gridController.visibleIndexes.contains(last))
+            case .list:
+                XCTAssertTrue(browser.listControllerIsVisible)
+                let table = browser.listController.table
+                XCTAssertTrue(table.rect(ofRow: last).intersects(table.visibleRect))
+            case .single: XCTFail("详情不能作为返回目的地")
+            }
+        }
+    }
 
     func testOpeningAFolderAndNavigatingBackForwardAndUp() throws {
         let browser = try makeSingle()
@@ -444,7 +640,7 @@ final class DirectoryNavigationTests: NavigationTestCase {
                       "上级应当打开父目录")
     }
 
-    func testListActivationOpensFoldersAndHandsFilesToTheSystem() throws {
+    func testListActivationOpensFoldersAndReturnsFromPhotoDetail() throws {
         let browser = try makeSingle()
         defer { browser.window?.orderOut(nil) }
         XCTAssertTrue(spin { !browser.session.items.isEmpty })
@@ -454,18 +650,34 @@ final class DirectoryNavigationTests: NavigationTestCase {
         browser.listController.openItem(at: try XCTUnwrap(browser.session.index(of: child)))
         XCTAssertTrue(spin { !browser.scanning && browser.session.directory == child },
                       "列表里激活目录应当打开它")
-        browser.goUp()
+        browser.goBack()
         XCTAssertTrue(spin { !browser.scanning && browser.session.directory == library },
                       "应当回到照片夹具")
 
-        // 双击是访达那一套语义：文件交给系统默认应用，应用自己不进大图（README「使用」一节）。
-        // 想在大图里看，用工具栏的视图切换或右键「在大图中打开」。
-        let photoIndex = try XCTUnwrap(browser.session.items.firstIndex { $0.isDisplayable })
+        let photoIndex = try XCTUnwrap(browser.session.items.firstIndex { $0.isDisplayable }) + 1
         let photo = try XCTUnwrap(browser.session.item(at: photoIndex))
+        let content = try XCTUnwrap(browser.window?.contentView)
+        browser.window?.layoutIfNeeded()
+        XCTAssertTrue(spin { browser.listController.transitionSource(at: photoIndex, in: content) != nil })
+        let source = try XCTUnwrap(browser.listController.transitionSource(at: photoIndex, in: content))
+        XCTAssertEqual(source.frame, source.imageFrame)
+        XCTAssertLessThanOrEqual(source.frame.width, 22.1, "列表转场应从缩略图本身展开")
+        XCTAssertLessThan(source.frame.height, source.frame.width)
+        let folderOffset = browser.listController.scrollOffsetForTesting
         browser.listController.openItem(at: photoIndex)
         XCTAssertEqual(browser.session.current?.url, photo.url, "激活文件应当先把它选中")
-        XCTAssertFalse(browser.singleControllerIsVisible,
-                       "文件交给系统默认应用打开，不自己切大图")
+        XCTAssertTrue(browser.singleControllerIsVisible)
+        XCTAssertTrue(spin { browser.canvas.displayedURL == photo.url })
+        browser.goBack()
+        XCTAssertTrue(browser.listControllerIsVisible)
+        XCTAssertEqual(browser.session.directory, library)
+        XCTAssertEqual(browser.session.currentURL, photo.url)
+        XCTAssertEqual(browser.listController.scrollOffsetForTesting, folderOffset, accuracy: 0.5)
+        browser.goForward()
+        XCTAssertTrue(spin { !browser.scanning && browser.session.directory == child },
+                      "查看照片不得修改之前的文件夹前进历史")
+        browser.goUp()
+        XCTAssertTrue(spin { !browser.scanning && browser.session.directory == library })
     }
 
     func testMultipleSelectionSurvivesSortingInTheGrid() throws {
@@ -481,6 +693,35 @@ final class DirectoryNavigationTests: NavigationTestCase {
         XCTAssertEqual(browser.session.selection.count, 2,
                        "排序应当按 URL 保留多选")
     }
+
+    func testContextOpenTargetsClickedPhotoAndRestoresMultipleSelection() throws {
+        let browser = BrowserController()
+        browser.showWindow(nil)
+        defer { browser.window?.orderOut(nil) }
+        browser.open(library)
+        XCTAssertTrue(spin { !browser.scanning && !browser.session.items.isEmpty })
+        XCTAssertTrue(browser.session.selection.isEmpty)
+        let session = browser.session
+        let first = try XCTUnwrap(session.items.firstIndex { $0.isDisplayable })
+        let clicked = try XCTUnwrap(session.item(at: first + 2))
+        let selected = IndexSet([first, first + 2])
+        session.setSelection(selected)
+        let menu = MediaContextMenu.make(browser: browser, clickedItem: clicked)
+        XCTAssertEqual(menu.items.filter { $0.title == "打开" }.count, 1)
+        let open = try XCTUnwrap(menu.item(withTitle: "打开"))
+        let action = try XCTUnwrap(open.action)
+        XCTAssertTrue(NSApp.sendAction(action, to: open.target, from: open))
+        XCTAssertTrue(browser.singleControllerIsVisible)
+        XCTAssertEqual(session.currentURL, clicked.url)
+        XCTAssertEqual(browser.deletionTargets, [clicked.url])
+        let detail = MediaContextMenu.make(browser: browser, clickedItem: clicked)
+        XCTAssertNil(detail.item(withTitle: "打开"))
+        XCTAssertNotNil(detail.item(withTitle: "打开方式"))
+        XCTAssertNotNil(detail.item(withTitle: "快速查看"))
+        browser.goBack()
+        XCTAssertTrue(browser.gridControllerIsVisible)
+        XCTAssertEqual(session.selection, selected)
+    }
 }
 
 /// Keeping the search field focused, and swapping between directories that hold the same number
@@ -492,6 +733,7 @@ final class SearchFocusAndEqualCountTests: NavigationTestCase {
         defer { browser.window?.orderOut(nil) }
         XCTAssertTrue(spin { !browser.session.items.isEmpty })
 
+        browser.goBack()
         browser.focusSearch()
         let editor = try XCTUnwrap(browser.window?.firstResponder as? NSTextView,
                                    "搜索框应当成为文本编辑器")
@@ -507,12 +749,22 @@ final class SearchFocusAndEqualCountTests: NavigationTestCase {
         try writeJPEG(equalA.appendingPathComponent("a.jpg"), width: 1200, height: 800)
         try writeJPEG(equalB.appendingPathComponent("b.jpg"), width: 800, height: 1200)
 
-        browser.switchMode(.single)
         browser.open(equalA)
+        XCTAssertTrue(spin { !browser.scanning && browser.session.items.map(\.name) == ["a.jpg"] })
+        XCTAssertNil(browser.session.current)
+        browser.session.select(index: 0)
+        XCTAssertEqual(browser.session.current?.name, "a.jpg")
+        browser.openSelection()
         XCTAssertTrue(spin { !browser.scanning
                         && browser.canvas.displayedURL?.lastPathComponent == "a.jpg" },
                       "第一个单图目录应当显示它自己的文件")
         browser.open(equalB)
+        XCTAssertTrue(spin { !browser.scanning && browser.session.items.map(\.name) == ["b.jpg"] })
+        XCTAssertNil(browser.session.current)
+        XCTAssertTrue(browser.gridControllerIsVisible, "切换目录后应回到浏览")
+        browser.session.select(index: 0)
+        XCTAssertEqual(browser.session.current?.name, "b.jpg")
+        browser.openSelection()
         XCTAssertTrue(spin {
             !browser.scanning
                 && browser.canvas.displayedURL?.lastPathComponent == "b.jpg"
@@ -564,7 +816,8 @@ final class SearchFocusAndEqualCountTests: NavigationTestCase {
         }
 
         // 1. 进入大图预览后按鼠标返回侧键（button 3）：先退回当前目录的缩略图墙，不直接跳出当前目录。
-        browser.switchMode(.single)
+        browser.session.selectFirst()
+        browser.openSelection()
         XCTAssertTrue(browser.singleControllerIsVisible)
         try sendMouseSideButton(3)
         XCTAssertTrue(browser.gridControllerIsVisible, "大图中按鼠标返回侧键应先退回缩略图墙")
@@ -577,5 +830,154 @@ final class SearchFocusAndEqualCountTests: NavigationTestCase {
         // 3. 按鼠标前进侧键（button 4）：重新前进到 folderB。
         try sendMouseSideButton(4)
         XCTAssertTrue(spin { !browser.scanning && browser.session.directory?.standardizedFileURL == folderB.standardizedFileURL })
+    }
+}
+
+/// 每个用例只操作独立临时目录。取消由分块/子项回调触发，不依赖计时或网络。
+final class FileOperationSafetyTests: XCTestCase {
+    private let manager = FileManager.default
+    private var root: URL!
+
+    override func setUpWithError() throws {
+        root = manager.temporaryDirectory.appendingPathComponent("RawGlance-\(UUID())", isDirectory: true)
+        try manager.createDirectory(at: root, withIntermediateDirectories: false)
+    }
+
+    override func tearDownWithError() throws {
+        if let root { try manager.removeItem(at: root) }
+    }
+
+    func testRejectsCopyIntoSelfAndSymlinkedDescendants() throws {
+        let folder = root.appendingPathComponent("相册", isDirectory: true)
+        let child = folder.appendingPathComponent("子目录", isDirectory: true)
+        let link = root.appendingPathComponent("跳转", isDirectory: true)
+        try manager.createDirectory(at: child, withIntermediateDirectories: true)
+        try manager.createSymbolicLink(at: link, withDestinationURL: child)
+        for destination in [folder, child, link] {
+            XCTAssertThrowsError(try FileOperations.transfer(folder, to: destination, move: false) { _, _, _ in }) {
+                XCTAssertTrue($0.localizedDescription.contains("自身"))
+            }
+        }
+        XCTAssertEqual(try manager.contentsOfDirectory(atPath: folder.path), ["子目录"])
+        XCTAssertTrue(try manager.contentsOfDirectory(atPath: child.path).isEmpty)
+    }
+
+    func testCancellingOneLargeFileCleansCopyAndKeepsOriginal() throws {
+        let source = root.appendingPathComponent("原件.raw")
+        let target = root.appendingPathComponent("副本.raw")
+        let bytes = Data(repeating: 17, count: 5 * 1024 * 1024)
+        try bytes.write(to: source)
+        var written: Int64 = 0
+        XCTAssertThrowsError(try FileOperations.copyTree(source, to: target, removeSource: true,
+                                                          cancelled: { written > 0 }) { _, done, _ in
+            written = done
+        }) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertGreaterThan(written, 0)
+        XCTAssertLessThan(written, Int64(bytes.count))
+        XCTAssertEqual(try Data(contentsOf: source), bytes)
+        XCTAssertFalse(manager.fileExists(atPath: target.path))
+    }
+
+    func testCrossVolumeMoveOnlyRemovesVerifiedFilesAndKeepsLaterArrivals() throws {
+        let source = root.appendingPathComponent("源", isDirectory: true)
+        let target = root.appendingPathComponent("目标", isDirectory: true)
+        try manager.createDirectory(at: source, withIntermediateDirectories: false)
+        let image = Data("原照片".utf8)
+        try image.write(to: source.appendingPathComponent("一.jpg"))
+        let incoming = source.appendingPathComponent("新到.jpg")
+        // 在第一个源文件移走之后，目录删除之前，模拟另一台机器写入照片。
+        XCTAssertThrowsError(try FileOperations.copyTree(source, to: target, removeSource: true, onSourceRemoval: {
+            do { try image.write(to: incoming) } catch { XCTFail(error.localizedDescription) }
+        }) { _, _, _ in })
+        XCTAssertEqual(try Data(contentsOf: incoming), image)
+        XCTAssertEqual(try Data(contentsOf: target.appendingPathComponent("一.jpg")), image)
+    }
+
+    func testReplacingSourceDuringCopyAndNameCollisionNeverOverwriteOtherFiles() throws {
+        let source = root.appendingPathComponent("原件.jpg")
+        let target = root.appendingPathComponent("副本.jpg")
+        let old = Data("第一版".utf8), replacement = Data("刚刚写入的新照片".utf8)
+        try old.write(to: source)
+        try replacement.write(to: target)
+        XCTAssertThrowsError(try FileOperations.copyTree(source, to: target, removeSource: true) { _, _, _ in })
+        XCTAssertEqual(try Data(contentsOf: target), replacement)
+        XCTAssertEqual(try Data(contentsOf: source), old)
+        try manager.removeItem(at: target)
+        XCTAssertThrowsError(try FileOperations.copyTree(source, to: target, removeSource: true) { _, done, _ in
+            if done > 0 {
+                do { try replacement.write(to: source, options: .atomic) } catch { XCTFail(error.localizedDescription) }
+            }
+        })
+        XCTAssertEqual(try Data(contentsOf: source), replacement)
+        XCTAssertFalse(manager.fileExists(atPath: target.path))
+    }
+
+    func testCancellingRecursiveDeleteStopsBeforeTheNextChild() throws {
+        let folder = root.appendingPathComponent("相册", isDirectory: true)
+        try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+        for index in 0..<3 { try Data().write(to: folder.appendingPathComponent("\(index).jpg")) }
+        var removed = 0
+        XCTAssertThrowsError(try FileOperations.remove(folder, cancelled: { removed == 1 },
+                                                        onRemoval: { removed += 1 }) { _ in }) {
+            XCTAssertTrue($0 is CancellationError)
+        }
+        XCTAssertEqual(removed, 1)
+        XCTAssertEqual(try manager.contentsOfDirectory(atPath: folder.path).count, 2)
+    }
+
+    func testDropPlanAndClipboardPreserveTheUserChoice() {
+        let first = root.appendingPathComponent("A.jpg")
+        let second = root.appendingPathComponent("B.jpg")
+        let target = root.appendingPathComponent("子目录", isDirectory: true)
+        XCTAssertEqual(MediaDrag.plan(urls: [first], to: target, mask: [.copy, .move])?.operation, .copy)
+        XCTAssertEqual(MediaDrag.plan(urls: [first], to: target, mask: [.move])?.operation, .move)
+        XCTAssertNil(MediaDrag.plan(urls: [first], to: root, mask: [.copy, .move]))
+        XCTAssertNil(MediaDrag.plan(urls: [first], to: target, mask: []))
+
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let clipboard = FileClipboard(pasteboard: pasteboard)
+        clipboard.cut([first, second])
+        clipboard.didMove([first], from: clipboard.changeCount)
+        XCTAssertEqual(clipboard.pending.urls, [second])
+        XCTAssertTrue(clipboard.pending.move)
+        let old = clipboard.changeCount
+        clipboard.copy([first])
+        clipboard.didMove([second], from: old)
+        XCTAssertEqual(clipboard.pending.urls, [first])
+        XCTAssertFalse(clipboard.pending.move)
+    }
+
+    func testForcedRescanAndEditsBypassFreshListingWithoutLosingUnfilteredCount() throws {
+        let folder = try XCTUnwrap(root)
+        let session = BrowserSession()
+        let path = folder.appendingPathComponent("一.jpg")
+        try Data([1]).write(to: path)
+        defer { DirectoryIndexCache.shared.invalidateDirectory(folder) }
+        func waitForScan() {
+            let deadline = Date().addingTimeInterval(3)
+            while session.isLoading && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+            XCTAssertFalse(session.isLoading)
+            XCTAssertNil(session.loadError)
+        }
+        session.load(folder)
+        waitForScan()
+        XCTAssertTrue(session.selection.isEmpty)
+        session.select(path)
+        XCTAssertEqual(session.currentURL, path)
+        try Data([1, 2, 3]).write(to: path)
+        session.refresh(trustingCache: false, forceRescan: true)
+        waitForScan()
+        let item = try XCTUnwrap(session.current)
+        XCTAssertEqual(item.size, 3)
+        XCTAssertFalse(session.rename(item, to: "../越界.jpg"))
+        XCTAssertTrue(session.rename(item, to: "二.jpg"))
+        waitForScan()
+        XCTAssertEqual(session.current?.name, "二.jpg")
+        session.createFolder(named: "新目录")
+        waitForScan()
+        session.searchText = "未匹配"
+        XCTAssertTrue(session.items.isEmpty)
+        XCTAssertEqual(Set(session.unfilteredItems.map(\.name)), ["二.jpg", "新目录"])
     }
 }

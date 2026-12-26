@@ -47,10 +47,10 @@ final class DirectoryWatcher {
 
     /// stream 与待发刷新只在串行队列上访问；`watchedURL` 与代数用轻量锁保护，避免主线程 `queue.sync`
     /// 卡在 SMB 挂载点的 `realpath` 或 `FSEventStreamStart` 上。
-    private let queue = DispatchQueue(label: "PhotoBrowser.directory-watch", qos: .utility)
+    private let queue: DispatchQueue
     private let stateLock = NSLock()
     private var watchGeneration: UInt64 = 0
-    private var stream: FSEventStreamRef?
+    private let installed = StreamState()
     private var pending: DispatchWorkItem?
     private var lastDelivery: CFTimeInterval = 0
     private var watchedURL: URL?
@@ -69,12 +69,39 @@ final class DirectoryWatcher {
     /// 主线程回调：被盯的目录里有**这一层**的变化。
     var onChange: (() -> Void)?
 
+    /// 只在监听队列上操作流。独立持有句柄，让清理任务可以在监听器释放后运行。
+    private final class StreamState {
+        var stream: FSEventStreamRef?
+
+        func close() {
+            guard let stream else { return }
+            self.stream = nil
+            FSEventStreamStop(stream)
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+        }
+    }
+
+    /// FSEvents 持有这个上下文。监听器释放后，排队中的旧回调只会看到空引用。
+    private final class CallbackContext {
+        weak var owner: DirectoryWatcher?
+        let generation: UInt64
+
+        init(owner: DirectoryWatcher, generation: UInt64) {
+            self.owner = owner
+            self.generation = generation
+        }
+    }
+
+    init(queue: DispatchQueue = DispatchQueue(label: "PhotoBrowser.directory-watch", qos: .utility)) {
+        self.queue = queue
+    }
+
     deinit {
-        stateLock.lock()
-        watchGeneration &+= 1
-        watchedURL = nil
-        stateLock.unlock()
-        queue.sync { tearDown() }
+        // installStream 或事件回调可能在监听队列上释放最后一个强引用。
+        // 异步移交句柄，避免等待自己的队列，也不让主线程等待网络卷。
+        pending?.cancel()
+        queue.async { [installed] in installed.close() }
     }
 
     /// 换目录：主线程只更新目标并抓取当前事件游标，`realpath` 与流启停全部放到后台队列。
@@ -126,24 +153,34 @@ final class DirectoryWatcher {
         guard watchGeneration == generation else { stateLock.unlock(); return }
         stateLock.unlock()
 
-        var context = FSEventStreamContext(version: 0,
-                                           info: Unmanaged.passUnretained(self).toOpaque(),
-                                           retain: nil, release: nil, copyDescription: nil)
+        let callbackContext = CallbackContext(owner: self, generation: generation)
+        var context = FSEventStreamContext(
+            version: 0, info: Unmanaged.passUnretained(callbackContext).toOpaque(),
+            retain: { pointer in
+                guard let pointer else { return nil }
+                _ = Unmanaged<CallbackContext>.fromOpaque(pointer).retain()
+                return pointer
+            },
+            release: { pointer in
+                if let pointer { Unmanaged<CallbackContext>.fromOpaque(pointer).release() }
+            }, copyDescription: nil)
         let callback: FSEventStreamCallback = { _, info, count, paths, flags, _ in
             guard let info, count > 0 else { return }
+            let context = Unmanaged<CallbackContext>.fromOpaque(info).takeUnretainedValue()
+            guard let owner = context.owner, owner.isCurrent(context.generation) else { return }
             let list = paths.assumingMemoryBound(to: UnsafePointer<CChar>?.self)
             let changed = (0..<count).map { index in
                 (path: list[index].map { String(cString: $0) } ?? "", flags: flags[index])
             }
-            Unmanaged<DirectoryWatcher>.fromOpaque(info).takeUnretainedValue().receive(changed)
+            owner.receive(changed, generation: context.generation)
         }
         let startSince = since != 0 ? since : FSEventStreamEventId(kFSEventStreamEventIdSinceNow)
-        guard let created = FSEventStreamCreate(nil, callback, &context, [target.path] as CFArray,
-                                                startSince,
-                                                latency,
-                                                FSEventStreamCreateFlags(kFSEventStreamCreateFlagNoDefer
-                                                    | kFSEventStreamCreateFlagWatchRoot
-                                                    | kFSEventStreamCreateFlagFileEvents)) else {
+        let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagNoDefer
+            | kFSEventStreamCreateFlagWatchRoot | kFSEventStreamCreateFlagFileEvents)
+        let stream = withExtendedLifetime(callbackContext) {
+            FSEventStreamCreate(nil, callback, &context, [target.path] as CFArray, startSince, latency, flags)
+        }
+        guard let created = stream else {
             clearWatchedIfCurrent(generation)
             return
         }
@@ -154,9 +191,14 @@ final class DirectoryWatcher {
             clearWatchedIfCurrent(generation)
             return
         }
-        stream = created
+        installed.stream = created
         canonicalPath = resolvedCanonical
         lastDelivery = 0
+    }
+
+    private func isCurrent(_ generation: UInt64) -> Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return watchGeneration == generation && watchedURL != nil
     }
 
     private func clearWatchedIfCurrent(_ generation: UInt64) {
@@ -170,7 +212,7 @@ final class DirectoryWatcher {
     /// 两条都要看路径和事件标志：子目录里写东西时，那个**子目录自己**也会报一条“被修改”
     /// （它的 mtime 动了），但这一层的清单并没有变，不该因此重读；反过来，直接子项被新建、
     /// 删除、改名，或者**文件**被改写（缩略图要重做）都算数。
-    private func receive(_ events: [(path: String, flags: FSEventStreamEventFlags)]) {
+    private func receive(_ events: [(path: String, flags: FSEventStreamEventFlags)], generation: UInt64) {
         guard let base = canonicalPath else { return }
         let relevant = events.contains { event in
             let path = event.path.hasSuffix("/") ? String(event.path.dropLast()) : event.path
@@ -187,25 +229,25 @@ final class DirectoryWatcher {
         let quiet = minimumInterval - (now - lastDelivery)
         // 还在上一波里：把这一波挂到安静之后再报一次，别每个事件都重读。
         pending?.cancel()
-        let item = DispatchWorkItem { [weak self] in self?.deliver() }
+        let item = DispatchWorkItem { [weak self] in self?.deliver(generation) }
         pending = item
         if quiet <= 0 { item.perform() } else { queue.asyncAfter(deadline: .now() + quiet, execute: item) }
     }
 
-    private func deliver() {
+    private func deliver(_ generation: UInt64) {
+        guard isCurrent(generation) else { return }
         lastDelivery = CACurrentMediaTime()
         pending = nil
-        DispatchQueue.main.async { [weak self] in self?.onChange?() }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isCurrent(generation) else { return }
+            self.onChange?()
+        }
     }
 
     private func tearDown() {
         pending?.cancel()
         pending = nil
         canonicalPath = nil
-        guard let stream else { return }
-        FSEventStreamStop(stream)
-        FSEventStreamInvalidate(stream)
-        FSEventStreamRelease(stream)
-        self.stream = nil
+        installed.close()
     }
 }

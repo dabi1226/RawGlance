@@ -1,11 +1,85 @@
 import XCTest
 import AppKit
 @testable import PhotoBrowser
+@testable import PhotoBrowserCore
 
 /// The toolbar's view switcher must always show the mode that is actually installed.
 ///
 /// The Liquid Glass group hosts AppKit's segmented control and its selected state.
 final class ViewSwitcherTests: XCTestCase {
+
+    @MainActor
+    func testVibrantMaterialKeepsControlSizeAndReplacesOldContent() {
+        let material = vibrantControlMaterial()
+        material.cornerRadius = 18
+        let previous = NSView()
+        material.contentView = previous
+        let control = NSView()
+        control.widthAnchor.constraint(equalToConstant: 184).isActive = true
+        control.heightAnchor.constraint(equalToConstant: 36).isActive = true
+        material.contentView = control
+        XCTAssertNil(previous.superview)
+        XCTAssertTrue(control.superview === material)
+        XCTAssertEqual(material.fittingSize.width, 184, accuracy: 0.01)
+        XCTAssertEqual(material.fittingSize.height, 36, accuracy: 0.01)
+        XCTAssertEqual(material.layer?.cornerRadius, 18)
+    }
+
+    @MainActor
+    func testSearchFieldKeepsTextBetweenButtonsWhenFocusedAndCleared() throws {
+        let browser = BrowserController()
+        let window = try XCTUnwrap(browser.window)
+        browser.showWindow(nil)
+        defer { window.orderOut(nil) }
+        window.setContentSize(NSSize(width: 1210, height: 580))
+        window.makeKeyAndOrderFront(nil)
+        window.layoutIfNeeded()
+        let toolbar = try XCTUnwrap(window.toolbar)
+        let item = try XCTUnwrap(toolbar.items.first { $0.itemIdentifier == .photoSearch } as? GlassSearchToolbarItem)
+        let field = try XCTUnwrap(item.glass.contentView?.subviews.compactMap { $0 as? NSSearchField }.first)
+        let neighbor = try XCTUnwrap(toolbar.items.first { $0.itemIdentifier == .contentFilter }?.view)
+        let neighborX = neighbor.convert(neighbor.bounds, to: nil).minX
+        let original = field.convert(field.bounds, to: nil)
+        XCTAssertTrue(field.isBezeled, "无边框搜索框获焦时编辑器会压到放大镜上")
+        XCTAssertNotEqual(field.focusRingType, .none)
+
+        func checkGeometry(filled: Bool) throws {
+            window.layoutIfNeeded()
+            let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+            // 编辑器包含文字容器的留白。行首按文字起点测量，右端按可视区外沿测量。
+            let rect = editor.convert(editor.visibleRect, to: field)
+            let padding = try XCTUnwrap(editor.textContainer).lineFragmentPadding
+            let startX = rect.minX + editor.textContainerOrigin.x + padding
+            XCTAssertGreaterThanOrEqual(startX, field.searchButtonBounds.maxX - 1,
+                                        "实际编辑区域不得覆盖放大镜")
+            if filled {
+                XCTAssertGreaterThan(field.cancelButtonBounds.width, 0)
+                XCTAssertLessThanOrEqual(rect.maxX, field.cancelButtonBounds.minX + 1,
+                                         "长文件名不应侵入清除按钮")
+            } else {
+                let caret = editor.firstRect(forCharacterRange: NSRange(location: 0, length: 0), actualRange: nil)
+                let local = field.convert(window.convertFromScreen(caret), from: nil)
+                XCTAssertGreaterThanOrEqual(local.minX, field.searchButtonBounds.maxX - 1,
+                                            "空搜索框的实际插入点不得落在图标内")
+            }
+            let current = field.convert(field.bounds, to: nil)
+            XCTAssertEqual(current.minX, original.minX, accuracy: 0.5)
+            XCTAssertEqual(current.width, original.width, accuracy: 0.5)
+            XCTAssertEqual(neighbor.convert(neighbor.bounds, to: nil).minX, neighborX, accuracy: 0.5)
+        }
+
+        browser.focusSearch()
+        try checkGeometry(filled: false)
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        let query = "夏日照片_2026_ABC_12345678901234567890"
+        editor.insertText(query, replacementRange: editor.selectedRange())
+        XCTAssertEqual(field.stringValue, query)
+        try checkGeometry(filled: true)
+        editor.selectAll(nil)
+        editor.deleteBackward(nil)
+        XCTAssertTrue(field.stringValue.isEmpty)
+        try checkGeometry(filled: false)
+    }
 
     func testToolbarControlsStayAtFixedPixelPositionsAndDisableCleanlyAcrossModesAndFilters() throws {
         let browser = BrowserController()
@@ -43,7 +117,7 @@ final class ViewSwitcherTests: XCTestCase {
         let baseline = try snapshotFrames()
         XCTAssertGreaterThanOrEqual(baseline.count, 5)
 
-        for mode: ViewMode in [.list, .single, .grid, .list, .grid] {
+        for mode: ViewMode in [.list, .grid, .list, .grid] {
             browser.switchMode(mode)
             let now = try snapshotFrames()
             for (id, baseRect) in baseline {
@@ -55,20 +129,20 @@ final class ViewSwitcherTests: XCTestCase {
             }
             let zoomControl = try XCTUnwrap((toolbar.items.first { $0.itemIdentifier == .zoomLevel } as? GlassToolbarItem)?.control)
             let styleControl = try XCTUnwrap((toolbar.items.first { $0.itemIdentifier == .gridStyle } as? GlassToolbarItem)?.control)
-            XCTAssertEqual(zoomControl.isEnabled, mode != .list, "列表下缩放按钮置灰保留原位，网格与大图下启用")
+            XCTAssertEqual(zoomControl.isEnabled, mode != .list, "列表下缩放按钮置灰保留原位，网格下启用")
             XCTAssertEqual(styleControl.isEnabled, mode == .grid, "非网格模式下排列按钮置灰保留原位")
         }
 
-        for filter in [ContentFilter.raw, .images, .videos, .all] {
-            browser.session.filter = filter
+        for filter: Set<String> in [["arw"], ["jpg", "jpeg"], ["xmp"], ["manycharacters"], [], [""]] {
+            browser.session.selectedExtensions = filter
             browser.refreshUI()
             let now = try snapshotFrames()
             for (id, baseRect) in baseline {
                 let rect = try XCTUnwrap(now[id])
                 XCTAssertEqual(rect.minX, baseRect.minX, accuracy: 0.5,
-                               "切换筛选 \(filter.title) 时 \(id.rawValue) 水平位置跳动了")
+                               "切换筛选 \(filter) 时 \(id.rawValue) 水平位置跳动了")
                 XCTAssertEqual(rect.width, baseRect.width, accuracy: 0.5,
-                               "切换筛选 \(filter.title) 时 \(id.rawValue) 宽度变化了")
+                               "切换筛选 \(filter) 时 \(id.rawValue) 宽度变化了")
             }
         }
 
@@ -91,10 +165,17 @@ final class ViewSwitcherTests: XCTestCase {
         let item = try XCTUnwrap(toolbar.items.first { $0.itemIdentifier == .viewMode },
                                  "工具栏里必须有视图切换项")
         let glassItem = try XCTUnwrap(item as? GlassToolbarItem, "工具栏采用 AppKit 的液态玻璃")
-        XCTAssertTrue(glassItem.glass.effectIsInteractive)
-        XCTAssertEqual(item.menuFormRepresentation?.submenu?.items.map(\.title), ViewMode.allCases.map(\.title))
+        if #available(macOS 27.0, *) {
+            XCTAssertTrue((glassItem.glass as? NSGlassEffectView)?.effectIsInteractive == true)
+        } else if #available(macOS 26.0, *) {
+            XCTAssertTrue(glassItem.glass is NSGlassEffectView)
+        } else {
+            XCTAssertTrue(glassItem.glass is NSVisualEffectView)
+        }
+        XCTAssertEqual(item.menuFormRepresentation?.submenu?.items.map(\.title), ViewMode.browsingModes.map(\.title))
         let control = glassItem.control
-        XCTAssertEqual(control.segmentCount, ViewMode.allCases.count, "三个视图都要有分段")
+        XCTAssertEqual(control.segmentCount, 2, "浏览切换器只放列表和缩略图")
+        XCTAssertEqual(ViewMode.browsingModes, [.list, .grid])
         return control
     }
 
@@ -103,7 +184,7 @@ final class ViewSwitcherTests: XCTestCase {
         browser.showWindow(nil)
         browser.window?.contentView?.layoutSubtreeIfNeeded()
 
-        for mode in ViewMode.allCases {
+        for mode in ViewMode.browsingModes {
             browser.switchMode(mode)
             browser.window?.contentView?.layoutSubtreeIfNeeded()
             let control = try modeControl(browser)
@@ -121,7 +202,7 @@ final class ViewSwitcherTests: XCTestCase {
         browser.showWindow(nil)
         browser.window?.contentView?.layoutSubtreeIfNeeded()
 
-        for mode in ViewMode.allCases {
+        for mode in ViewMode.browsingModes {
             let control = try modeControl(browser)
             control.selectedSegment = mode.rawValue
             browser.setViewMode(control)
@@ -130,5 +211,193 @@ final class ViewSwitcherTests: XCTestCase {
                            "选中「\(mode.title)」这一段之后，实际模式应当是 \(mode)")
         }
         browser.window?.orderOut(nil)
+    }
+}
+
+/// 在独立夹具里检查操作范围，不对真实文件执行删除，也不改系统剪贴板。
+final class BrowserInteractionTests: WallTestCase {
+    func testPreviewScopesActionsAndRestoresMultiSelectionByURL() throws {
+        let browser = BrowserController()
+        browser.showWindow(nil)
+        defer { browser.window?.orderOut(nil) }
+        browser.open(library)
+        XCTAssertTrue(spin { !browser.scanning })
+        let session = browser.session
+        let indexes = IndexSet(session.items.indices.filter { session.items[$0].kind == .image }.prefix(3))
+        session.setSelection(indexes)
+        let selected = Set(session.selectedItems.map(\.url))
+        XCTAssertEqual(selected.count, 3)
+        let current = try XCTUnwrap(session.currentURL)
+        browser.switchMode(.single)
+        XCTAssertEqual(browser.deletionTargets, [current])
+        XCTAssertEqual(session.selection.count, 1)
+        browser.selectAllItems()
+        XCTAssertEqual(session.selection.count, 1)
+        XCTAssertEqual(browser.zoomSegmentToolTipsForTesting, ["缩小照片", "放大照片"])
+        browser.step(1)
+        XCTAssertEqual(browser.deletionTargets, [try XCTUnwrap(session.currentURL)])
+        session.ascending.toggle()
+        let back = try XCTUnwrap(browser.toolbarForTesting?.items.first { $0.itemIdentifier == .navigationBack })
+        XCTAssertTrue(browser.validateToolbarItem(back))
+        browser.goBack()
+        XCTAssertTrue(browser.gridControllerIsVisible)
+        XCTAssertEqual(Set(browser.deletionTargets), selected)
+        XCTAssertFalse(browser.validateToolbarItem(back))
+        XCTAssertEqual(browser.zoomSegmentToolTipsForTesting, ["缩小缩略图", "放大缩略图"])
+    }
+
+    @MainActor
+    func testEmptySearchAndFolderInfoUseDifferentScopes() throws {
+        let browser = BrowserController()
+        browser.open(library)
+        defer { FileInfoWindowController.shared.closeForTesting(); browser.window?.orderOut(nil) }
+        XCTAssertTrue(spin { !browser.scanning })
+        let files = browser.session.items.filter { !$0.isDirectory }.count
+        browser.session.searchText = "no-such-frame"
+        XCTAssertEqual(browser.emptyTitleForTesting, "没有搜索结果")
+        XCTAssertTrue(browser.session.items.isEmpty)
+        browser.showCurrentFolderInfo()
+        let fields = Dictionary(uniqueKeysWithValues: FileInfoWindowController.shared.summaryFieldsForTesting)
+        XCTAssertTrue(fields["大小"]?.contains("当前层 \(files) 个文件") == true, "\(fields)")
+        let empty = library.appendingPathComponent("folder.jpg", isDirectory: true)
+        browser.open(empty)
+        XCTAssertTrue(spin { !browser.scanning })
+        XCTAssertEqual(browser.emptyTitleForTesting, "文件夹为空")
+        let other = root.appendingPathComponent("仅图片", isDirectory: true)
+        try fm.createDirectory(at: other, withIntermediateDirectories: true)
+        try writeJPEG(other.appendingPathComponent("image.jpg"))
+        browser.session.selectedExtensions = ["arw"]
+        browser.open(other)
+        XCTAssertTrue(spin { !browser.scanning })
+        XCTAssertEqual(browser.emptyTitleForTesting, "没有符合筛选条件的项目")
+    }
+
+    func testCopyMetadataAfterClosingInspectorUsesCurrentFile() throws {
+        try XCTSkipUnless(ExifTool.isAvailable)
+        let browser = BrowserController()
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally(); browser.window?.orderOut(nil) }
+        browser.showWindow(nil)
+        browser.open(library)
+        XCTAssertTrue(spin { !browser.scanning })
+        let photos = browser.session.items.filter { $0.kind == .image }
+        let first = try XCTUnwrap(photos.first)
+        let second = try XCTUnwrap(photos.last)
+        browser.session.select(first.url)
+        browser.toggleInspector()
+        XCTAssertTrue(spin { browser.inspector.rowCountForTesting > 2 })
+        browser.toggleInspector()
+        browser.session.select(second.url)
+        browser.copySelectedMetadata(to: board)
+        XCTAssertTrue(spin { board.string(forType: .string)?.contains(second.name) == true })
+        XCTAssertFalse(board.string(forType: .string)?.contains(first.name) == true)
+        browser.session.select(photos[2].url)
+        browser.copySelectedMetadata(to: board)
+        board.clearContents()
+        board.setString("新的剪贴板", forType: .string)
+        XCTAssertTrue(spin { MetadataStore.shared.isCached(photos[2].url) })
+        XCTAssertEqual(board.string(forType: .string), "新的剪贴板")
+    }
+
+    @MainActor
+    func testMemoryModeIsDraftedAndAppliedIndependentlyOfPressure() throws {
+        let name = "CacheMemoryModeTest.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let key = ThumbnailMemoryStore.memoryBudgetKey
+        let cache = ThumbnailCache(root: root.appendingPathComponent("thumbs"), byteLimit: 0)
+        let index = DirectoryIndexCache(root: root.appendingPathComponent("listing"), persistsToDisk: false)
+        let memory = ThumbnailMemoryStore(budget: ThumbnailMemoryBudget.dynamic().sharedBytes)
+        let model = CacheSettingsModel(cache: cache, index: index, defaults: defaults, memory: memory)
+        XCTAssertNil(model.draft.memoryGiB)
+        model.memoryPressureChanged(.critical)
+        XCTAssertEqual(model.dynamicMemoryGiB, 0.5)
+        XCTAssertEqual(CacheSettingsModel.memoryLabel(model.dynamicMemoryGiB), "512 MiB")
+        XCTAssertEqual(CacheSettingsModel.memoryLabel(1), "1 GiB")
+        XCTAssertFalse(model.hasChanges)
+
+        // The numeric manual value can equal the live dynamic amount and remain a distinct choice.
+        model.draft.memoryGiB = 0.5
+        XCTAssertTrue(model.hasChanges)
+        XCTAssertNil(defaults.object(forKey: key))
+        model.cancelChanges()
+        XCTAssertNil(model.draft.memoryGiB)
+        model.draft.memoryGiB = 0.5
+        model.requestApply()
+        XCTAssertTrue(spin { !model.busy })
+        XCTAssertEqual(memory.budget, 320 * 1_048_576)
+        let reopened = CacheSettingsModel(cache: cache, index: index, defaults: defaults, memory: memory)
+        XCTAssertEqual(reopened.draft.memoryGiB, 0.5)
+        reopened.memoryPressureChanged(.normal)
+        XCTAssertEqual(reopened.dynamicMemoryGiB, ThumbnailMemoryBudget.dynamic().totalGiB)
+        XCTAssertEqual(reopened.draft.memoryGiB, 0.5)
+        XCTAssertFalse(reopened.hasChanges)
+
+        reopened.draft.memoryGiB = 1
+        reopened.memoryPressureChanged(.critical)
+        XCTAssertEqual(reopened.draft.memoryGiB, 1)
+        reopened.requestApply()
+        XCTAssertTrue(spin { !reopened.busy })
+        XCTAssertEqual(defaults.double(forKey: key), 1)
+        XCTAssertEqual(memory.budget, ThumbnailMemoryBudget(totalGiB: 1).sharedBytes)
+        reopened.draft.memoryGiB = nil
+        reopened.requestApply()
+        XCTAssertTrue(spin { !reopened.busy })
+        XCTAssertNil(defaults.object(forKey: key))
+        XCTAssertEqual(memory.budget, ThumbnailMemoryBudget.dynamic(pressure: .critical).sharedBytes)
+        XCTAssertFalse(reopened.hasChanges)
+    }
+
+    @MainActor
+    func testCacheDraftIsReversibleAndOnlyConfirmationDeletesDiskData() throws {
+        let name = "CacheSettingsTest.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        defaults.set(8, forKey: ThumbnailMemoryStore.memoryBudgetKey)
+        let cache = ThumbnailCache(root: root.appendingPathComponent("thumbs"))
+        let index = DirectoryIndexCache(root: root.appendingPathComponent("listing"))
+        let memory = ThumbnailMemoryStore(budget: ThumbnailMemoryBudget(totalGiB: 8).sharedBytes)
+        let model = CacheSettingsModel(cache: cache, index: index, defaults: defaults, memory: memory)
+        let file = library.appendingPathComponent("Photo1.jpg")
+        let stamp = ThumbnailCache.stamp(of: file)
+        let image = try PreviewDecoder.decode(url: file, maxPixelSize: 256)
+        let original = try Data(contentsOf: file)
+        memory.store(image, url: file, version: stamp, edge: 256)
+        cache.store(.init(url: file, pixelSize: 256, image: image.image, fileSize: stamp.size, modified: stamp.modified))
+        cache.flush()
+        index.store(try MediaEnumerator.scan(library), for: library)
+        XCTAssertEqual(index.entryCount, 1)
+        model.draft.diskGiB = 0
+        model.draft.memoryGiB = 16
+        model.requestApply()
+        XCTAssertNotNil(model.confirmation)
+        XCTAssertEqual(cache.entryCount, 1)
+        XCTAssertEqual(model.applied.diskGiB, 2)
+        XCTAssertEqual(defaults.integer(forKey: ThumbnailMemoryStore.memoryBudgetKey), 8)
+        model.cancelConfirmation()
+        model.cancelChanges()
+        XCTAssertFalse(model.hasChanges)
+        XCTAssertEqual(cache.entryCount, 1)
+        XCTAssertEqual(index.entryCount, 1)
+        model.draft.memoryGiB = 16
+        model.draft.freshnessSeconds = 0
+        model.requestApply()
+        XCTAssertTrue(spin { !model.busy })
+        XCTAssertEqual(memory.budget, ThumbnailMemoryBudget(totalGiB: 16).sharedBytes)
+        XCTAssertEqual(CacheSettingsModel(cache: cache, index: index, defaults: defaults, memory: memory).draft.memoryGiB, 16)
+        XCTAssertEqual(index.entryCount, 1, "改变目录清单复用策略不应清除清单")
+        model.draft.diskGiB = 0
+        model.requestApply()
+        model.confirm()
+        XCTAssertTrue(spin { !model.busy })
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.usage?.totalBytes, 0)
+        XCTAssertEqual(index.entryCount, 0)
+        XCTAssertEqual(cache.entryCount, 0)
+        XCTAssertEqual(cache.currentByteLimit, 0)
+        XCTAssertEqual(defaults.object(forKey: ThumbnailCache.limitDefaultsKey) as? Int, 0)
+        XCTAssertNotNil(index.memorySnapshot(for: library))
+        XCTAssertNotNil(memory.preview(url: file, version: stamp, edge: 256))
+        XCTAssertEqual(try Data(contentsOf: file), original)
     }
 }

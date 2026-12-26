@@ -183,8 +183,25 @@ enum UITests {
     let browser = BrowserController()
     browser.showWindow(nil)
     browser.window?.contentView?.layoutSubtreeIfNeeded()
-    browser.switchMode(.single)
+    func enterDetail() {
+        guard let item = browser.session.current, item.isDisplayable else {
+            Self.check(false, "Detail needs a selected photo or video")
+            return
+        }
+        browser.activateItem(item)
+        Self.check(spin { browser.singleControllerIsVisible },
+                   "Activating a photo opens its in-window detail")
+        browser.window?.layoutIfNeeded()
+    }
     browser.open(library)
+    Self.check(spin { !browser.scanning && !browser.session.items.isEmpty },
+               "Window opens the directory in its browsing view")
+    Self.check(browser.session.selection.isEmpty && browser.deletionTargets.isEmpty,
+               "Opening a directory selects no item and supplies no deletion target")
+    Self.check(browser.gridControllerIsVisible && ViewMode.browsingModes == [.list, .grid],
+               "Only list and thumbnails are folder browsing modes")
+    browser.session.selectFirst()
+    enterDetail()
     Self.check(spin { browser.displayedIndex != nil }, "Window enumerates and displays an image")
     Self.check(browser.session.current?.name == "Photo1.jpg", "Selection lands on the first displayable photo, not the folder or the non-media file")
     Self.check(spin { browser.canvas.displayedImage != nil }, "Canvas holds decoded pixels for the selection")
@@ -205,9 +222,13 @@ enum UITests {
     Self.check(spin { browser.displayedIndex == firstPhotoIndex }, "Reverse direction returns to the first photo")
 
     var durations: [Double] = []
-    let hitsBefore = browser.pipeline.cacheHits
     var allRepeatSwapsSynchronous = true
     let secondPhotoIndex = firstPhotoIndex + 1
+    Self.check(spin {
+        browser.pipeline.cachedPreview(index: firstPhotoIndex) != nil &&
+            browser.pipeline.cachedPreview(index: secondPhotoIndex) != nil
+    }, "Both full previews are warm before the repeat burst")
+    let hitsBefore = browser.pipeline.cacheHits
     for _ in 0..<100 {
         let time = CFAbsoluteTimeGetCurrent()
         key(124, repeatEvent: true)
@@ -239,15 +260,20 @@ enum UITests {
     browser.window?.contentView?.layoutSubtreeIfNeeded()
     Self.check(browser.listControllerIsVisible, "List mode installs the table")
     Self.check(browser.listController.numberOfRowsForTesting == browser.session.items.count, "List shows every entry including the folder")
-    browser.switchMode(.single)
-    Self.check(spin { browser.displayedIndex != nil }, "Switching back to single view keeps showing an image")
+    enterDetail()
+    Self.check(spin { browser.displayedIndex != nil }, "Current item is displayed from the list")
+    key(49)
+    Self.check(spin { browser.listControllerIsVisible }, "Space on a photo returns to its list")
 
     // MARK: - Filtering, sorting and search
 
     Self.section("过滤、排序与搜索")
-    browser.session.filter = .videos
-    Self.check(browser.session.items.allSatisfy { $0.isDirectory }, "Video filter hides photos but keeps folders reachable")
-    browser.session.filter = .all
+    browser.session.selectedExtensions = ["mov"]
+    Self.check(browser.session.items.allSatisfy { $0.isDirectory }, "Missing extension keeps folders reachable")
+    browser.session.selectedExtensions = ["jpg", "jpeg"]
+    Self.check(browser.session.items.filter { !$0.isDirectory }.count == 12,
+               "JPG and JPEG together include both extensions, excluding unrelated files")
+    browser.session.selectedExtensions = []
     browser.session.searchText = "Photo1"
     Self.check(browser.session.items.count == 4, "Search matches Photo1, Photo10, Photo11, Photo12 (\(browser.session.items.count))")
     browser.session.searchText = ""
@@ -303,8 +329,14 @@ enum UITests {
     let photoIndex = browser.session.items.firstIndex { $0.isDisplayable }!
     let expectedPhotoURL = browser.session.item(at: photoIndex)?.url
     browser.session.select(index: photoIndex)
-    Self.check(browser.session.current?.url == expectedPhotoURL && !browser.singleControllerIsVisible,
-               "List selection stays in list mode; double-click delegates files to system default app")
+    Self.check(browser.session.current?.url == expectedPhotoURL && browser.listControllerIsVisible,
+               "A single list click selects without opening the photo")
+    browser.listController.openItem(at: photoIndex)
+    Self.check(spin { browser.singleControllerIsVisible && browser.canvas.displayedURL == expectedPhotoURL },
+               "List activation opens the selected photo without launching another app")
+    browser.goBack()
+    Self.check(spin { browser.listControllerIsVisible && browser.session.currentURL == expectedPhotoURL },
+               "Back dismisses detail and keeps the same item in the list")
     browser.switchMode(.grid)
     browser.session.setSelection(IndexSet(integersIn: photoIndex...photoIndex + 1))
     Self.check(browser.session.selection.count == 2, "Grid keeps multiple selected items")
@@ -312,7 +344,6 @@ enum UITests {
     Self.check(browser.session.selection.count == 2, "Sorting preserves multiple selections by URL")
     browser.session.ascending = true
     browser.session.select(index: browser.session.items.firstIndex { $0.isDisplayable }!)
-    browser.switchMode(.single)
 
     Self.section("搜索焦点与同数量目录")
     browser.focusSearch()
@@ -328,16 +359,25 @@ enum UITests {
     try Self.writeJPEG(equalA.appendingPathComponent("a.jpg"), width: 1200, height: 800)
     try Self.writeJPEG(equalB.appendingPathComponent("b.jpg"), width: 800, height: 1200)
     browser.open(equalA)
-    Self.check(spin { !browser.scanning && browser.canvas.displayedURL?.lastPathComponent == "a.jpg" }, "First one-photo directory displays its own file")
+    Self.check(spin { !browser.scanning && browser.session.items.map(\.name) == ["a.jpg"] }, "First one-photo directory loads")
+    Self.check(browser.session.selection.isEmpty, "Even a one-photo folder opens without a selection")
+    browser.session.select(index: 0)
+    enterDetail()
+    Self.check(spin { browser.canvas.displayedURL?.lastPathComponent == "a.jpg" }, "First one-photo directory displays its own file")
+    browser.goBack()
     browser.open(equalB)
-    Self.check(spin { !browser.scanning && browser.canvas.displayedURL?.lastPathComponent == "b.jpg" && browser.canvas.displayedImage.map { $0.height > $0.width } == true }, "Equal-count directory displays new portrait pixels instead of old landscape")
-    browser.switchMode(.grid)
+    Self.check(spin { !browser.scanning && browser.session.items.map(\.name) == ["b.jpg"] }, "Second one-photo directory loads")
+    Self.check(browser.session.selection.isEmpty, "An equal-size directory does not inherit the old selection")
+    browser.session.select(index: 0)
+    enterDetail()
+    Self.check(spin { browser.canvas.displayedURL?.lastPathComponent == "b.jpg" && browser.canvas.displayedImage.map { $0.height > $0.width } == true }, "Equal-count directory displays new portrait pixels instead of old landscape")
+    browser.goBack()
+    Self.check(spin { browser.gridControllerIsVisible }, "Returning exposes the second folder's grid")
     Self.check(spin { browser.gridController.thumbnails.preview(at: 0).map { $0.image.height > $0.image.width } == true }, "Grid uses portrait thumbnail in second directory")
     browser.open(equalA)
     Self.check(spin { !browser.scanning && browser.gridController.thumbnails.preview(at: 0).map { $0.image.width > $0.image.height } == true }, "Equal-count grid switch replaces thumbnail with landscape")
     browser.open(library)
     Self.check(spin { !browser.scanning && browser.session.items.count == 14 }, "Photo fixture restored after navigation regression")
-    browser.switchMode(.single)
 
     // MARK: - Thumbnail wall (the former waterfall is now the fixed-column grid)
 
@@ -377,7 +417,8 @@ enum UITests {
     browser.goBack()
     Self.check(spin { !browser.scanning && browser.session.items.count == 14 }, "Back restores the previous live listing")
     Self.check(spin { grid.thumbnails.decodedCount > 0 }, "Thumbnails load after returning")
-    browser.switchMode(.single)
+    browser.session.selectFirst()
+    enterDetail()
 
     // MARK: - Inspector
 
@@ -411,19 +452,29 @@ enum UITests {
     // MARK: - Sidebar and layout
 
     Self.section("侧边栏与布局")
-    Self.check(browser.sidebar.containsEntry(named: "Macintosh HD"), "Sidebar lists mounted volumes")
+    Self.check(spin { browser.sidebarRowSummariesForTesting.contains(where: \.isVolume) },
+               "Sidebar lists mounted volumes even when the startup volume was renamed")
     browser.toggleSidebar()
     Self.check(browser.sidebarCollapsed, "Sidebar can be hidden")
     browser.toggleSidebar()
     Self.check(!browser.sidebarCollapsed, "Sidebar can be shown again")
 
+    browser.window?.layoutIfNeeded()
     let contentView = browser.window!.contentView!
     let canvasFrame = browser.canvas.convert(browser.canvas.bounds, to: contentView)
-    Self.check(canvasFrame.maxY <= contentView.bounds.maxY, "Content never overlaps the toolbar")
-    Self.check(canvasFrame.minY >= 0, "Content never overlaps the status bar")
+    Self.check(canvasFrame.maxY <= contentView.bounds.maxY - contentView.safeAreaInsets.top + 0.5,
+               "Detail canvas starts below the toolbar")
+    Self.check(abs(canvasFrame.minY - contentView.bounds.minY) < 0.5,
+               "The canvas occupies the bottom edge of the content")
     Self.check(canvasFrame.width > 200 && canvasFrame.height > 200, "Canvas keeps a usable size (\(Int(canvasFrame.width))×\(Int(canvasFrame.height)))")
-    Self.check(browser.filmstrip.frame.height == FilmstripView.preferredHeight || browser.filmstrip.isHidden,
-          "Filmstrip reserves its own height")
+    Self.check(browser.statusBarForTesting.isHidden, "The directory path bar is hidden in detail")
+    let toolbarIDs = browser.toolbarForTesting?.items.map(\.itemIdentifier) ?? []
+    Self.check(toolbarIDs.filter { $0 == .navigationBack }.count == 1 &&
+               toolbarIDs.contains(.zoomLevel) && toolbarIDs.contains(.detailTitle) && toolbarIDs.contains(.photoInfo),
+               "Detail has one Back button, zoom, title and inspector")
+    let browsingOnly: [NSToolbarItem.Identifier] = [.navigationForward, .viewMode, .gridStyle,
+                                                    .sortOrder, .contentFilter, .photoSearch]
+    Self.check(!toolbarIDs.contains(where: browsingOnly.contains), "Detail hides folder-only controls")
 
     // MARK: - Mouse and gestures
 
@@ -443,8 +494,6 @@ enum UITests {
     }
     browser.window?.contentView?.layoutSubtreeIfNeeded()
     let rightX = browser.canvas.bounds.width * 0.75
-    // A point inside the part of the canvas the window actually shows: the filmstrip takes the
-    // bottom of the canvas frame, so the frame's midpoint can sit outside the visible area.
     let middleY = browser.canvas.bounds.height * 0.5
     let holdIndex = browser.index
     mouse(.leftMouseDown, x: rightX, y: middleY)
@@ -452,11 +501,12 @@ enum UITests {
     Self.check(browser.index == holdIndex, "Holding mouse does not repeatedly turn pages")
     mouse(.leftMouseUp, x: rightX, y: middleY)
     Self.check(browser.index == holdIndex, "Right-half click does not change the photo")
-    for count in 2...4 {
-        mouse(.leftMouseDown, x: rightX, y: middleY, clicks: count)
-        mouse(.leftMouseUp, x: rightX, y: middleY, clicks: count)
-    }
-    Self.check(browser.index == holdIndex, "Repeated and double clicks do not change the photo")
+    mouse(.leftMouseDown, x: rightX, y: middleY, clicks: 2)
+    mouse(.leftMouseUp, x: rightX, y: middleY, clicks: 2)
+    Self.check(spin { browser.gridControllerIsVisible && browser.index == holdIndex },
+               "Double-clicking the canvas returns to the same grid selection")
+    enterDetail()
+    Self.check(spin { browser.displayedIndex == holdIndex }, "Reopen the same photo after double-click")
     mouse(.leftMouseDown, x: 30, y: middleY)
     mouse(.leftMouseUp, x: 30, y: middleY)
     Self.check(browser.index == holdIndex, "Left-half click does not change the photo")
@@ -518,77 +568,49 @@ enum UITests {
     browser.canvas.smartMagnify(with: pinch)
     Self.check(browser.canvas.zoom == 2, "Smart-magnify toggles to 2x")
     key(53)
-    Self.check(browser.canvas.zoom == 1, "Escape restores fit-to-window")
+    Self.check(spin { browser.gridControllerIsVisible && browser.index == beforeDragIndex },
+               "A single Escape returns from a zoomed photo to the grid")
+    enterDetail()
+    Self.check(spin { browser.displayedIndex == beforeDragIndex && browser.canvas.zoom == 1 },
+               "Reopening a detail starts at fit-to-window")
     browser.canvas.setZoom(2)
     browser.step(1)
     Self.check(spin { browser.displayedIndex == browser.index }, "Next image arrives after zoom")
     Self.check(browser.canvas.zoom == 1, "Changing photos resets zoom for predictable browsing")
 
-    // MARK: - Filmstrip
+    // MARK: - Detail round trips and bounded preview demand
 
-    Self.section("缩略图条")
-    Self.check(browser.filmstrip.itemCount == browser.session.items.count, "Filmstrip is populated with every entry")
-    Self.check(spin { !browser.filmstrip.visibleIndices.isEmpty }, "Filmstrip loads visible thumbnails")
-    // The actual browser must keep loaded thumbnails through photo changes.
-    browser.select(gestureStart)
-    browser.window?.contentView?.layoutSubtreeIfNeeded()
-    Self.check(spin { browser.filmstrip.thumbnails.preview(at: gestureStart) != nil }, "Current thumbnail is cached before switching")
-    let cachedStripImage = browser.filmstrip.thumbnails.preview(at: gestureStart)!.image
-    let stripOffset = browser.filmstrip.contentView.bounds.origin
-    browser.step(1)
-    Self.check(browser.filmstrip.thumbnails.preview(at: gestureStart)?.image === cachedStripImage,
-          "Photo switch retains existing thumbnail pixels synchronously")
-    Self.check(spin { browser.displayedIndex == browser.index }, "Next photo displays without rebuilding the strip")
-    Self.check(browser.filmstrip.thumbnails.preview(at: gestureStart)?.image === cachedStripImage,
-          "Thumbnail cache survives the completed photo switch")
+    Self.section("详情返回与相邻预读")
     let loadedIndex = browser.index
+    key(49)
+    Self.check(spin { browser.gridControllerIsVisible && grid.visibleIndexesForTesting.contains(loadedIndex) },
+               "Returning after paging reveals the last viewed item on the grid")
+    Self.check(browser.session.selection == IndexSet(integer: loadedIndex), "The active photo remains selected")
+    Self.check(!browser.statusBarForTesting.isHidden, "Returning restores the directory path bar")
+    Self.check(spin { grid.thumbnails.preview(at: loadedIndex) != nil }, "The last-viewed tile has pixels")
+    let cachedTile = grid.thumbnails.preview(at: loadedIndex)!.image
+    let gridOrigin = grid.collection.visibleRect.origin
+    enterDetail()
     browser.step(-1)
     Self.check(spin { browser.displayedIndex == gestureStart }, "Keyboard reversal still displays the previous photo")
-    Self.check(browser.filmstrip.contentView.bounds.origin == stripOffset, "Switching between visible thumbnails preserves strip position")
-    browser.filmstrip.onSelect?(loadedIndex)
-    Self.check(spin { browser.displayedIndex == loadedIndex }, "Clicking a filmstrip thumbnail still changes the photo")
-    Self.check(browser.filmstrip.thumbnails.preview(at: gestureStart)?.image === cachedStripImage,
-          "Filmstrip click keeps neighboring thumbnails loaded")
+    browser.step(1)
+    Self.check(spin { browser.displayedIndex == loadedIndex }, "Paging returns to the same photo")
+    browser.goBack()
+    Self.check(spin { browser.gridControllerIsVisible && grid.visibleIndexesForTesting.contains(loadedIndex) },
+               "The source grid is reinstalled after browsing nearby photos")
+    Self.check(grid.collection.visibleRect.origin == gridOrigin, "Returning to the same selection preserves the viewport")
+    Self.check(grid.thumbnails.preview(at: loadedIndex)?.image === cachedTile,
+               "Grid thumbnail pixels survive a photo detail round trip")
 
-    browser.toggleFilmstrip()
-    browser.window?.contentView?.layoutSubtreeIfNeeded()
-    Self.check(browser.filmstrip.isHidden, "Filmstrip can be hidden")
-    browser.toggleFilmstrip()
-    Self.check(browser.filmstrip.thumbnails.preview(at: gestureStart)?.image === cachedStripImage, "Hiding and showing the strip retains cached images")
-
-    let hugeStrip = FilmstripView(frame: NSRect(x: 0, y: 0, width: 640, height: FilmstripView.preferredHeight))
-    hugeStrip.thumbnails.sourcePreview = { _ in small }
-    hugeStrip.reset(files: Array(repeating: files[0], count: 10_000))
-    hugeStrip.layoutSubtreeIfNeeded()
-    hugeStrip.setLoadingAllowed(true)
-    Self.check(spin { hugeStrip.thumbnails.preview(at: 0) != nil }, "10,000-entry strip loads visible thumbnails")
-    Self.check(hugeStrip.visibleIndices.count < 10 && hugeStrip.thumbnails.preview(at: 5000) == nil,
-          "Large folder does not eagerly load all thumbnails")
-    hugeStrip.setSelection(0)
-    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-    let firstCachedThumbnail = hugeStrip.thumbnails.preview(at: 0)!.image
-    hugeStrip.setSelection(1)
-    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-    Self.check(hugeStrip.contentView.bounds.minX == 0, "Selecting a fully visible thumbnail does not scroll")
-    hugeStrip.reset(files: Array(repeating: files[0], count: 10_000))
-    Self.check(hugeStrip.selectedIndex == 1 && hugeStrip.thumbnails.preview(at: 0)?.image === firstCachedThumbnail,
-          "Passing the same listing does not clear selection or thumbnail cache")
-    hugeStrip.setSelection(20)
-    Self.check(spin { hugeStrip.contentView.bounds.minX > 0 }, "Offscreen selection scrolls into view")
-    let selectedCell = hugeStrip.selectedFrameForTesting!
-    let viewport = hugeStrip.contentView.bounds
-    Self.check(selectedCell.minX >= viewport.minX && selectedCell.maxX <= viewport.maxX,
-          "Offscreen selected thumbnail is fully visible")
-    Self.check(viewport.maxX - selectedCell.maxX <= 10,
-          "Forward navigation reveals selection at the edge instead of centering it")
-    let positionAfterReveal = viewport.origin
-    hugeStrip.setSelection(19)
-    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-    Self.check(hugeStrip.contentView.bounds.origin == positionAfterReveal,
-          "Reversing to an already visible neighbor preserves manual context")
-    hugeStrip.setSelection(0)
-    Self.check(spin { hugeStrip.contentView.bounds.minX == 0 }, "Backward navigation reveals the first thumbnail at the left edge")
-    hugeStrip.setLoadingAllowed(false)
+    let largePreview = PreviewPipeline(decode: { _, _ in small })
+    largePreview.reset(files: Array(repeating: files[0], count: 10_000))
+    _ = largePreview.select(index: 0, pixels: 512, direction: 1)
+    Self.check(spin { largePreview.cachedPreview(index: 0) != nil }, "Large directory displays the first request")
+    Self.check(largePreview.cachedPreview(index: 5000) == nil, "Large directory avoids decoding distant photos")
+    _ = largePreview.select(index: 9999, pixels: 512, direction: -1)
+    Self.check(spin { largePreview.cachedPreview(index: 9999) != nil }, "A direct jump to the last preview succeeds")
+    Self.check(largePreview.cachedPreview(index: 5000) == nil, "Jumping does not request intermediate photos")
+    largePreview.suspend()
 
     // MARK: - Menus
 
@@ -638,13 +660,15 @@ enum UITests {
     Self.check(browser.session.rename(renamedTarget!, to: "renamed.jpg"), "Rename reports success")
     Self.check(spin { browser.session.items.contains { $0.name == "renamed.jpg" } }, "Renamed file appears in the listing")
 
-    // MARK: - Context menu, clipboard and the Photos handoff
+    // MARK: - Context menu and clipboard
 
-    Self.section("右键菜单与导入")
+    Self.section("右键菜单与剪贴板")
     browser.session.select(browser.session.items.first { $0.name == "renamed.jpg" }!.url)
     let menu = MediaContextMenu.make(browser: browser, clickedItem: browser.session.current)
     let titles = menu.items.map(\.title)
-    for expected in ["在大图中打开", "在访达中显示", "拷贝", "拷贝文件路径", "重新命名…", "移到废纸篓"] {
+    Self.check(titles.filter { $0 == "打开" }.count == 1 && !titles.contains("在大图中打开"),
+               "One Open action leads to the app's detail view")
+    for expected in ["打开方式", "快速查看", "在访达中显示", "拷贝", "拷贝文件路径", "重新命名…", "移到废纸篓"] {
         Self.check(titles.contains(expected), "Context menu offers「\(expected)」")
     }
     Self.check(menu.items.allSatisfy { $0.target === browser || $0.isSeparatorItem || $0.hasSubmenu },
@@ -661,10 +685,6 @@ enum UITests {
         let titles = folderMenu.items.map(\.title)
         Self.check(titles.contains("打开文件夹"), "Selecting a directory offers 打开文件夹 instead")
     }
-
-    // The Photos handoff is gone: this version is a read-only browser and file management belongs
-    // to Finder, so nothing here resolves the system import service — which is also what used to
-    // make macOS ask for photo-library permission on every run.
 
     // `copyFilePaths` writes to the general pasteboard, which is owned by the window server.
     // This suite runs headless, where driving it is unreliable, and the action is verified
@@ -685,6 +705,8 @@ enum UITests {
     try Self.fm.copyItem(at: files[0], to: corruptFolder.appendingPathComponent("2.jpg"))
     browser.open(corruptFolder)
     Self.check(spin { !browser.scanning }, "Folder containing damaged image opens")
+    browser.session.selectFirst()
+    enterDetail()
     key(124)
     Self.check(spin { browser.displayedIndex == 1 }, "Can navigate beyond damaged image")
     browser.window?.orderOut(nil)

@@ -3,6 +3,33 @@ import ImageIO
 import SQLite3
 import UniformTypeIdentifiers
 
+/// 清理操作的实际结果。count 指移除的登记或目录份数，bytes 指删除的缓存文件大小。
+public struct CacheMutationResult: Sendable {
+    public internal(set) var count = 0
+    public internal(set) var bytes: Int64 = 0
+    public internal(set) var failures: [String] = []
+    public var succeeded: Bool { failures.isEmpty }
+    public init() {}
+
+    mutating func recordFailure(_ message: String) {
+        if !failures.contains(message) { failures.append(message) }
+    }
+
+    /// 已被系统回收的文件无需再清理，也不计入本次释放量。
+    @discardableResult
+    mutating func removeFile(_ file: URL) -> Bool {
+        do {
+            try FileManager.default.removeItem(at: file)
+            return true
+        } catch CocoaError.fileNoSuchFile, CocoaError.fileReadNoSuchFile {
+            return false
+        } catch {
+            recordFailure(L("无法清理缓存文件（%@）", error.localizedDescription))
+            return false
+        }
+    }
+}
+
 /// Thumbnails that outlive the process.
 ///
 /// Every thumbnail this app draws used to be decoded again on the next launch: the pipelines keep
@@ -35,8 +62,7 @@ public final class ThumbnailCache {
     public static let rendererVersion = 4
     private static let jpegExtensions: Set<String> = ["jpg", "jpeg", "jpe", "jfif"]
 
-    /// Every thumbnail pipeline in the app shares one cache: the same photo is looked at from the
-    /// wall, the grid and the filmstrip, and decoding it once for all three is the point.
+    /// Shared by the thumbnail wall and folder previews. List rows can also contribute metadata.
     public static let shared = ThumbnailCache()
 
     /// Where a cached picture came from is not interesting to the pipeline; only the pixels are.
@@ -121,8 +147,12 @@ public final class ThumbnailCache {
     static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     private let root: URL
-    /// 上限可以在设置页里改，所以不是常量。读写都在 `stateLock` 下，它和 `allocated` 是一对。
+    /// 上限和写入准入状态由 stateLock 保护。
     private var byteLimit: Int64
+    public var currentByteLimit: Int64 {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return byteLimit
+    }
     /// The registration table's channel. Serial on purpose: SQLite statements are prepared and
     /// stepped here and never from two threads at once.
     private let queue = DispatchQueue(label: "PhotoBrowser.thumbnailCache", qos: .utility)
@@ -166,7 +196,9 @@ public final class ThumbnailCache {
         let resolvedLimit = byteLimit ?? (root == nil ? ThumbnailCache.preferredByteLimit : fallback)
         self.root = root ?? ThumbnailCache.defaultRoot()
         self.byteLimit = max(0, resolvedLimit)
-        queue.async { [weak self] in self?.open() }
+        if self.byteLimit > 0 {
+            queue.async { [weak self] in self?.open() }
+        }
     }
 
     deinit {
@@ -187,6 +219,201 @@ public final class ThumbnailCache {
 
     var databasePath: String { root.appendingPathComponent("thumbnails.sqlite").path }
     var thumbsRoot: URL { root.appendingPathComponent("thumbs", isDirectory: true) }
+
+    // MARK: - 浏览摘要
+
+    public static let photoMetadataDidChange = Notification.Name("RawGlance.photoMetadataDidChange")
+    public static let photoMetadataDidClear = Notification.Name("RawGlance.photoMetadataDidClear")
+
+    /// 缩略图尺寸不是摘要的一部分。手动补读及列表视图可能只有摘要，没有任何缓存位图。
+    private struct MetadataKey: Hashable {
+        let path: String
+        let version: String
+
+        init(_ item: MediaItem) {
+            path = item.url.standardizedFileURL.path
+            version = "\(item.size)|\(item.modifiedInterval.bitPattern)"
+        }
+
+        init(path: String, version: String) {
+            self.path = path
+            self.version = version
+        }
+    }
+
+    // 下列状态只在 SQLite 登记队列上访问。保留有限的会话缓存，禁止重新开启磁盘后回写旧值。
+    private var memoryMetadata = [MetadataKey: PhotoMetadata]()
+    private var pendingMetadata = [MetadataKey: (MediaItem, PhotoMetadata)]()
+    private var metadataNotificationScheduled = false
+
+    /// 统计仅含落盘的摘要。逻辑字节已经包含在 allocatedBytes 内。
+    public var photoMetadataBytes: Int64 {
+        queue.sync { query("SELECT SUM(allocated_bytes) FROM photo_metadata", bind: [])?[0] as? Int64 ?? 0 }
+    }
+
+    public var photoMetadataCount: Int {
+        queue.sync { Int(query("SELECT COUNT(*) FROM photo_metadata", bind: [])?[0] as? Int64 ?? 0) }
+    }
+
+    /// 在后台调用。仅查本机缓存，不 stat 原件，也不按每张图分别打开文件。
+    public func photoMetadata(for items: [MediaItem],
+                              shouldContinue: () -> Bool = { true }) -> [URL: PhotoMetadata] {
+        var output = [URL: PhotoMetadata]()
+        for start in stride(from: 0, to: items.count, by: 256) {
+            guard shouldContinue() else { break }
+            let slice = items[start..<min(start + 256, items.count)]
+            let keys = slice.compactMap { $0.isDirectory ? nil : (MetadataKey($0), $0.url) }
+            queue.sync {
+                let missing = keys.compactMap { memoryMetadata[$0.0] == nil ? $0.0 : nil }
+                let stored = readMetadata(missing)
+                var hits: [MetadataKey] = []
+                for (key, url) in keys {
+                    if let value = memoryMetadata[key] ?? stored[key] {
+                        if memoryMetadata[key] == nil { rememberMetadata(value, for: key) }
+                        output[url] = value
+                        hits.append(key)
+                    }
+                }
+                touchMetadata(hits)
+            }
+        }
+        return output
+    }
+
+    /// 照片墙、列表和文件夹拼贴只排队，不等待编码或磁盘写入。
+    public func storePhotoMetadata(_ metadata: PhotoMetadata, for item: MediaItem) {
+        guard !item.isDirectory else { return }
+        queue.async { [self] in
+            mergeMetadata([(item, metadata)])
+            if currentByteLimit > 0 && allocatedBytes > currentByteLimit {
+                writer.async { [self] in reclaimMetadataIfNeeded() }
+            }
+        }
+    }
+
+    /// 用户主动补读时由后台调用。按批次合并，不把空字段当成删除。
+    public func mergePhotoMetadata(_ updates: [(MediaItem, PhotoMetadata)]) {
+        for start in stride(from: 0, to: updates.count, by: 256) {
+            let batch = Array(updates[start..<min(start + 256, updates.count)])
+            queue.sync { mergeMetadata(batch) }
+        }
+        if currentByteLimit > 0 && allocatedBytes > currentByteLimit {
+            writer.sync { reclaimMetadataIfNeeded() }
+        }
+    }
+
+    private func reclaimMetadataIfNeeded() {
+        let limit = currentByteLimit
+        if limit > 0 && allocatedBytes > limit {
+            _ = deleteEntries(until: limit / 5 * 4)
+        }
+    }
+
+    private func rememberMetadata(_ value: PhotoMetadata, for key: MetadataKey) {
+        if memoryMetadata.count >= 65_536 && memoryMetadata[key] == nil {
+            for old in Array(memoryMetadata.keys.prefix(4_096)) { memoryMetadata.removeValue(forKey: old) }
+        }
+        memoryMetadata[key] = value
+    }
+
+    /// 按文件版本批量更新近期命中。每条摘要每小时最多因读取更新一次，不因刷新界面重复写盘。
+    private func touchMetadata(_ hits: [MetadataKey]) {
+        guard !hits.isEmpty, currentByteLimit > 0 else { return }
+        let now = Date().timeIntervalSince1970
+        var arguments: [Any?] = [now, now - 3_600]
+        for hit in hits {
+            arguments.append(hit.path)
+            arguments.append(hit.version)
+        }
+        let values = Array(repeating: "(?,?)", count: hits.count).joined(separator: ",")
+        execute("UPDATE photo_metadata SET last_used = ? WHERE last_used < ? "
+                + "AND (source_path, source_version) IN (VALUES \(values))", bind: arguments)
+    }
+
+    private func readMetadata(_ keys: [MetadataKey]) -> [MetadataKey: PhotoMetadata] {
+        guard currentByteLimit > 0, !keys.isEmpty else { return [:] }
+        // capture_day 沿用原有文本列。旧记录只有日期，新记录可以包含完整的相机当地时间。
+        let placeholders = Array(repeating: "?", count: keys.count).joined(separator: ",")
+        let rows = queryAll("SELECT source_path, source_version, camera, lens, capture_day, live_id, inspected "
+            + "FROM photo_metadata WHERE source_path IN (\(placeholders))", bind: keys.map(\.path)) ?? []
+        var values = [MetadataKey: PhotoMetadata]()
+        for row in rows {
+            guard let path = row[0] as? String, let version = row[1] as? String else { continue }
+            values[MetadataKey(path: path, version: version)] = PhotoMetadata(
+                camera: row[2] as? String, lens: row[3] as? String, date: row[4] as? String,
+                liveID: row[5] as? String, inspected: row[6] as? Int64 == 1)
+        }
+        return values
+    }
+
+    private func mergeMetadata(_ batch: [(MediaItem, PhotoMetadata)]) {
+        let pairs = batch.filter { !$0.0.isDirectory }.map { (MetadataKey($0.0), $0.0, $0.1) }
+        let persist = currentByteLimit > 0 && database != nil
+        var disk = persist ? readMetadata(pairs.map { $0.0 }) : [:]
+        let transaction = persist && pairs.count > 1 && execute("BEGIN", bind: [])
+        var delta: Int64 = 0
+        for (key, item, update) in pairs {
+            let previous = memoryMetadata[key] ?? disk[key]
+            let value = previous?.merging(update) ?? update
+            rememberMetadata(value, for: key)
+            if previous != value { pendingMetadata[key] = (item, value) }
+
+            // 持久化只允许合并本次提交与磁盘现值，不能把仅内存期间的字段复制出来。
+            guard persist else { continue }
+            let old = disk[key]
+            let stored = old?.merging(update) ?? update
+            guard stored != old else { continue }
+            let size = metadataCost(stored, key: key)
+            if execute("INSERT OR REPLACE INTO photo_metadata "
+                    + "(source_path, source_version, camera, lens, capture_day, live_id, inspected, last_used, allocated_bytes) "
+                    + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    bind: [key.path, key.version, stored.camera, stored.lens, stored.captureTimestamp, stored.liveID,
+                           stored.inspected ? 1 : 0, Date().timeIntervalSince1970, size]) {
+                delta += size - (old.map { metadataCost($0, key: key) } ?? 0)
+                disk[key] = stored
+            }
+        }
+        if transaction && !execute("COMMIT", bind: []) {
+            execute("ROLLBACK", bind: [])
+        } else if delta != 0 {
+            add(delta)
+        }
+        guard !pendingMetadata.isEmpty, !metadataNotificationScheduled else { return }
+        metadataNotificationScheduled = true
+        queue.asyncAfter(deadline: .now() + .milliseconds(80)) { [weak self] in
+            guard let self else { return }
+            self.metadataNotificationScheduled = false
+            guard !self.pendingMetadata.isEmpty else { return }
+            let updates = Array(self.pendingMetadata.values)
+            self.pendingMetadata.removeAll(keepingCapacity: true)
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: Self.photoMetadataDidChange, object: self,
+                                                userInfo: ["updates": updates])
+            }
+        }
+    }
+
+    /// 与图片按编码后大小计费一致，摘要只计算逻辑内容，不把 SQLite 页和日志重复摊给每张图。
+    private func metadataCost(_ value: PhotoMetadata, key: MetadataKey) -> Int64 {
+        let strings = [value.camera, value.lens, value.captureTimestamp, value.liveID]
+        return Int64(strings.reduce(key.path.utf8.count + key.version.utf8.count + 9) { $0 + ($1?.utf8.count ?? 0) })
+    }
+
+    private func forgetMetadata(in directory: URL?) {
+        if let directory {
+            let path = directory.standardizedFileURL.path
+            let prefix = path == "/" ? path : path + "/"
+            memoryMetadata = memoryMetadata.filter { $0.key.path != path && !$0.key.path.hasPrefix(prefix) }
+            pendingMetadata = pendingMetadata.filter { $0.key.path != path && !$0.key.path.hasPrefix(prefix) }
+        } else {
+            memoryMetadata.removeAll()
+            pendingMetadata.removeAll()
+        }
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Self.photoMetadataDidClear, object: self,
+                                            userInfo: directory.map { ["directory": $0] })
+        }
+    }
 
     // MARK: - Lookup
 
@@ -319,6 +546,18 @@ public final class ThumbnailCache {
     public private(set) var storeEncodeFailures = 0
     public private(set) var storeWriteFailures = 0
 
+    // Queued encodes retain whole decoded images. Bound the backlog separately
+    // and drop optional image writes instead of stalling a view under pressure.
+    private var pressure: MemoryPressureLevel = .normal
+    private let normalWriteLimit = ProcessInfo.processInfo.physicalMemory <= 8 * 1_073_741_824
+        ? 64 * 1024 * 1024 : 256 * 1024 * 1024
+
+    public func setMemoryPressure(_ level: MemoryPressureLevel) {
+        stateLock.lock()
+        pressure = level
+        stateLock.unlock()
+    }
+
     private var pendingWriteBytes = 0
     private var pendingWriteKeys = Set<String>()
     public func store(_ entry: Entry) {
@@ -332,17 +571,19 @@ public final class ThumbnailCache {
             return
         }
         storeRequests += 1
-        guard !pendingWriteKeys.contains(key), pendingWriteBytes + cost <= 256 * 1024 * 1024 else {
+        let limit = pressure == .normal ? normalWriteLimit : 24 * 1024 * 1024
+        guard pressure != .critical, !pendingWriteKeys.contains(key), pendingWriteBytes + cost <= limit else {
             stateLock.unlock(); return
         }
         pendingWriteKeys.insert(key); pendingWriteBytes += cost
-        stateLock.unlock()
+        // 准入和排队必须连续。清理与限额变更也经过 writer，不能越过已经获准的旧写入。
         writer.async { [self] in
             write(entry)
             stateLock.lock()
             pendingWriteKeys.remove(key); pendingWriteBytes -= cost
             stateLock.unlock()
         }
+        stateLock.unlock()
     }
 
     /// Blocks until everything queued so far has been written. Tests and quit only.
@@ -355,7 +596,7 @@ public final class ThumbnailCache {
 
     private func write(_ entry: Entry) {
         stateLock.lock()
-        let disabled = byteLimit <= 0
+        let disabled = byteLimit <= 0 || pressure == .critical
         stateLock.unlock()
         guard !disabled else { return }
         guard let data = ThumbnailCache.encode(entry.image) else {
@@ -376,65 +617,86 @@ public final class ThumbnailCache {
             return
         }
         queue.sync {
-        let existing = query("SELECT allocated_bytes, cache_path FROM cached_images WHERE file_key = ?",
-                             bind: [key])
-        if let existing, let old = existing[0] as? Int64, let oldPath = existing[1] as? String {
-            subtract(old)
-            if oldPath != relative {
+            let existing = query("SELECT allocated_bytes, cache_path FROM cached_images WHERE file_key = ?",
+                                 bind: [key])
+            guard execute("INSERT OR REPLACE INTO cached_images "
+                    + "(file_key, source_path_hash, source_version, purpose, pixel_width, pixel_height, "
+                    + "cache_path, renderer_version, allocated_bytes, last_used, source_width, source_height, "
+                    + "origin, source_path) "
+                    + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    bind: [key, hash(of: entry.url.standardizedFileURL.path), version(of: entry),
+                           entry.purpose.rawValue, entry.image.width, entry.image.height,
+                           relative, ThumbnailCache.rendererVersion, Int64(data.count),
+                           Date().timeIntervalSince1970, entry.sourceDimensions?.width, entry.sourceDimensions?.height,
+                           entry.source.rawValue, entry.url.standardizedFileURL.path]) else {
+                storeWriteFailures += 1
+                try? FileManager.default.removeItem(at: destination)
+                return
+            }
+            if let old = existing?[0] as? Int64 { subtract(old) }
+            if let oldPath = existing?[1] as? String, oldPath != relative {
                 try? FileManager.default.removeItem(at: thumbsRoot.appendingPathComponent(oldPath))
             }
+            storeWrites += 1
+            add(Int64(data.count))
         }
-        execute("INSERT OR REPLACE INTO cached_images "
-                + "(file_key, source_path_hash, source_version, purpose, pixel_width, pixel_height, "
-                + "cache_path, renderer_version, allocated_bytes, last_used, source_width, source_height, "
-                + "origin, source_path) "
-                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                bind: [key, hash(of: entry.url.standardizedFileURL.path), version(of: entry),
-                       entry.purpose.rawValue, entry.image.width, entry.image.height,
-                       relative, ThumbnailCache.rendererVersion, Int64(data.count),
-                       Date().timeIntervalSince1970, entry.sourceDimensions?.width, entry.sourceDimensions?.height,
-                       entry.source.rawValue, entry.url.standardizedFileURL.path])
-        storeWrites += 1
-        add(Int64(data.count))
-        reclaimIfNeeded()
+        // 常规写入超限时预留余量。用户主动缩容只回收到指定额度。
+        let limit = currentByteLimit
+        if allocatedBytes > limit {
+            _ = deleteEntries(until: limit / 5 * 4)
         }
-    }
-
-    private func remove(key: String) {
-        guard let row = query("SELECT cache_path, allocated_bytes FROM cached_images WHERE file_key = ?",
-                              bind: [key]),
-              let relative = row[0] as? String else { return }
-        subtract(row[1] as? Int64 ?? 0)
-        execute("DELETE FROM cached_images WHERE file_key = ?", bind: [key])
-        try? FileManager.default.removeItem(at: thumbsRoot.appendingPathComponent(relative))
     }
 
     // MARK: - Reclaiming
 
-    /// Oldest-used pictures first, until the cache is back under its limit. Only the table is
-    /// walked; the source volume is never touched.
-    private var reclamationTarget: Int64?
-    private func reclaimIfNeeded() {
-        stateLock.lock(); let limit = byteLimit; stateLock.unlock()
-        if reclamationTarget == nil {
-            guard allocatedBytes > limit else { return }
-            reclamationTarget = limit * 4 / 5
-        }
-        guard let target = reclamationTarget else { return }
-        // Yield the registration queue between small batches. A 20 GiB cache may have
-        // thousands of victims; foreground hits must not wait for all of their deletions.
-        for _ in 0..<32 {
-            guard allocatedBytes > target else { reclamationTarget = nil; return }
-            guard let row = query("SELECT file_key, cache_path, allocated_bytes FROM cached_images "
-                                  + "ORDER BY last_used ASC LIMIT 1", bind: []),
-                  let key = row[0] as? String else { reclamationTarget = nil; return }
-            subtract(row[2] as? Int64 ?? 0)
-            execute("DELETE FROM cached_images WHERE file_key = ?", bind: [key])
-            if let relative = row[1] as? String {
-                try? FileManager.default.removeItem(at: thumbsRoot.appendingPathComponent(relative))
+    /// 只在 writer 上调用。每批释放一次登记队列，避免前台读图等整个清理结束。
+    private func deleteEntries(in directory: URL? = nil, until target: Int64 = 0) -> CacheMutationResult {
+        var result = CacheMutationResult()
+        let filter = directory.map(Self.subtreeFilter)
+        let predicate = filter?.sql ?? ""
+        let bind = filter?.bind ?? []
+        let sql = "SELECT file_key, cache_path, allocated_bytes, last_used, NULL FROM cached_images " + predicate
+            + "UNION ALL SELECT source_path, NULL, allocated_bytes, last_used, source_version FROM photo_metadata "
+            + predicate + (directory == nil ? "ORDER BY last_used ASC " : "") + "LIMIT 64"
+        while directory != nil || allocatedBytes > target {
+            let hasMore = queue.sync { () -> Bool in
+                guard let rows = queryAll(sql, bind: bind + bind) else {
+                    result.recordFailure(L("无法读取缩略图缓存索引。"))
+                    return false
+                }
+                for row in rows {
+                    if directory == nil && allocatedBytes <= target { return false }
+                    if let version = row[4] as? String, let path = row[0] as? String, let size = row[2] as? Int64 {
+                        guard execute("DELETE FROM photo_metadata WHERE source_path = ? AND source_version = ?",
+                                      bind: [path, version]) else {
+                            result.recordFailure(L("无法清理照片信息缓存。"))
+                            return false
+                        }
+                        subtract(size)
+                        result.bytes += size
+                        continue
+                    }
+                    guard let key = row[0] as? String, let relative = row[1] as? String,
+                          let size = row[2] as? Int64, !relative.isEmpty,
+                          !relative.split(separator: "/").contains("..") else {
+                        result.recordFailure(L("缩略图缓存索引损坏。"))
+                        return false
+                    }
+                    let deleted = result.removeFile(thumbsRoot.appendingPathComponent(relative))
+                    guard result.succeeded else { return false }
+                    guard execute("DELETE FROM cached_images WHERE file_key = ?", bind: [key]) else {
+                        result.recordFailure(L("无法更新缩略图缓存索引。"))
+                        return false
+                    }
+                    subtract(size)
+                    result.count += 1
+                    if deleted { result.bytes += size }
+                }
+                return rows.count == 64
             }
+            if !hasMore { break }
         }
-        queue.async { [weak self] in self?.reclaimIfNeeded() }
+        return result
     }
 
     // MARK: - Database plumbing
@@ -449,7 +711,10 @@ public final class ThumbnailCache {
         var handle: OpaquePointer?
         guard sqlite3_open_v2(databasePath, &handle,
                               SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
-                              nil) == SQLITE_OK else { return }
+                              nil) == SQLITE_OK else {
+            if let handle { sqlite3_close_v2(handle) }
+            return
+        }
         database = handle
         // Short transactions and a WAL: a cache write must never hold a lock long enough to matter.
         execute("PRAGMA journal_mode=WAL", bind: [])
@@ -470,11 +735,17 @@ public final class ThumbnailCache {
         execute("CREATE INDEX IF NOT EXISTS cached_image_source ON cached_images(source_path_hash, source_version, renderer_version)", bind: [])
         execute("CREATE INDEX IF NOT EXISTS cached_image_recency ON cached_images(last_used)", bind: [])
         execute("CREATE INDEX IF NOT EXISTS cached_image_path ON cached_images(source_path)", bind: [])
+        execute("CREATE TABLE IF NOT EXISTS photo_metadata ("
+                + "source_path TEXT NOT NULL, source_version TEXT NOT NULL, camera TEXT, lens TEXT, "
+                + "capture_day TEXT, live_id TEXT, inspected INTEGER NOT NULL, last_used REAL NOT NULL, "
+                + "allocated_bytes INTEGER NOT NULL, PRIMARY KEY(source_path, source_version))", bind: [])
+        execute("CREATE INDEX IF NOT EXISTS photo_metadata_recency ON photo_metadata(last_used)", bind: [])
         // A registration written by another renderer describes pixels this build must not reuse.
         execute("DELETE FROM cached_images WHERE renderer_version != ?",
                 bind: [Int64(ThumbnailCache.rendererVersion)])
         backfillSourcePaths()
-        if let row = query("SELECT COALESCE(SUM(allocated_bytes), 0) FROM cached_images", bind: []) {
+        if let row = query("SELECT (SELECT COALESCE(SUM(allocated_bytes), 0) FROM cached_images)"
+                           + " + (SELECT COALESCE(SUM(allocated_bytes), 0) FROM photo_metadata)", bind: []) {
             lock.lock(); allocated = row[0] as? Int64 ?? 0; lock.unlock()
         }
     }
@@ -507,92 +778,102 @@ public final class ThumbnailCache {
 
     // MARK: - 按子树清理（硬刷新 / 设置页）
 
-    /// 设置页改上限用：`0` 切换为仅内存模式并立刻清空已有落盘缩略图；正数上限改小后立刻触发后台按最久未用回收。
-    public func setByteLimit(_ value: Int64) {
-        let clamped = max(0, value)
-        stateLock.lock()
-        byteLimit = clamped
-        stateLock.unlock()
-        if clamped == 0 {
-            _ = purgeAll()
-            return
-        }
-        queue.async { [weak self] in
-            guard let self else { return }
-            self.reclamationTarget = nil
-            self.reclaimIfNeeded()
-        }
-    }
-
-    /// 目录树下面有多少条缓存、占多少字节。只查表，不碰磁盘。
-    public func cachedSubtree(of directory: URL) -> (count: Int, bytes: Int64) {
-        var result: (count: Int, bytes: Int64) = (0, 0)
-        queue.sync {
-            let prefix = Self.subtreePrefix(for: directory)
-            guard let row = query("SELECT COUNT(*), COALESCE(SUM(allocated_bytes), 0) FROM cached_images "
-                                  + "WHERE source_path = ? OR source_path LIKE ? ESCAPE '\\'",
-                                  bind: [directory.standardizedFileURL.path, prefix]) else { return }
-            result = (Int(row[0] as? Int64 ?? 0), row[1] as? Int64 ?? 0)
-        }
-        return result
-    }
-
-    /// 删掉某棵目录树下的缩略图（含它自身）。返回删掉的条数与释放的字节数。
-    ///
-    /// 这是硬刷新的核心：**只动这棵树**，别的目录的缓存原样留着。前缀匹配带上路径分隔符，
-    /// 所以清理 `/a/b` 不会误伤 `/a/bc`。
+    /// 调用方从后台执行。返回时，切换前已提交的写入和本次清理均已结束。
     @discardableResult
-    public func purgeSubtree(of directory: URL) -> (count: Int, bytes: Int64) {
-        var removed = 0
-        var freed: Int64 = 0
-        queue.sync {
-            let prefix = Self.subtreePrefix(for: directory)
-            let path = directory.standardizedFileURL.path
-            // 分批取：一次删几万行会把这条队列堵住，正在显示的缩略图就得等它。
-            while true {
-                guard let rows = queryAll("SELECT file_key, cache_path, allocated_bytes FROM cached_images "
-                                          + "WHERE source_path = ? OR source_path LIKE ? ESCAPE '\\' LIMIT 64",
-                                          bind: [path, prefix]), !rows.isEmpty else { break }
-                for row in rows {
-                    guard let key = row[0] as? String, let relative = row[1] as? String else { continue }
-                    let bytes = row[2] as? Int64 ?? 0
-                    subtract(bytes)
-                    execute("DELETE FROM cached_images WHERE file_key = ?", bind: [key])
-                    try? FileManager.default.removeItem(at: thumbsRoot.appendingPathComponent(relative))
-                    removed += 1; freed += bytes
+    public func setByteLimit(_ value: Int64) -> CacheMutationResult {
+        writer.sync {
+            let limit = max(0, value)
+            if limit > 0 {
+                let ready = queue.sync {
+                    if database == nil { open() }
+                    return query("SELECT COUNT(*) FROM cached_images", bind: []) != nil
+                }
+                guard ready else {
+                    var result = CacheMutationResult()
+                    result.recordFailure(L("无法打开缩略图缓存，请检查磁盘空间与写入权限。"))
+                    return result
                 }
             }
-            reclamationTarget = nil
+            queue.sync {
+                stateLock.lock()
+                byteLimit = limit
+                stateLock.unlock()
+            }
+            if limit == 0 { return clearDisk(disabling: true) }
+            return deleteEntries(until: limit)
         }
-        return (removed, freed)
     }
 
-    /// 清空整个缓存：索引和 JPEG 一起删，然后重建空表。
-    @discardableResult
-    public func purgeAll() -> (count: Int, bytes: Int64) {
-        var removed = 0
-        var freed: Int64 = 0
+    /// 匹配自身和以“路径/”开头的后代。SQLite 默认 LIKE 会忽略英文大小写，
+    /// 在区分大小写的 NAS 上会把两个相邻目录都算进去。
+    private static func subtreeFilter(_ directory: URL) -> (sql: String, bind: [Any?]) {
+        let path = directory.standardizedFileURL.path
+        let base = path == "/" ? "" : path
+        return ("WHERE source_path = ? OR (source_path >= ? AND source_path < ?) ",
+                [path, base + "/", base + "0"])
+    }
+
+    public func cachedSubtree(of directory: URL) -> (count: Int, bytes: Int64) {
         queue.sync {
-            if let row = query("SELECT COUNT(*), COALESCE(SUM(allocated_bytes), 0) FROM cached_images", bind: []) {
-                removed = Int(row[0] as? Int64 ?? 0)
-                freed = row[1] as? Int64 ?? 0
-            }
-            execute("DELETE FROM cached_images", bind: [])
-            lock.lock(); allocated = 0; lock.unlock()
-            reclamationTarget = nil
-            try? FileManager.default.removeItem(at: thumbsRoot)
-            try? FileManager.default.createDirectory(at: thumbsRoot, withIntermediateDirectories: true)
+            let filter = Self.subtreeFilter(directory)
+            guard let row = query("SELECT COUNT(cache_path), COALESCE(SUM(allocated_bytes), 0) FROM ("
+                                  + "SELECT cache_path, allocated_bytes FROM cached_images " + filter.sql
+                                  + "UNION ALL SELECT NULL, allocated_bytes FROM photo_metadata " + filter.sql + ")",
+                                  bind: filter.bind + filter.bind) else { return (0, 0) }
+            return (Int(row[0] as? Int64 ?? 0), row[1] as? Int64 ?? 0)
         }
-        return (removed, freed)
+    }
+
+    @discardableResult
+    public func purgeSubtree(of directory: URL) -> CacheMutationResult {
+        writer.sync {
+            defer { queue.sync { forgetMetadata(in: directory) } }
+            if currentByteLimit == 0 && !FileManager.default.fileExists(atPath: databasePath) {
+                return CacheMutationResult()
+            }
+            return deleteEntries(in: directory)
+        }
+    }
+
+    @discardableResult
+    public func purgeAll() -> CacheMutationResult {
+        writer.sync {
+            defer { queue.sync { forgetMetadata(in: nil) } }
+            return clearDisk(disabling: currentByteLimit == 0)
+        }
+    }
+
+    private func clearDisk(disabling: Bool) -> CacheMutationResult {
+        // 首次打开数据库也在登记队列上，必须先拿到已有占用。
+        queue.sync {}
+        var result = deleteEntries()
+        // 还要清理过期版本、或上次写入中断产生的未登记文件。
+        guard result.succeeded else { return result }
+        result.removeFile(thumbsRoot)
+        queue.sync {
+            if disabling {
+                if let db = database { sqlite3_close_v2(db); database = nil }
+                for suffix in ["-wal", "-shm", "-journal", ""] {
+                    result.removeFile(URL(fileURLWithPath: databasePath + suffix))
+                }
+            } else if !execute("DELETE FROM cached_images", bind: []) || !execute("DELETE FROM photo_metadata", bind: []) {
+                result.recordFailure(L("无法清空缩略图缓存索引。"))
+            }
+            if result.succeeded {
+                lock.lock(); allocated = 0; lock.unlock()
+            }
+        }
+        return result
     }
 
     /// 按"来源目录"统计：进了哪些目录、各占多少。设置页拿它列清单。
     public func topLevelUsage() -> [(path: String, count: Int, bytes: Int64)] {
         var out: [(path: String, count: Int, bytes: Int64)] = []
         queue.sync {
-            guard let rows = queryAll("SELECT source_path, COUNT(*), COALESCE(SUM(allocated_bytes), 0) "
-                                      + "FROM cached_images WHERE source_path IS NOT NULL "
-                                      + "GROUP BY source_path ORDER BY SUM(allocated_bytes) DESC", bind: []) else { return }
+            guard let rows = queryAll("SELECT source_path, COUNT(cache_path), SUM(allocated_bytes) FROM ("
+                                      + "SELECT source_path, cache_path, allocated_bytes FROM cached_images WHERE source_path IS NOT NULL "
+                                      + "UNION ALL SELECT source_path, NULL, allocated_bytes FROM photo_metadata) "
+                                      + "GROUP BY source_path", bind: []) else { return }
             var folded: [String: (count: Int, bytes: Int64)] = [:]
             for row in rows {
                 guard let path = row[0] as? String else { continue }
@@ -603,25 +884,26 @@ public final class ThumbnailCache {
                 current.count += count; current.bytes += bytes
                 folded[directory] = current
             }
-            out = folded.map { (path: $0.key, count: $0.value.count, bytes: $0.value.bytes) }
-                .sorted { $0.bytes > $1.bytes }
+            // 只列有直接登记的目录，但每行数值必须和“包含子文件夹”的实际清理范围一致。
+            // 遍历原始值，避免孙目录经过父目录后又被重复累计。
+            var totals = folded
+            for (path, usage) in folded {
+                var ancestor = path
+                while ancestor != "/" && !ancestor.isEmpty {
+                    ancestor = (ancestor as NSString).deletingLastPathComponent
+                    if totals[ancestor] != nil {
+                        totals[ancestor]?.count += usage.count
+                        totals[ancestor]?.bytes += usage.bytes
+                    }
+                }
+            }
+            out = totals.map { (path: $0.key, count: $0.value.count, bytes: $0.value.bytes) }
+                .sorted { $0.bytes == $1.bytes ? $0.path < $1.path : $0.bytes > $1.bytes }
         }
         return out
     }
 
-    /// 缓存的落盘位置，设置页"在访达中显示"要用。
     public var cacheRoot: URL { root }
-
-    private static func subtreePrefix(for directory: URL) -> String {
-        var path = directory.standardizedFileURL.path
-        if !path.hasSuffix("/") { path += "/" }
-        // LIKE 的特殊字符要转义，否则目录名里的 `%` 会变成通配符。
-        let escaped = path
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "%", with: "\\%")
-            .replacingOccurrences(of: "_", with: "\\_")
-        return escaped + "%"
-    }
 
     @discardableResult
     private func execute(_ sql: String, bind: [Any?]) -> Bool {
@@ -660,7 +942,8 @@ public final class ThumbnailCache {
         defer { sqlite3_finalize(statement) }
         bindValues(statement, bind)
         var rows: [[Any?]] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        var step = sqlite3_step(statement)
+        while step == SQLITE_ROW {
             var row: [Any?] = []
             for index in 0..<sqlite3_column_count(statement) {
                 switch sqlite3_column_type(statement, index) {
@@ -671,8 +954,9 @@ public final class ThumbnailCache {
                 }
             }
             rows.append(row)
+            step = sqlite3_step(statement)
         }
-        return rows
+        return step == SQLITE_DONE ? rows : nil
     }
 
     private func bindValues(_ statement: OpaquePointer?, _ values: [Any?]) {        for (offset, value) in values.enumerated() {

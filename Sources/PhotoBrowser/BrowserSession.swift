@@ -1,16 +1,16 @@
 import AppKit
 import PhotoBrowserCore
 
-/// The three ways the shell can show a folder, in the order they appear in the toolbar and the
-/// 显示 menu: a table, a wall of tiles, and one photo at a time. The waterfall was folded into
-/// the wall: one thumbnail surface, with the tile size chosen from fixed steps.
+/// List and grid browse a directory. Single is a temporary presentation of
+/// the current selection and is intentionally absent from the view picker.
 enum ViewMode: Int, CaseIterable {
     case list, grid, single
+    static let browsingModes: [ViewMode] = [.list, .grid]
     var title: String {
         switch self {
-        case .list: return "列表"
-        case .grid: return "缩略图"
-        case .single: return "大图"
+        case .list: return L("列表")
+        case .grid: return L("缩略图")
+        case .single: return L("大图")
         }
     }
     var symbol: String {
@@ -20,8 +20,6 @@ enum ViewMode: Int, CaseIterable {
         case .single: return "photo"
         }
     }
-    /// Whether this mode draws many photos at once. It decides whether the shell keeps a
-    /// thumbnail wall loading, and whether ⌘+ / ⌘- resize the tiles or scale the current photo.
     var isWall: Bool { self == .grid }
 }
 
@@ -29,46 +27,26 @@ enum SortKey: Int, CaseIterable {
     case name, dateModified, dateCreated, size, kind
     var title: String {
         switch self {
-        case .name: return "名称"
-        case .dateModified: return "修改日期"
-        case .dateCreated: return "创建日期"
-        case .size: return "大小"
-        case .kind: return "种类"
+        case .name: return L("名称")
+        case .dateModified: return L("修改日期")
+        case .dateCreated: return L("创建日期")
+        case .size: return L("大小")
+        case .kind: return L("种类")
         }
     }
     var shortTitle: String {
         switch self {
-        case .name: return "名称"
-        case .dateModified: return "修改"
-        case .dateCreated: return "创建"
-        case .size: return "大小"
-        case .kind: return "种类"
+        case .name: return L("名称")
+        case .dateModified: return L("修改")
+        case .dateCreated: return L("创建")
+        case .size: return L("大小")
+        case .kind: return L("种类")
         }
     }
     var ascendingByDefault: Bool {
         switch self {
         case .name, .kind: return true
         case .dateModified, .dateCreated, .size: return false
-        }
-    }
-}
-
-enum ContentFilter: Int, CaseIterable {
-    case all, images, videos, raw
-    var title: String {
-        switch self {
-        case .all: return "全部"
-        case .images: return "图片"
-        case .videos: return "视频"
-        case .raw: return "RAW"
-        }
-    }
-    func accepts(_ kind: MediaKind) -> Bool {
-        switch self {
-        case .all: return true
-        case .images: return kind == .image
-        case .videos: return kind == .video || kind == .audio
-        case .raw: return kind == .raw
         }
     }
 }
@@ -92,7 +70,58 @@ final class BrowserSession {
     private var suppressSortObserver = false
     var sortKey: SortKey = .name { didSet { if !suppressSortObserver { resort() } } }
     var ascending = true { didSet { if !suppressSortObserver { resort() } } }
-    var filter: ContentFilter = .all { didSet { resort() } }
+    let photoCatalog: PhotoCatalog
+    private var sortedCandidates: [MediaItem] = []
+    var onMetadataChange: (() -> Void)?
+    var catalogRevision: Int { photoCatalog.revision }
+
+    init(cache: ThumbnailCache = .shared,
+         metadataReader: @escaping PhotoCatalog.Reader = PhotoMetadataInspector.read) {
+        photoCatalog = PhotoCatalog(cache: cache, reader: metadataReader)
+        photoCatalog.onChange = { [weak self] in
+            guard let self else { return }
+            // 补读分批更新进度和菜单，完成或取消后一次性刷新墙，不反复重排。
+            if self.filters.hasMetadata && self.photoCatalog.progress == nil && self.photoCatalog.takeMembershipChange() {
+                let updated = self.filtered(self.sortedCandidates)
+                if updated != self.items {
+                    self.publishSelection(updated)
+                    self.onChange?()
+                }
+            }
+            self.onMetadataChange?()
+        }
+    }
+
+    func metadata(for item: MediaItem) -> PhotoMetadata? { photoCatalog.metadata(for: item) }
+    func mergeMetadata(_ info: PhotoMetadata, for item: MediaItem) { photoCatalog.merge(info, for: item) }
+
+    var filters = PhotoFilters() {
+        didSet {
+            filters.extensions = Set(filters.extensions.map { $0.lowercased() })
+            guard filters != oldValue else { return }
+            photoCatalog.activeFilters = filters
+            if !filters.isEmpty {
+                selection = IndexSet(selection.filter { item(at: $0)?.isDirectory == false })
+            }
+            if filters.extensions == oldValue.extensions {
+                publishSelection(filtered(sortedCandidates))
+                onChange?()
+            } else {
+                resort()
+            }
+        }
+    }
+
+    var selectedExtensions: Set<String> {
+        get { filters.extensions }
+        set { filters.extensions = newValue }
+    }
+    var availableExtensions: [(suffix: String, count: Int)] { listing.availableExtensions }
+
+    static func extensionTitle(_ suffix: String) -> String {
+        suffix.isEmpty ? L("无后缀") : suffix.uppercased()
+    }
+
     private var searchQuery = ""
     var searchText: String {
         get { searchQuery }
@@ -104,13 +133,14 @@ final class BrowserSession {
     }
 
     var onChange: (() -> Void)?
-    var onStatus: ((String) -> Void)?
+    enum StatusKind { case opening, directory, directoryDone, busy, cancelling, metadata, notice, error }
+    var onStatus: ((String, StatusKind) -> Void)?
 
     private let scanQueue = DispatchQueue(label: "PhotoBrowser.enumerate", qos: .userInitiated, attributes: .concurrent)
     private let tokenLock = NSLock()
     private var scanToken = 0
     private var activeScans = 0
-    private var pendingScan: (url: URL, token: Int, trustingCache: Bool)?
+    private var pendingScan: (url: URL, token: Int, trustingCache: Bool, forceRescan: Bool)?
     private let addressQueue: OperationQueue = {
         let queue = OperationQueue()
         queue.name = "PhotoBrowser.address"
@@ -120,22 +150,29 @@ final class BrowserSession {
     }()
     private var addressToken = 0
     private var checkingAddress = false
-    /// Everything the directory contained, before filtering and sorting.
-    private var listing: [MediaItem] = []
+    /// 保存完整清单与后缀索引。切换排序、选择、搜索与筛选都复用这一份统计。
+    private var listing = Listing([]) {
+        didSet { photoCatalog.replace(with: listing.files, directory: directory, provisional: isLoading) }
+    }
     /// 删掉／移走之后想接着选中的那一项（原位置的下一个），只在重排时用一次。
     private var selectionHint: URL?
+    private var pendingRename: (source: MediaItem, destination: URL)?
 
     // MARK: - The current photo
 
     /// File actions always refer to the actual selection, including folders.
     var current: MediaItem? { selection.first.flatMap { item(at: $0) } }
     private(set) var listingRevision = 0
-    /// 目录未筛选前的总条目数，用于在开启类型筛选或搜索时显示「当前 / 总计」。
-    var totalUnfilteredCount: Int { listing.count }
+    /// 目录未筛选前的总条目数，用于在开启后缀筛选或搜索时显示「当前 / 总计」。
+    var totalUnfilteredCount: Int { listing.items.count }
+    var unfilteredItems: [MediaItem] { listing.items }
 
     var currentURL: URL? { current?.url }
     func item(at index: Int) -> MediaItem? { items.indices.contains(index) ? items[index] : nil }
-    func index(of url: URL) -> Int? { items.firstIndex { $0.url == url } }
+    func index(of url: URL) -> Int? {
+        if let index = selection.first, item(at: index)?.url == url { return index }
+        return items.firstIndex { $0.url == url }
+    }
     var selectedItems: [MediaItem] { selection.compactMap { items.indices.contains($0) ? items[$0] : nil } }
 
     // MARK: - Loading
@@ -155,17 +192,19 @@ final class BrowserSession {
         cancelAddressCheck()
         let token = nextScanToken()
         directory = url
+        pendingRename = nil
         selection = IndexSet()
         // 网络目录缓存先行（SWR）：本机内存已有清单时直接毫秒级铺上屏并开始取本机缩略图，
         // 超过保鲜期的部分交给后台静默核实 mtime，不再先清空成白墙干等 SMB 往返。
-        if let snapshot = DirectoryIndexCache.shared.memorySnapshot(for: url) {
+        // 大目录的后缀统计和排序跟随下方的后台扫描队列，即使命中内存清单也不占用主线程。
+        if let snapshot = DirectoryIndexCache.shared.memorySnapshot(for: url), snapshot.items.count <= 2048 {
             if snapshot.isFresh {
                 pendingScan = nil
                 isLoading = false
                 loadError = nil
                 volume = snapshot.volume
                 apply(snapshot.items)
-                onStatus?("已读取 · \(snapshot.items.count) 个项目（用缓存清单）")
+                onStatus?("", .directoryDone)
                 onChange?()
                 return
             } else if snapshot.volume == .network {
@@ -175,7 +214,7 @@ final class BrowserSession {
                 return
             }
         }
-        listing = []; apply([])
+        apply([])
         beginScan(url, token: token, trustingCache: true)
     }
 
@@ -200,6 +239,7 @@ final class BrowserSession {
                     self.isLoading = false
                     self.directory = url
                     if changingDirectory {
+                        self.pendingRename = nil
                         self.selection = []
                         self.searchQuery = ""
                     }
@@ -227,16 +267,17 @@ final class BrowserSession {
     /// `trustingCache: false` 用于**已经知道目录变了**的场合（FSEvents 报过变化）：那时不能被
     /// 保鲜期挡住，否则刚拷进来的照片要等窗口过期才出现。它不比平时贵：只是跳过“零 I/O 直接给缓存”
     /// 那条捷径，改成先 stat 一次目录 mtime——mtime 没动（变化在子目录深处）就直接用缓存清单。
-    func refresh(trustingCache: Bool = true) {
-        guard let directory, !isLoading else { return }
+    /// 用户点「重新读取」或应用刚改过文件时，即使目录时间戳未变也要完整枚举。
+    func refresh(trustingCache: Bool = true, forceRescan: Bool = false) {
+        guard let directory, forceRescan || !isLoading else { return }
         let token = nextScanToken()
-        beginScan(directory, token: token, trustingCache: trustingCache)
+        beginScan(directory, token: token, trustingCache: trustingCache && !forceRescan, forceRescan: forceRescan)
     }
 
-    private func beginScan(_ url: URL, token: Int, trustingCache: Bool) {
+    private func beginScan(_ url: URL, token: Int, trustingCache: Bool, forceRescan: Bool = false) {
         isLoading = true; loadError = nil
-        pendingScan = (url, token, trustingCache)
-        onStatus?(items.isEmpty ? "正在读取目录…" : "正在后台核实目录…")
+        pendingScan = (url, token, trustingCache, forceRescan)
+        onStatus?(items.isEmpty ? L("正在读取目录…") : L("正在后台核实目录…"), .directory)
         onChange?()
         dispatchScan()
     }
@@ -247,6 +288,8 @@ final class BrowserSession {
         guard activeScans < 2, let request = pendingScan else { return }
         pendingScan = nil; activeScans += 1
         let order = listingOrder()
+        // 现有清单可能已经包含用户选中的第几千张照片。重扫中不把它退回到首屏那一批。
+        let publishPartial = listing.items.isEmpty
         scanQueue.async { [weak self] in
             // 冷启动首次进曾访问过的网络目录（内存还没装入，但本机 SSD 有 plist）：
             // 先在 <1ms 内从本机 SSD 读出快照送上屏，再去跑 SMB 目录 mtime 校验。
@@ -254,14 +297,15 @@ final class BrowserSession {
                let self, self.isScanCurrent(request.token),
                let snapshot = DirectoryIndexCache.shared.localSnapshot(for: request.url),
                !snapshot.isFresh, snapshot.volume == .network {
-                let previewVisible = order.visibleItems(from: snapshot.items)
+                let preview = Listing(snapshot.items)
+                let previewVisible = order.visibleItems(from: preview)
                 DispatchQueue.main.async {
                     guard self.isScanCurrent(request.token), self.isLoading, self.items.isEmpty else { return }
                     self.volume = snapshot.volume
-                    self.listing = snapshot.items
+                    self.listing = preview
                     let currentOrder = self.listingOrder()
-                    self.publish(currentOrder == order ? previewVisible : currentOrder.visibleItems(from: snapshot.items))
-                    self.onStatus?("已显示缓存清单 · 正在后台核实…")
+                    self.publish(currentOrder == order ? previewVisible : currentOrder.visibleItems(from: preview))
+                    self.onStatus?(L("已显示缓存清单 · 正在后台核实…"), .directory)
                     self.onChange?()
                 }
             }
@@ -271,16 +315,18 @@ final class BrowserSession {
                     request.url,
                     order: order,
                     trustingCache: request.trustingCache,
+                    forceRescan: request.forceRescan,
                     shouldContinue: { [weak self] in self?.isScanCurrent(request.token) == true },
                     onPartial: { [weak self] partialItems in
-                        guard let self, self.isScanCurrent(request.token) else { return }
-                        let partialVisible = order.visibleItems(from: partialItems)
+                        guard publishPartial, let self, self.isScanCurrent(request.token) else { return }
+                        let partial = Listing(partialItems)
+                        let partialVisible = order.visibleItems(from: partial)
                         DispatchQueue.main.async {
                             guard self.isScanCurrent(request.token), self.isLoading else { return }
-                            self.listing = partialItems
+                            self.listing = partial
                             let currentOrder = self.listingOrder()
-                            self.publish(currentOrder == order ? partialVisible : currentOrder.visibleItems(from: partialItems))
-                            self.onStatus?("正在读取目录（已发现 \(partialItems.count) 个项目）…")
+                            self.publish(currentOrder == order ? partialVisible : currentOrder.visibleItems(from: partial))
+                            self.onStatus?(L("正在读取目录（已发现 %@ 个项目）…", String(partialItems.count)), .directory)
                             self.onChange?()
                         }
                     }
@@ -302,7 +348,7 @@ final class BrowserSession {
                             self.volume = failedVolume
                             self.apply([])
                             self.loadError = error.localizedDescription
-                            self.onStatus?("目录不可用：" + error.localizedDescription)
+                            self.onStatus?(L("目录不可用：") + error.localizedDescription, .error)
                         }
                     }
                     self.onChange?()
@@ -313,7 +359,7 @@ final class BrowserSession {
     }
 
     private struct DirectoryRead {
-        let items: [MediaItem]
+        let listing: Listing
         let visible: [MediaItem]
         let order: ListingOrder
         let volume: VolumeKind
@@ -321,12 +367,14 @@ final class BrowserSession {
     }
 
     private static func readDirectory(_ url: URL, order: ListingOrder, trustingCache: Bool,
+                                      forceRescan: Bool = false,
                                       verifyCachedAccess: Bool = false,
                                       shouldContinue: () -> Bool = { true },
                                       onPartial: (([MediaItem]) -> Void)? = nil) throws -> DirectoryRead {
-        let cached = DirectoryIndexCache.shared.listing(for: url, validate: trustingCache)
+        let cached = forceRescan ? nil : DirectoryIndexCache.shared.listing(for: url, validate: trustingCache)
         if cached != nil, verifyCachedAccess { try MediaEnumerator.verifyReadableDirectory(url) }
-        let volume = VolumeKind.of(url)
+        let volume = (cached != nil ? DirectoryIndexCache.shared.memorySnapshot(for: url)?.volume : nil)
+            ?? VolumeKind.of(url)
         let items: [MediaItem]
         if let cached {
             items = cached
@@ -337,7 +385,8 @@ final class BrowserSession {
         }
         guard shouldContinue() else { throw CancellationError() }
         let entry = cached == nil ? DirectoryIndexCache.prepareEntry(items, for: url, volume: volume) : nil
-        return DirectoryRead(items: items, visible: order.visibleItems(from: items), order: order,
+        let listing = Listing(items)
+        return DirectoryRead(listing: listing, visible: order.visibleItems(from: listing), order: order,
                              volume: volume, cacheEntry: entry)
     }
 
@@ -345,32 +394,66 @@ final class BrowserSession {
         if let entry = contents.cacheEntry { DirectoryIndexCache.shared.store(entry) }
         loadError = nil
         volume = contents.volume
-        listing = contents.items
+        listing = contents.listing
         let order = listingOrder()
-        publish(order == contents.order ? contents.visible : order.visibleItems(from: listing))
-        let suffix = contents.cacheEntry == nil ? "（用缓存清单）" : ""
-        onStatus?("已读取 · \(listing.count) 个项目" + suffix)
+        let renamed = pendingRename
+        pendingRename = nil
+        publish(order == contents.order ? contents.visible : order.visibleItems(from: listing),
+                renamed: renamed)
+        onStatus?("", .directoryDone)
     }
 
     private func apply(_ items: [MediaItem]) {
-        listing = items
+        listing = Listing(items)
         resort(notify: false)
     }
 
     // MARK: - Sorting and filtering
 
+    private struct Listing {
+        let items: [MediaItem]
+        let files: PhotoCatalog.Files
+        let suffixes: [String]
+        let availableExtensions: [(suffix: String, count: Int)]
+
+        init(_ items: [MediaItem]) {
+            self.items = items
+            files = PhotoCatalog.Files(items)
+            var counts = [String: Int]()
+            // 和 items 保持同一索引。目录名即使带点也不参与后缀统计。
+            suffixes = items.map { item in
+                guard !item.isDirectory else { return "" }
+                let suffix = (item.name as NSString).pathExtension.lowercased()
+                counts[suffix, default: 0] += 1
+                return suffix
+            }
+            availableExtensions = counts.map { (suffix: $0.key, count: $0.value) }.sorted {
+                if $0.count != $1.count { return $0.count > $1.count }
+                return $0.suffix.localizedStandardCompare($1.suffix) == .orderedAscending
+            }
+        }
+    }
+
     private struct ListingOrder: Equatable {
         let key: SortKey
         let ascending: Bool
-        let filter: ContentFilter
+        let extensions: Set<String>
         let needle: String
 
-        func visibleItems(from listing: [MediaItem]) -> [MediaItem] {
-            var visible = listing.filter { item in
-                // Keep folders reachable while filtering media types.
-                guard item.isDirectory || filter.accepts(item.kind) else { return false }
-                guard !needle.isEmpty else { return true }
-                return item.name.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+        func visibleItems(from listing: Listing) -> [MediaItem] {
+            var visible: [MediaItem]
+            if extensions.isEmpty && needle.isEmpty {
+                visible = listing.items
+            } else {
+                visible = listing.items.indices.compactMap { index in
+                    let item = listing.items[index]
+                    guard item.isDirectory || extensions.isEmpty || extensions.contains(listing.suffixes[index])
+                        else { return nil }
+                    guard needle.isEmpty ||
+                        item.name.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+                        else { return nil }
+                    return item
+                }
             }
             visible.sort(by: BrowserSession.comparator(key: key, ascending: ascending))
             return visible
@@ -378,7 +461,7 @@ final class BrowserSession {
     }
 
     private func listingOrder(searchText: String? = nil) -> ListingOrder {
-        ListingOrder(key: sortKey, ascending: ascending, filter: filter,
+        ListingOrder(key: sortKey, ascending: ascending, extensions: selectedExtensions,
                      needle: (searchText ?? searchQuery).trimmingCharacters(in: .whitespaces))
     }
 
@@ -387,21 +470,31 @@ final class BrowserSession {
         if notify { onChange?() }
     }
 
-    private func publish(_ visible: [MediaItem]) {
-        let previousURLs = Set(selectedItems.map(\.url))
+    private func publish(_ candidates: [MediaItem], renamed: (source: MediaItem, destination: URL)? = nil) {
+        sortedCandidates = candidates
+        publishSelection(filtered(candidates), renamed: renamed)
+    }
+
+    private func filtered(_ candidates: [MediaItem]) -> [MediaItem] {
+        guard filters.hasMetadata else { return candidates }
+        return candidates.filter { photoCatalog.matches($0, filters: filters) }
+    }
+
+    /// Publishing a directory, filter or refresh must never give an unselected
+    /// item an implicit target for copy, move or delete.
+    private func publishSelection(_ visible: [MediaItem], renamed: (source: MediaItem, destination: URL)? = nil) {
+        let previous = selectedItems
+        let previousURLs = Set(previous.map { item in
+            if let renamed, item == renamed.source { return renamed.destination }
+            return item.url
+        })
         if items != visible { listingRevision += 1 }
         items = visible
-        let retained = IndexSet(visible.indices.filter { previousURLs.contains(visible[$0].url) })
-        if !retained.isEmpty {
-            selection = retained
-        } else if let hint = selectionHint, let index = visible.firstIndex(where: { $0.url == hint }) {
-            // 刚删掉／移走的那一批：访达会选中原位置的下一个，这里照做。
+        guard !previousURLs.isEmpty else { selection = []; return }
+        selection = IndexSet(visible.indices.filter { previousURLs.contains(visible[$0].url) })
+        if selection.isEmpty, let hint = selectionHint, let index = visible.firstIndex(where: { $0.url == hint }) {
+            // Only a deliberate removal may advance to the adjacent item.
             selection = IndexSet(integer: index)
-        } else {
-            let first = visible.firstIndex { $0.isDisplayable }
-                ?? visible.firstIndex { $0.kind.isMedia }
-                ?? visible.indices.first
-            selection = first.map { IndexSet(integer: $0) } ?? IndexSet()
         }
     }
 
@@ -477,7 +570,11 @@ final class BrowserSession {
     }
 
     func selectAll() {
-        selection = IndexSet(integersIn: 0..<items.count)
+        if filters.isEmpty {
+            selection = IndexSet(integersIn: 0..<items.count)
+        } else {
+            selection = IndexSet(items.indices.filter { !items[$0].isDirectory })
+        }
         onChange?()
     }
 
@@ -528,75 +625,144 @@ final class BrowserSession {
     func moveSelectionToTrash(completion: (() -> Void)? = nil) {
         let urls = selectedItems.map(\.url)
         guard !urls.isEmpty else { completion?(); return }
-        FileOperations.shared.run(.trash, urls: urls, progress: { [weak self] text in
-            self?.onStatus?(text)
+        FileOperations.shared.run(.trash, urls: urls, expectedItems: selectedItems, progress: { [weak self] text in
+            self?.onStatus?(text, .busy)
         }, completion: { [weak self] outcome in
             guard let self else { completion?(); return }
-            self.finish(outcome, verb: "移到废纸篓")
+            self.finish(outcome, verb: L("移到废纸篓"))
             completion?()
         })
     }
 
     private func finish(_ outcome: FileOperations.Outcome, verb: String) {
         if !outcome.done.isEmpty { removeFromListing(outcome.done) }
-        onStatus?(outcome.summary(verb: verb))
+        onStatus?(outcome.summary(verb: verb), outcome.failed.isEmpty ? .notice : .error)
     }
 
-    /// 同步的拷贝／移动：拖放收尾和测试用的简单路径；界面上的批量操作走 `FileOperations.run`。
+    /// 独立检查脚本使用的同步路径。只移除确实移动成功的项目。
     @discardableResult
     func transfer(_ urls: [URL], to destination: URL, move: Bool) -> Int {
-        var done = 0
+        var done: [URL] = []
         var lastError: String?
         for url in urls where url.deletingLastPathComponent() != destination {
             do {
                 _ = try FileOperations.transfer(url, to: destination, move: move, progress: { _, _, _ in })
-                done += 1
+                done.append(url)
             } catch {
                 lastError = "\(url.lastPathComponent)：\(error.localizedDescription)"
             }
         }
-        if let lastError { onStatus?("操作失败：\(lastError)") }
-        else if done > 0 { onStatus?(move ? "已移动 \(done) 项" : "已拷贝 \(done) 项") }
-        if move { removeFromListing(urls) }
-        return done
+        if let lastError { onStatus?(L("操作失败：%@", lastError), .error) }
+        else if !done.isEmpty { onStatus?(move ? L("已移动 %@ 项", String(done.count)) : L("已拷贝 %@ 项", String(done.count)), .notice) }
+        if !done.isEmpty { DirectoryIndexCache.shared.invalidateDirectory(destination) }
+        if move, !done.isEmpty {
+            for folder in Set(done.map({ $0.deletingLastPathComponent() })) {
+                DirectoryIndexCache.shared.invalidateDirectory(folder)
+            }
+            removeFromListing(done)
+        }
+        return done.count
+    }
+
+    private enum Edit {
+        case rename(MediaItem, String)
+        case createFolder(URL, String)
+
+        var verb: String {
+            switch self {
+            case .rename: return L("重命名")
+            case .createFolder: return L("创建文件夹")
+            }
+        }
+
+        func apply() throws -> URL {
+            let rawName: String
+            switch self {
+            case .rename(_, let name), .createFolder(_, let name): rawName = name
+            }
+            let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\0") else {
+                throw NSError(domain: "PhotoBrowser.FileOperations", code: 5, userInfo: [
+                    NSLocalizedDescriptionKey: L("请输入有效名称，不能留空、使用路径或仅输入「.」「..」。")
+                ])
+            }
+            let target: URL
+            switch self {
+            case .rename(let item, _):
+                target = item.url.deletingLastPathComponent().appendingPathComponent(name, isDirectory: item.isDirectory)
+                try FileOperations.rename(item, to: target)
+            case .createFolder(let parent, _):
+                target = try FileOperations.createFolder(named: name, in: parent)
+            }
+            DirectoryIndexCache.shared.invalidateDirectory(target.deletingLastPathComponent())
+            return target
+        }
+    }
+
+    @discardableResult
+    private func finishEdit(_ edit: Edit, result: Result<URL, Error>) -> Bool {
+        switch result {
+        case .failure(let error):
+            onStatus?(L("%@失败：%@", edit.verb, error.localizedDescription), .error)
+            return false
+        case .success(let target):
+            if directory?.standardizedFileURL.path == target.deletingLastPathComponent().standardizedFileURL.path {
+                if case .rename(let source, _) = edit, selectedItems.contains(source) {
+                    pendingRename = (source, target)
+                }
+                refresh(trustingCache: false, forceRescan: true)
+            }
+            onStatus?(L("已%@「%@」", edit.verb, target.lastPathComponent), .notice)
+            return true
+        }
+    }
+
+    private func submitEdit(_ edit: Edit) {
+        onStatus?(L("正在%@…", edit.verb), .busy)
+        FileOperations.shared.performEdit(edit.apply) { [weak self] result in
+            self?.finishEdit(edit, result: result)
+        }
+    }
+
+    func renameInBackground(_ item: MediaItem, to name: String) {
+        guard name.trimmingCharacters(in: .whitespacesAndNewlines) != item.name else { return }
+        submitEdit(.rename(item, name))
+    }
+
+    func createFolderInBackground(named name: String, in directory: URL) {
+        submitEdit(.createFolder(directory, name))
     }
 
     @discardableResult
     func rename(_ item: MediaItem, to newName: String) -> Bool {
-        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed != item.name else { return false }
-        let target = item.url.deletingLastPathComponent().appendingPathComponent(trimmed)
-        do {
-            try FileManager.default.moveItem(at: item.url, to: target)
-            onStatus?("已重命名为 \(trimmed)")
-            refresh()
-            return true
-        } catch {
-            onStatus?("重命名失败：\(error.localizedDescription)")
-            return false
-        }
+        guard newName.trimmingCharacters(in: .whitespacesAndNewlines) != item.name else { return false }
+        let edit = Edit.rename(item, newName)
+        return finishEdit(edit, result: Result { try edit.apply() })
     }
 
-    func createFolder(named name: String = "新建文件夹") {
+    func createFolder(named name: String = L("新建文件夹")) {
         guard let directory else { return }
-        let target = FileOperations.uniqueURL(for: name, in: directory)
-        do {
-            try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
-            onStatus?("已创建 \(target.lastPathComponent)")
-            refresh()
-        } catch {
-            onStatus?("无法创建文件夹：\(error.localizedDescription)")
-        }
+        let edit = Edit.createFolder(directory, name)
+        finishEdit(edit, result: Result { try edit.apply() })
     }
 
     private func removeFromListing(_ urls: [URL]) {
         let removed = Set(urls.map(\.path))
-        // 被移走的第一项后面那一项：重排之后选它，和访达删完接着选下一个的行为一致。
-        selectionHint = items.first { removed.contains($0.url.path) }
-            .flatMap { victim in
-                items.drop { $0.url != victim.url }.dropFirst().first?.url
-            }
-        listing.removeAll { removed.contains($0.url.path) }
+        let remaining = listing.items.filter { !removed.contains($0.url.path) }
+        guard remaining.count != listing.items.count else { return }
+        listing = Listing(remaining)
+        guard let first = items.firstIndex(where: { removed.contains($0.url.path) }) else {
+            // 可能是被拍摄条件筛掉的文件，不能在取消筛选时让它重新出现。
+            sortedCandidates.removeAll { removed.contains($0.url.path) }
+            onChange?()
+            return
+        }
+        // 整批连续移走时，跳过其它被移走的项。删除末尾时退回最后一个保留的项目。
+        func canSelect(_ item: MediaItem) -> Bool {
+            (filters.isEmpty || !item.isDirectory) && !removed.contains(item.url.path)
+        }
+        selectionHint = items.dropFirst(first + 1).first(where: canSelect)?.url
+            ?? items.prefix(first).last(where: canSelect)?.url
         resort()
         selectionHint = nil
     }

@@ -6,18 +6,14 @@ printf '%s\n' '注意：本脚本只运行已编码的自动化检查，不能�
   '比例切换必须全过程无滚动；请结合代码路径和实际运行过程检查，不能只看最终位置。'
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="$PROJECT_DIR/.build/native"
-TARGET="$(uname -m)-apple-macosx27.0"
+TARGET="arm64-apple-macosx15.0"
 bash "$PROJECT_DIR/scripts/build-core.sh"
 
 RUN_DIR="$PROJECT_DIR/work/validation-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$RUN_DIR"
 
-# Everything except the app's own entry point: the test programs provide their own `main`.
-APP_SOURCES=()
-for source in "$PROJECT_DIR"/Sources/PhotoBrowser/*.swift; do
-  [[ "$(basename "$source")" == "AppMain.swift" ]] && continue
-  APP_SOURCES+=("$source")
-done
+# 保留 AppMain 中的偏好定义，仅由 Tests/ui.swift 提供入口。
+APP_SOURCES=("$PROJECT_DIR"/Sources/PhotoBrowser/*.swift)
 
 # The core suite now lives in the Xcode test target: run
 #   xcodebuild -project PhotoBrowser.xcodeproj -scheme PhotoBrowser test
@@ -25,12 +21,18 @@ done
 
 # UI suite: the real app classes driven through AppKit. `-parse-as-library` is required
 # because the suite declares `@main` instead of living in a file called main.swift.
-xcrun swiftc -swift-version 5 -O -parse-as-library -target "$TARGET" \
+TEST_CONTENTS="$RUN_DIR/PhotoBrowserUITests.app/Contents"
+mkdir -p "$TEST_CONTENTS/MacOS" "$TEST_CONTENTS/Resources"
+cp -R "$PROJECT_DIR"/Sources/PhotoBrowserCore/Resources/*.lproj "$TEST_CONTENTS/Resources/"
+cp "$PROJECT_DIR/Resources/Info.plist" "$TEST_CONTENTS/Info.plist"
+plutil -replace CFBundleIdentifier -string io.github.dabi1226.RawGlance.UITests "$TEST_CONTENTS/Info.plist"
+plutil -replace CFBundleExecutable -string PhotoBrowserUITests "$TEST_CONTENTS/Info.plist"
+xcrun swiftc -swift-version 5 -O -D STANDALONE_UI_TEST -parse-as-library -target "$TARGET" \
   -I "$BUILD_DIR" -L "$BUILD_DIR" -lPhotoBrowserCore \
   "${APP_SOURCES[@]}" \
-  "$PROJECT_DIR/Tests/ui.swift" -o "$BUILD_DIR/PhotoBrowserUITests"
+  "$PROJECT_DIR/Tests/ui.swift" -o "$TEST_CONTENTS/MacOS/PhotoBrowserUITests"
 printf '\n===== 界面测试 =====\n'
-"$BUILD_DIR/PhotoBrowserUITests" "$RUN_DIR/ui"
+"$TEST_CONTENTS/MacOS/PhotoBrowserUITests" "$RUN_DIR/ui" -AppleLanguages "(zh-Hans)"
 
 # Static snapshots cannot validate animation over time. No offscreen snapshot renderer here: a window drawn into a PNG is not what the user sees, and
 # layout is judged from their real screenshots instead. The sources under Tests/Snapshot/ are kept

@@ -49,32 +49,6 @@ final class ShellTests: XCTestCase {
                        "快速关闭后不能被旧展开回调重新挤窄内容")
     }
 
-    func testFilmstripResizeKeepsVisibleSelection() throws {
-        let strip = FilmstripView(frame: NSRect(x: 0, y: 0, width: 620, height: FilmstripView.preferredHeight))
-        strip.reset(files: (0..<20).map { URL(fileURLWithPath: "/tmp/strip-\($0).jpg") })
-        strip.setSelection(4)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
-        let selected = try XCTUnwrap(strip.selectedFrameForTesting)
-        XCTAssertTrue(strip.contentView.bounds.contains(selected), "初始视口 \(strip.contentView.bounds)，选择 \(selected)")
-        strip.setFrameSize(NSSize(width: 300, height: FilmstripView.preferredHeight))
-        strip.layoutSubtreeIfNeeded()
-        XCTAssertTrue(strip.contentView.bounds.contains(selected), "窗口缩窄后选择不能消失在右侧：\(strip.contentView.bounds)，选择 \(selected)")
-    }
-
-    func testFilmstripResizeDoesNotReturnToSelectionAfterManualScroll() throws {
-        let strip = FilmstripView(frame: NSRect(x: 0, y: 0, width: 620, height: FilmstripView.preferredHeight))
-        strip.reset(files: (0..<20).map { URL(fileURLWithPath: "/tmp/strip-\($0).jpg") })
-        strip.setSelection(4)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
-        strip.contentView.scroll(to: NSPoint(x: 1000, y: 0))
-        strip.reflectScrolledClipView(strip.contentView)
-        let offset = strip.contentView.bounds.minX
-        strip.setFrameSize(NSSize(width: 300, height: FilmstripView.preferredHeight))
-        strip.layoutSubtreeIfNeeded()
-        XCTAssertEqual(strip.contentView.bounds.minX, offset, accuracy: 0.5,
-                       "用户滚开的选择不应在缩窄时抢回视口")
-    }
-
     func testWindowDoesNotForceAnAppearance() throws {
         let browser = BrowserController()
         let window = try XCTUnwrap(browser.window)

@@ -3,10 +3,11 @@ import PackageDescription
 
 let package = Package(
     name: "PhotoBrowser",
-    platforms: [.macOS("27.0")],
+    defaultLocalization: "en",
+    platforms: [.macOS("15.0")],
     products: [.executable(name: "PhotoBrowser", targets: ["PhotoBrowser"])],
     targets: [
-        .target(name: "PhotoBrowserCore"),
+        .target(name: "PhotoBrowserCore", resources: [.process("Resources")]),
         .executableTarget(name: "PhotoBrowser", dependencies: ["PhotoBrowserCore"])
     ],
     swiftLanguageModes: [.v5]

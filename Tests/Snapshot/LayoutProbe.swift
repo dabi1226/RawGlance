@@ -4,7 +4,7 @@ import PhotoBrowserCore
 /// Renders the real window — toolbar, sidebar, content and inspector — into a PNG and prints the
 /// geometry behind it, so the panel's top edge can be judged without Screen Recording permission.
 ///
-/// Usage: `LayoutProbe <folder> <output-directory> [grid|single|list|jump|marquee|perf|dropout]`
+/// Usage: `LayoutProbe <folder> <output-directory> [grid|detail|list|jump|marquee|sidebar|perf|dropout]`
 @main
 enum LayoutProbe {
     static func main() throws {
@@ -48,7 +48,15 @@ enum LayoutProbe {
         browser.open(folder)
         spin(seconds: 20) { !browser.session.items.isEmpty }
         switch mode {
-        case "single": browser.switchMode(.single)
+        case "detail", "single":
+            guard let item = browser.session.items.first(where: {
+                $0.isPhoto || $0.isNativelyPlayableVideo
+            }) else {
+                print("No photos or playable videos in this directory")
+                return
+            }
+            browser.activateItem(item)
+            spin(seconds: 20) { browser.singleControllerIsVisible && browser.canvas.displayedURL == item.url }
         case "list": browser.switchMode(.list)
         default: browser.switchMode(.grid)
         }
@@ -413,7 +421,13 @@ enum LayoutProbe {
         line("sidebar", browser.sidebar)
         line("contentHost", browser.contentHostForTesting)
         line("inspector", browser.inspector)
-        line("statusBar", browser.statusBarForTesting)
+        if browser.statusBarForTesting.isHidden {
+            print("statusBar hidden")
+        } else {
+            line("statusBar", browser.statusBarForTesting)
+        }
+        let controls = browser.toolbarForTesting?.items.map { $0.itemIdentifier.rawValue } ?? []
+        print("toolbar=\(controls.joined(separator: ", "))")
         // The inspector's own header, so "covered" can be measured instead of guessed.
         for subview in browser.inspector.subviews.sorted(by: { top($0) < top($1) }) {
             let name = String(describing: type(of: subview))
@@ -421,11 +435,12 @@ enum LayoutProbe {
         }
         print(String(format: "inspector top inset=%.1f (toolbar bottom=%.1f)",
                      top(browser.inspector), toolbarBottom(window: window, height: height)))
-        if browser.viewModeForTesting.contains("single") {
+        if browser.singleControllerIsVisible {
+            line("detailCanvas", browser.canvas)
             for subview in browser.singleViewSubviewsForTesting {
-                print("  single subview \(type(of: subview)) hidden=\(subview.isHidden) frame=\(subview.frame)")
+                print("  detail subview \(type(of: subview)) hidden=\(subview.isHidden) frame=\(subview.frame)")
             }
-            print("  single pipeline: \(browser.singlePipelineStatsForTesting)")
+            print("  detail pipeline \(browser.singlePipelineStatsForTesting)")
         }
         // Every scroll view, with the inset AppKit applied for the transparent toolbar.
         func walk(_ view: NSView, depth: Int) {

@@ -20,6 +20,32 @@ public func visibleFirstOrder(visible: [Int], lower: Int, upper: Int) -> [Int] {
     return ordered
 }
 
+/// 设置中的数值始终是共享、照片墙、列表三个缩略图池的总预算，启动和运行时使用同一分配方法。
+public struct ThumbnailMemoryBudget: Equatable, Sendable {
+    public static let choicesGiB: [Double] = [0.5] + (1...16).map { Double($0) }
+    public let totalGiB: Double
+    public init(totalGiB: Double) {
+        self.totalGiB = Self.choicesGiB.last { $0 <= totalGiB } ?? 0.5
+    }
+
+    /// Volatile by design: a temporary warning must never change the user's saved preference.
+    public static func dynamic(physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory,
+                               pressure: MemoryPressureLevel = .normal) -> Self {
+        let gib: UInt64 = 1_073_741_824
+        let base = Self(totalGiB: physicalMemory <= 8 * gib ? 1 : Double(physicalMemory / 4 / gib))
+        switch pressure {
+        case .normal: return base
+        case .warning: return Self(totalGiB: base.totalGiB / 2)
+        case .critical: return Self(totalGiB: 0.5)
+        }
+    }
+
+    public var totalBytes: Int { Int(totalGiB * 1_073_741_824) }
+    public var sharedBytes: Int { totalBytes * 5 / 8 }
+    public var gridBytes: Int { totalBytes * 5 / 16 }
+    public var listBytes: Int { totalBytes / 16 }
+}
+
 /// Shared decoded pixels survive directory/viewport changes. NSCache charges bitmap bytes,
 /// and OS memory pressure drops this expendable layer without affecting originals or disk cache.
 public final class ThumbnailMemoryStore {
@@ -30,37 +56,41 @@ public final class ThumbnailMemoryStore {
     }
     private let cache = NSCache<NSString, Entry>()
     private let storeLock = NSLock()
-    private let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
-    /// 共享像素池的上限，设置页可改。
-    ///
-    /// 池子里全是可再生数据：系统一有内存压力就会被清空（下面注册了内存压力通知），所以把它给足
-    /// 是拿"可回收内存"换"翻回去立刻有图"。实测：像素在池子里时跳转延迟是 0，只能落磁盘时是
-    /// 几十到上百毫秒。
+    /// Configured limit of the shared pool, separate from its actual occupancy.
     public private(set) var budget: Int
 
-    /// 设置页存的偏好（GiB）。没存过时按物理内存的 1/4 取，最多 16 GiB——48 GB 的机器上就是 12 GiB，
-    /// 够放下一个上千张目录的全部 1536 档位图，又不会把机器吃到发紧。
+    /// 无键表示动态模式。手动档沿用旧版整 GiB 偏好，512 MiB 精确存为 0.5。
     public static let memoryBudgetKey = "ThumbnailMemoryBudgetGiB"
 
-    public static var preferredBudget: Int {
-        let gib = UserDefaults.standard.integer(forKey: memoryBudgetKey)
-        if gib > 0 { return gib * 1024 * 1024 * 1024 }
-        let quarter = Int(ProcessInfo.processInfo.physicalMemory / 4)
-        return min(quarter, 16 * 1024 * 1024 * 1024)
+    public static func manualMemoryGiB(defaults: UserDefaults) -> Double? {
+        let saved = defaults.double(forKey: memoryBudgetKey)
+        guard saved.isFinite, saved > 0 else { return nil }
+        return ThumbnailMemoryBudget(totalGiB: saved).totalGiB
     }
+
+    public static func memoryBudget(defaults: UserDefaults,
+                                    physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory,
+                                    pressure: MemoryPressureLevel = .normal) -> ThumbnailMemoryBudget {
+        if let manual = manualMemoryGiB(defaults: defaults) { return ThumbnailMemoryBudget(totalGiB: manual) }
+        return .dynamic(physicalMemory: physicalMemory, pressure: pressure)
+    }
+    public static var preferredMemoryBudget: ThumbnailMemoryBudget { memoryBudget(defaults: .standard) }
+    public static var preferredTotalGiB: Double { preferredMemoryBudget.totalGiB }
+    public static var preferredBudget: Int { preferredMemoryBudget.sharedBytes }
 
     public init(budget: Int? = nil) {
         let budget = budget ?? ThumbnailMemoryStore.preferredBudget
         self.budget = budget; cache.totalCostLimit = budget
-        pressure.setEventHandler { [weak self] in self?.cache.removeAllObjects() }
-        pressure.resume()
     }
-    deinit { pressure.cancel() }
 
-    /// 改上限。调大立刻生效（后续解码就按新额度装）；调小由 `NSCache` 自己按额度淘汰。
     public func setBudget(_ value: Int) {
-        let clamped = max(256 * 1024 * 1024, value)
-        storeLock.lock(); budget = clamped; cache.totalCostLimit = clamped; storeLock.unlock()
+        storeLock.lock()
+        defer { storeLock.unlock() }
+        let limit = max(1, value)
+        guard budget != limit else { return }
+        if limit < budget { cache.removeAllObjects() }
+        budget = limit
+        cache.totalCostLimit = limit
     }
 
     public func removeAll() { cache.removeAllObjects() }
@@ -87,6 +117,8 @@ public final class ThumbnailPipeline {
     public var onThumbnail: ((Int, ThumbnailResult) -> Void)?
     public var sourcePreview: ((Int) -> DecodedPreview?)?
     public var diskCache: ThumbnailCache?
+    /// 列表仅缓存摘要。其余管线默认和图片使用同一个缓存实例。
+    public var metadataCache: ThumbnailCache?
     public private(set) var readBudget: Int
     public var targetPixelSize = 0
     public var maxConcurrentJobs = 2
@@ -119,12 +151,22 @@ public final class ThumbnailPipeline {
     public var cancellableQuickDecode: ((URL, Int, Int64?, () -> Bool) throws -> ThumbnailResult?)?
     private let upgradesThumbnails: Bool
     private var files: [URL] = []
+    private var listedItems: [MediaItem] = []
     private var liveVersions: [(size: Int64, modified: TimeInterval)] = []
     public private(set) var memoryHits = 0
     public private(set) var diskHits = 0
     public private(set) var sourceDecodes = 0
     private var generation = 0
     private var wanted: [Int] = []
+    private var visibleCount = 0
+    private var pressure: MemoryPressureLevel = .normal
+    // An NSCache eviction must not restart the same visible decode on every
+    // completion. Cells own displayed images. A new viewport can request them again.
+    private var delivered = Set<Job>()
+    private var activeRequests: ArraySlice<Int> {
+        wanted.prefix(pressure.allowsPrefetch ? wanted.count : visibleCount)
+    }
+    public var memoryBudget: Int { cache.totalCostLimit }
     /// Stage 1 background warming: quick 64–128 KiB header/embedded sweep across the whole folder
     /// so scrolling anywhere shows real pictures immediately.
     private var remainingQuickPrefetch = IndexSet()
@@ -161,18 +203,29 @@ public final class ThumbnailPipeline {
         self.readBudget = readBudget; self.maxPixelSize = maxPixelSize
         self.decode = decode; self.boundedDecode = boundedDecode
         self.quickDecode = quickDecode; self.upgradesThumbnails = upgradesThumbnails
-        // 每层管线自己的小块缓存。内存里是两层（这里 + 共享池），两层都给一整份额度的话实际占用会
-        // 翻倍，所以这里取共享池额度的 1/4，合计等于用户设的那个数。
+        // 默认供照片墙使用。列表在创建时传入自己的份额。
         self.diskCache = diskCache
-        cache.totalCostLimit = memoryBudget ?? max(64 * 1024 * 1024, ThumbnailMemoryStore.shared.budget / 4)
+        cache.totalCostLimit = memoryBudget ?? ThumbnailMemoryStore.preferredMemoryBudget.gridBytes
     }
 
-    /// 设置页改内存上限时调用。调小由 `NSCache` 按额度淘汰，不需要手工清。
     public func setMemoryBudget(_ value: Int) {
-        cache.totalCostLimit = max(64 * 1024 * 1024, value)
+        let next = max(1, value)
+        if next < cache.totalCostLimit { cache.removeAllObjects() }
+        cache.totalCostLimit = next
     }
 
-    /// 用户正在滚动时立即掐断后台预热任务，把 100% 的 SMB 管道留给当前视口；停手 150ms 后自动续接预热。
+    public func setMemoryPressure(_ level: MemoryPressureLevel) {
+        precondition(Thread.isMainThread)
+        guard pressure != level else { return }
+        pressure = level
+        if !level.allowsPrefetch {
+            prefetchJob = nil
+            cache.removeAllObjects()
+        }
+        synchronizeDemand()
+        pump()
+    }
+
     public func notifyUserInteraction() {
         precondition(Thread.isMainThread)
         isUserInteracting = true
@@ -195,7 +248,10 @@ public final class ThumbnailPipeline {
         interactionResumeWork?.cancel()
         interactionResumeWork = nil
         isUserInteracting = false
+        listedItems = []
         generation += 1; self.files = files; liveVersions = []; memoryHits = 0; diskHits = 0; sourceDecodes = 0; wanted = []; failed = []
+        delivered.removeAll()
+        visibleCount = 0
         remainingQuickPrefetch.removeAll()
         remainingPrefetch.removeAll()
         prefetchStart = nil
@@ -208,6 +264,7 @@ public final class ThumbnailPipeline {
     /// additional source stat/SMB round trip. Source decodes still verify after reading.
     public func reset(items: [MediaItem], prefetching indices: IndexSet = []) {
         reset(files: items.map(\.url))
+        listedItems = items
         liveVersions = items.map { ($0.size, $0.modifiedInterval) }
         let valid = indices.intersection(IndexSet(items.indices))
         remainingPrefetch = valid
@@ -216,10 +273,16 @@ public final class ThumbnailPipeline {
         }
     }
 
+    /// 跨视图借用像素时，隐藏视图的同一索引可能仍对应旧目录、旧排序或旧文件。
+    public func preview(at index: Int, matching item: MediaItem) -> DecodedPreview? {
+        guard files.indices.contains(index), liveVersions.indices.contains(index),
+              files[index] == item.url, liveVersions[index].size == item.size,
+              liveVersions[index].modified == item.modifiedInterval else { return nil }
+        return preview(at: index)
+    }
+
     public func preview(at index: Int) -> DecodedPreview? {
         if let hit = cache.object(forKey: NSNumber(value: index)) { return hit }
-        // A small local cache (notably the filmstrip) may evict borrowed large pixels.
-        // They remain drawable from the shared store without re-decoding or flickering.
         guard files.indices.contains(index), liveVersions.indices.contains(index) else { return nil }
         return ThumbnailMemoryStore.shared.preview(url: files[index], version: liveVersions[index],
             edge: requestedPixelSize?(index) ?? maxPixelSize)
@@ -229,8 +292,8 @@ public final class ThumbnailPipeline {
     public func source(at index: Int) -> ThumbnailSource? { sources[index] }
     public var bytesTransferred: Int { bytesRead }
     public var decodedCount: Int { sources.count }
-    public var wantedCount: Int { wanted.count }
-    public var wantedIndicesForTesting: [Int] { wanted }
+    public var wantedCount: Int { activeRequests.count }
+    public var wantedIndicesForTesting: [Int] { Array(activeRequests) }
     public var isPausedForTesting: Bool { paused }
 
     public func setPaused(_ value: Bool) {
@@ -238,6 +301,7 @@ public final class ThumbnailPipeline {
         guard paused != value else { return }
         paused = value
         if paused {
+            delivered.removeAll()
             prefetchJob = nil
             interactionResumeWork?.cancel()
             interactionResumeWork = nil
@@ -246,14 +310,26 @@ public final class ThumbnailPipeline {
         synchronizeDemand()
         pump()
     }
-    public func request(indices: [Int], prefetchFrom: Int? = nil) {
+    public func request(indices: [Int], visibleCount: Int? = nil, prefetchFrom: Int? = nil) {
         precondition(Thread.isMainThread)
+        let visibleLimit = visibleCount ?? indices.count
         var seen = Set<Int>()
-        let requested = indices.filter { files.indices.contains($0) && seen.insert($0).inserted }
-        if !paused, requested == wanted, prefetchFrom == prefetchStart, requestedPixelSize == nil {
-            if inFlight.isEmpty { pump() }
+        var requested = [Int]()
+        var visible = 0
+        for (offset, index) in indices.enumerated() where files.indices.contains(index) && seen.insert(index).inserted {
+            requested.append(index)
+            if offset < visibleLimit { visible += 1 }
+        }
+        if !paused, requested == wanted, visible == self.visibleCount,
+           prefetchFrom == prefetchStart, requestedPixelSize == nil {
+            if inFlight.isEmpty {
+                delivered.removeAll(keepingCapacity: true)
+                pump()
+            }
             return
         }
+        self.visibleCount = visible
+        delivered.removeAll(keepingCapacity: true)
         wanted = requested
         prefetchStart = prefetchFrom
         prefetchJob = nil
@@ -262,8 +338,13 @@ public final class ThumbnailPipeline {
         pump()
     }
     private func synchronizeDemand() {
-        var demand = paused ? [] : Set(wanted.map { job(for: $0, quickOnly: false) })
-        if !paused, let prefetchJob { demand.insert(prefetchJob) }
+        var demand = Set<Job>()
+        if !paused {
+            for index in activeRequests {
+                demand.insert(job(for: index))
+            }
+            if let prefetchJob { demand.insert(prefetchJob) }
+        }
         demandLock.lock()
         liveDemand = demand
         demandLock.unlock()
@@ -280,22 +361,27 @@ public final class ThumbnailPipeline {
     private func pump() {
         guard !paused else { return }
         let stale = inFlight.contains { !isNeeded($0) }
-        let base = max(1, maxConcurrentJobs)
-        let limit = stale ? base + 1 : base
+        let base = pressure.concurrentJobs(maxConcurrentJobs)
+        let limit = stale && pressure.allowsPrefetch ? base + 1 : base
         guard inFlight.count < limit else { return }
         var foregroundPending = false
-        for index in wanted {
+        for index in activeRequests {
             let fgJob = job(for: index, quickOnly: false)
+            if delivered.contains(fgJob) { continue }
             if inFlight.contains(fgJob) {
                 foregroundPending = true
                 continue
             }
             guard !failed.contains(index) else { continue }
             if preview(at: index) != nil, (renderedEdges[index] ?? 0) >= fgJob.edge,
-               !pendingUpgrade.contains(index) { continue }
+               !pendingUpgrade.contains(index) {
+                delivered.insert(fgJob)
+                continue
+            }
             if liveVersions.indices.contains(index), let hit = ThumbnailMemoryStore.shared.preview(
                 url: files[index], version: liveVersions[index], edge: fgJob.edge) {
                 cache.setObject(hit, forKey: NSNumber(value: index), cost: hit.cost)
+                delivered.insert(fgJob)
                 renderedEdges[index] = fgJob.edge; pendingUpgrade.remove(index)
                 remainingQuickPrefetch.remove(index)
                 remainingPrefetch.remove(index)
@@ -308,7 +394,7 @@ public final class ThumbnailPipeline {
             if inFlight.count >= limit { return }
         }
         // Only warm the background when the user is idle and the current screen has no pending work.
-        guard !foregroundPending, !isUserInteracting, prefetchJob == nil,
+        guard pressure.allowsPrefetch, !foregroundPending, !isUserInteracting, prefetchJob == nil,
               inFlight.count < 2, let prefetchStart else { return }
 
         // Stage 1: sweep the remaining folder for fast header/embedded previews (64 KiB for JPG,
@@ -339,6 +425,7 @@ public final class ThumbnailPipeline {
         synchronizeDemand()
         if !inFlight.contains(background) { start(background) }
     }
+
     private func start(_ job: Job) {
         inFlight.insert(job)
         let url = files[job.index]
@@ -363,7 +450,8 @@ public final class ThumbnailPipeline {
                     let before = liveVersion ?? ThumbnailCache.stamp(of: url)
                     decodedVersion = before
                     let key = ThumbnailCache.Key(url: url, pixelSize: job.edge, stamp: before)
-                    if !upgrading, let hit = disk?.image(for: key), keepGoing() {
+                    if !upgrading,
+                       let hit = disk?.image(for: key), keepGoing() {
                         diskHit = true
                         thumbnail = ThumbnailResult(image: hit.image, source: hit.isQuick ? .embedded : .full,
                                                     bytesRead: 0, sourceDimensions: hit.sourceDimensions)
@@ -372,7 +460,7 @@ public final class ThumbnailPipeline {
                     guard keepGoing() else { throw CancellationError() }
                     if let source {
                         let resized = try PreviewDecoder.resize(image: source.image, maxPixelSize: job.edge)
-                        thumbnail = ThumbnailResult(image: resized.image, source: .full, bytesRead: 0)
+                        thumbnail = ThumbnailResult(image: resized.image, source: .full, bytesRead: 0, metadata: source.metadata)
                         return resized
                     }
                     decodedSource = true
@@ -432,14 +520,20 @@ public final class ThumbnailPipeline {
                     }
 
                     guard keepGoing() else { throw CancellationError() }
-                    let geometry = thumbnail?.sourceDimensions ?? ThumbnailDecoder.pixelDimensions(of: url)
+                    var geometry = thumbnail?.sourceDimensions
+                    var metadata = thumbnail?.metadata ?? preview.metadata
+                    if geometry == nil {
+                        let info = ThumbnailDecoder.imageInfo(for: url)
+                        geometry = info.dimensions
+                        if let additional = info.metadata { metadata = additional.merging(metadata ?? PhotoMetadata()) }
+                    }
                     if liveVersion == nil {
                         let after = ThumbnailCache.stamp(of: url)
                         guard before == after else { throw SourceVersionChanged() }
                     }
                     thumbnail = ThumbnailResult(image: preview.image,
                         source: thumbnail?.source ?? .full, bytesRead: thumbnail?.bytesRead ?? 0,
-                        sourceDimensions: geometry)
+                        sourceDimensions: geometry, metadata: metadata)
                     if !preview.isQuick {
                         entry = ThumbnailCache.Entry(url: url, pixelSize: job.edge, image: preview.image,
                             source: .full, fileSize: before.size, modified: before.modified,
@@ -466,16 +560,23 @@ public final class ThumbnailPipeline {
                                 ThumbnailMemoryStore.shared.store(preview, url: url, version: decodedVersion, edge: job.edge)
                             }
                             self.cache.setObject(preview, forKey: NSNumber(value: job.index), cost: preview.cost)
-                            self.renderedEdges[job.index] = (self.upgradesThumbnails && preview.isQuick)
-                                ? max(preview.image.width, preview.image.height)
-                                : job.edge
+                            let pixels = max(preview.image.width, preview.image.height)
+                            self.renderedEdges[job.index] = self.upgradesThumbnails && preview.isQuick ? pixels : job.edge
                             if self.upgradesThumbnails && preview.isQuick && !upgrading {
                                 self.pendingUpgrade.insert(job.index)
                             } else {
                                 self.pendingUpgrade.remove(job.index)
+                                if self.wanted.contains(job.index) {
+                                    self.delivered.insert(self.job(for: job.index))
+                                }
                                 self.remainingPrefetch.remove(job.index)
                             }
                             if let thumbnail {
+                                // 仅在任务仍属于当前清单时发布，旧缓存缺少字段时不重读原件。
+                                if let metadata = thumbnail.metadata, self.listedItems.indices.contains(job.index) {
+                                    let item = self.listedItems[job.index]
+                                    (self.metadataCache ?? disk)?.storePhotoMetadata(metadata, for: item)
+                                }
                                 self.bytesRead += thumbnail.bytesRead
                                 self.sources[job.index] = thumbnail.source
                                 self.onThumbnail?(job.index, thumbnail)

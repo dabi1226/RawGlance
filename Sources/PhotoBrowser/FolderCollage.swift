@@ -19,6 +19,8 @@ final class FolderPreviewProvider {
     }
 
     private struct Request {
+        // 同一格滚出再滚回时，路径和尺寸完全相同，只有请求本身能区分两次需求。
+        let id = UUID()
         let folder: URL
         let folderModified: TimeInterval?
         let size: Int
@@ -60,31 +62,35 @@ final class FolderPreviewProvider {
     private var cachedBytes = 0
     private var requests: [String: Request] = [:]
     private var order: [String] = []
-    private var running = Set<String>()
+    private var running = Set<UUID>()
 
     private var upgradeQueue: [String: UpgradeTask] = [:]
     private var upgradeOrder: [String] = []
     private var runningBackground = Set<String>()
 
     private var prefetchQueue: [PrefetchTarget] = []
+    private var prefetchRevision = 0
     private var prefetchSize: Int = 384
     private var prefetchIsNetwork = false
 
     private var isUserInteracting = false
+    private var paused = false
+    private var visibilityRevision = 0
     private var interactionResumeWork: DispatchWorkItem?
 
     private var generation = 0
     private var clock: UInt64 = 0
     private let lock = NSLock()
-    private var live = Set<String>()
+    private var live = Set<UUID>()
     private var liveBackground = Set<String>()
-    private let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+    private var pressure: MemoryPressureLevel = .normal
     private let memoryBudget: Int
     private(set) var memoryHits = 0
     private(set) var diskHits = 0
     private(set) var sourceDecodes = 0
     private(set) var scans = 0
     var pendingCountForTesting: Int { requests.count }
+    var activeBackgroundCountForTesting: Int { runningBackground.count }
 
     private let usesDefaultDecoder: Bool
     private let usesDefaultScanner: Bool
@@ -101,15 +107,40 @@ final class FolderPreviewProvider {
             let res = try ThumbnailDecoder.decode(url: url, maxPixelSize: edge, satisfies: edge)
             return DecodedPreview(image: res.image)
         }
-        pressure.setEventHandler { [weak self] in
-            guard let self else { return }
-            self.cache.removeAll()
-            self.cachedBytes = 0
-        }
-        pressure.resume()
     }
 
-    deinit { pressure.cancel() }
+    func setMemoryPressure(_ level: MemoryPressureLevel) {
+        precondition(Thread.isMainThread)
+        guard pressure != level else { return }
+        pressure = level
+        if !level.allowsPrefetch {
+            cache.removeAll()
+            cachedBytes = 0
+        }
+        synchronize()
+        pump()
+    }
+
+    /// 离开照片墙后暂停整个拼贴管线。仅把可见集合置空会让后台以为可以开始预热。
+    func setPaused(_ value: Bool) {
+        precondition(Thread.isMainThread)
+        guard paused != value else { return }
+        paused = value
+        if value {
+            visibilityRevision &+= 1
+            interactionResumeWork?.cancel()
+            interactionResumeWork = nil
+            isUserInteracting = false
+        }
+        synchronize()
+        if !value { pump() }
+    }
+
+    func clearCachedPreviews() {
+        reset()
+        cache.removeAll()
+        cachedBytes = 0
+    }
 
     func reset() {
         precondition(Thread.isMainThread)
@@ -153,12 +184,12 @@ final class FolderPreviewProvider {
     func setPrefetchFolders(_ targets: [PrefetchTarget], quadrant: Int, isNetwork: Bool) {
         precondition(Thread.isMainThread)
         let size = Self.tieredQuadrant(quadrant)
+        prefetchRevision &+= 1
         prefetchSize = size
         prefetchIsNetwork = isNetwork
-        prefetchQueue = targets.filter { target in
+        prefetchQueue = targets.reversed().filter { target in
             let path = target.folder.standardizedFileURL.path
-            return lookupCachedEntry(path: path, minSize: size)?.entry.isQuick != false
-                && cache["\(path)|\(size)"] == nil
+            return shouldPrefetch(path: path, size: size)
         }
         synchronize()
         pump()
@@ -190,6 +221,12 @@ final class FolderPreviewProvider {
             }
         }
         return nil
+    }
+
+    /// 与前台复用相同的版本判定。当前档位的快图已有提清任务，无需再次采样。
+    private func shouldPrefetch(path: String, size: Int) -> Bool {
+        guard let hit = lookupCachedEntry(path: path, minSize: size) else { return true }
+        return hit.entry.isQuick && hit.key != "\(path)|\(size)"
     }
 
     func request(folder: URL, quadrant: Int, subscriber: AnyHashable = UUID(),
@@ -228,17 +265,18 @@ final class FolderPreviewProvider {
     }
 
     private func synchronize() {
-        let activeFG = Set(requests.keys)
-        let activeBG: Set<String> = isUserInteracting ? [] : runningBackground
+        let activeFG: Set<UUID> = paused ? [] : Set(requests.values.map(\.id))
+        let activeBG: Set<String> = paused || isUserInteracting || !pressure.allowsPrefetch ? [] :
+            runningBackground.filter { $0.hasPrefix("\(generation)|") }
         lock.lock()
         live = activeFG
         liveBackground = activeBG
         lock.unlock()
     }
 
-    private func needed(_ key: String) -> Bool {
+    private func needed(_ id: UUID) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        return live.contains(key)
+        return live.contains(id)
     }
 
     private func backgroundNeeded(_ key: String, expectedGen: Int) -> Bool {
@@ -258,16 +296,16 @@ final class FolderPreviewProvider {
     }
 
     private func pump() {
+        guard !paused else { return }
         let staleCount = running.filter { !needed($0) }.count
-        let fgLimit = min(6, 3 + staleCount)
-        for key in order where running.count < fgLimit && !running.contains(key) {
-            guard let request = requests[key] else { continue }
-            running.insert(key)
+        let fgLimit = pressure.concurrentJobs(min(6, 3 + staleCount))
+        for key in order where running.count < fgLimit {
+            guard let request = requests[key], running.insert(request.id).inserted else { continue }
             startForeground(key: key, request: request)
         }
 
         // 前景尚有等待或用户正在滚动/拖拽时，绝不启动后台提清或屏外预热。
-        guard requests.isEmpty, !isUserInteracting else { return }
+        guard requests.isEmpty, !isUserInteracting, pressure.allowsPrefetch else { return }
 
         let bgLimit = 1
         while runningBackground.count < bgLimit {
@@ -293,14 +331,9 @@ final class FolderPreviewProvider {
     }
 
     private func popNextPrefetchTarget() -> PrefetchTarget? {
-        while !prefetchQueue.isEmpty {
-            let candidate = prefetchQueue.removeFirst()
+        while let candidate = prefetchQueue.popLast() {
             let path = candidate.folder.standardizedFileURL.path
-            if let existing = lookupCachedEntry(path: path, minSize: prefetchSize), !existing.entry.isQuick {
-                continue
-            }
-            if cache["\(path)|\(prefetchSize)"] != nil { continue }
-            return candidate
+            if shouldPrefetch(path: path, size: prefetchSize) { return candidate }
         }
         return nil
     }
@@ -316,6 +349,7 @@ final class FolderPreviewProvider {
             guard let children = try? Self.pictures(in: folder, shouldContinue: shouldContinue) else {
                 return (nil, true)
             }
+            guard shouldContinue() else { return (nil, true) }
             if let mod = modified, mod > 0 {
                 DirectoryIndexCache.shared.storeFolderSample(children, for: folder, directoryModified: mod)
             }
@@ -326,6 +360,7 @@ final class FolderPreviewProvider {
     }
 
     private func startForeground(key: String, request: Request) {
+        let revision = visibilityRevision
         worker.async { [weak self] in
             guard let self else { return }
             var memory = 0; var hits = 0; var decodes = 0; var didScan = false
@@ -333,12 +368,12 @@ final class FolderPreviewProvider {
             var producedIsQuick = false
 
             let preview: Preview? = autoreleasepool {
-                guard self.needed(key) else { return nil }
+                guard self.needed(request.id) else { return nil }
                 let sampled = self.sampleChildren(for: request.folder,
                                                   modified: request.folderModified,
-                                                  shouldContinue: { [weak self] in self?.needed(key) == true })
+                                                  shouldContinue: { [weak self] in self?.needed(request.id) == true })
                 if sampled.didLiveScan { didScan = true }
-                guard let children = sampled.items, self.needed(key) else { return nil }
+                guard let children = sampled.items, self.needed(request.id) else { return nil }
                 let chosen = Array(children.sorted { Self.rank($0.url.path) < Self.rank($1.url.path) }.prefix(4))
                 guard !chosen.isEmpty else { return nil }
 
@@ -347,7 +382,7 @@ final class FolderPreviewProvider {
                 images.reserveCapacity(4)
 
                 for item in chosen {
-                    guard self.needed(key) else { return nil }
+                    guard self.needed(request.id) else { return nil }
                     let stamp = (size: item.size, modified: item.modifiedInterval)
                     let cacheKey = ThumbnailCache.Key(url: item.url, pixelSize: edge, stamp: stamp)
                     if let hit = ThumbnailMemoryStore.shared.preview(url: item.url, version: stamp, edge: edge) {
@@ -362,7 +397,7 @@ final class FolderPreviewProvider {
                                                           url: item.url, version: stamp, edge: edge)
                         continue
                     }
-                    guard self.needed(key) else { return nil }
+                    guard self.needed(request.id) else { return nil }
 
                     // 网络卷首轮优先走 64 KiB EXIF / ~512 KiB RAW 头部快解，避免 4 张 15 MB JPEG 阻塞整屏文件夹拼贴。
                     if self.usesDefaultDecoder, request.isNetwork,
@@ -370,9 +405,10 @@ final class FolderPreviewProvider {
                            url: item.url, maxPixelSize: edge,
                            readBudget: ThumbnailDecoder.networkReadBudget,
                            minimumEdge: 96, knownFileSize: item.size,
-                           shouldContinue: { [weak self] in self?.needed(key) == true }
-                       ), self.needed(key) {
+                           shouldContinue: { [weak self] in self?.needed(request.id) == true }
+                       ), self.needed(request.id) {
                         decodes += 1
+                        if let metadata = quick.metadata { self.disk.storePhotoMetadata(metadata, for: item) }
                         images.append(quick.image)
                         let coversQuadrant = min(quick.image.width, quick.image.height) >= Int(Double(request.size) * 0.9)
                         if quick.source != .embedded || coversQuadrant {
@@ -394,30 +430,33 @@ final class FolderPreviewProvider {
                             url: item.url, maxPixelSize: edge,
                             readBudget: ThumbnailDecoder.networkReadBudget,
                             satisfies: request.size, knownFileSize: item.size,
-                            shouldContinue: { [weak self] in self?.needed(key) == true }
-                        )).map { DecodedPreview(image: $0.image) }
+                            shouldContinue: { [weak self] in self?.needed(request.id) == true }
+                        )).map { DecodedPreview(image: $0.image, metadata: $0.metadata) }
                     } else {
                         decoded = try? self.decode(item.url, edge)
                     }
-                    guard let decoded, self.needed(key) else { continue }
+                    guard let decoded, self.needed(request.id) else { continue }
                     decodes += 1
+                    if let metadata = decoded.metadata { self.disk.storePhotoMetadata(metadata, for: item) }
                     images.append(decoded.image)
                     ThumbnailMemoryStore.shared.store(decoded, url: item.url, version: stamp, edge: edge)
                     self.disk.store(.init(url: item.url, pixelSize: edge, image: decoded.image,
                                           fileSize: stamp.size, modified: stamp.modified))
                 }
 
-                guard self.needed(key), !images.isEmpty,
+                guard self.needed(request.id), !images.isEmpty,
                       let image = Self.compose(images: images, pixelSize: request.size) else { return nil }
                 if producedIsQuick { owedUpgradeItems = chosen }
                 return Preview(image: image, imageCount: images.count)
             }
 
             DispatchQueue.main.async {
-                self.running.remove(key)
+                self.running.remove(request.id)
+                guard self.visibilityRevision == revision else { self.pump(); return }
                 self.memoryHits += memory; self.diskHits += hits; self.sourceDecodes += decodes
                 if didScan { self.scans += 1 }
-                if let current = self.requests.removeValue(forKey: key), current.generation == self.generation {
+                if self.requests[key]?.id == request.id,
+                   let current = self.requests.removeValue(forKey: key), current.generation == self.generation {
                     let cacheKey = "\(current.folder.standardizedFileURL.path)|\(current.size)"
                     self.storeEntry(preview, isQuick: producedIsQuick, forKey: cacheKey, generation: self.generation)
                     if producedIsQuick, !owedUpgradeItems.isEmpty {
@@ -465,6 +504,7 @@ final class FolderPreviewProvider {
                             self?.backgroundNeeded(key, expectedGen: task.generation) == true
                         }
                     ), self.backgroundNeeded(key, expectedGen: task.generation) else { return nil }
+                    if let metadata = res.metadata { self.disk.storePhotoMetadata(metadata, for: item) }
                     let sharp = DecodedPreview(image: res.image)
                     images.append(res.image)
                     ThumbnailMemoryStore.shared.store(sharp, url: item.url, version: stamp, edge: edge)
@@ -478,7 +518,7 @@ final class FolderPreviewProvider {
             DispatchQueue.main.async {
                 let remainedNeeded = self.backgroundNeeded(key, expectedGen: task.generation)
                 self.runningBackground.remove(key)
-                if let upgraded, task.generation == self.generation {
+                if let upgraded, remainedNeeded, task.generation == self.generation {
                     self.upgradeQueue.removeValue(forKey: key)
                     self.upgradeOrder.removeAll { $0 == key }
                     let cacheKey = "\(task.folder.standardizedFileURL.path)|\(task.size)"
@@ -498,22 +538,31 @@ final class FolderPreviewProvider {
 
     private func startPrefetch(key: String, target: PrefetchTarget, size: Int,
                                isNetwork: Bool, expectedGen: Int) {
+        let revision = prefetchRevision
         backgroundWorker.async { [weak self] in
             guard let self else { return }
             var owedUpgradeItems: [MediaItem] = []
             var producedIsQuick = false
             var completed = false
 
+            // 读取失败（无权限、目录离线）与交互抢占必须分开，避免失败任务堵住唯一的后台名额。
+            var interrupted = false
+            func shouldContinue() -> Bool {
+                if interrupted || !self.backgroundNeeded(key, expectedGen: expectedGen) {
+                    interrupted = true
+                    return false
+                }
+                return true
+            }
+
             let preview: Preview? = autoreleasepool {
-                guard self.backgroundNeeded(key, expectedGen: expectedGen) else { return nil }
+                guard shouldContinue() else { return nil }
                 let sampled = self.sampleChildren(
                     for: target.folder, modified: target.modified,
-                    shouldContinue: { [weak self] in
-                        self?.backgroundNeeded(key, expectedGen: expectedGen) == true
-                    }
+                    shouldContinue: shouldContinue
                 )
                 guard let children = sampled.items,
-                      self.backgroundNeeded(key, expectedGen: expectedGen) else { return nil }
+                      shouldContinue() else { return nil }
                 let chosen = Array(children.sorted { Self.rank($0.url.path) < Self.rank($1.url.path) }.prefix(4))
                 if chosen.isEmpty {
                     completed = true
@@ -522,7 +571,7 @@ final class FolderPreviewProvider {
                 let edge = Self.constituentEdge(for: size)
                 var images: [CGImage] = []
                 for item in chosen {
-                    guard self.backgroundNeeded(key, expectedGen: expectedGen) else { return nil }
+                    guard shouldContinue() else { return nil }
                     let stamp = (size: item.size, modified: item.modifiedInterval)
                     let cacheKey = ThumbnailCache.Key(url: item.url, pixelSize: edge, stamp: stamp)
                     if let hit = ThumbnailMemoryStore.shared.preview(url: item.url, version: stamp, edge: edge) {
@@ -539,10 +588,9 @@ final class FolderPreviewProvider {
                            url: item.url, maxPixelSize: edge,
                            readBudget: ThumbnailDecoder.networkReadBudget,
                            minimumEdge: 96, knownFileSize: item.size,
-                           shouldContinue: { [weak self] in
-                               self?.backgroundNeeded(key, expectedGen: expectedGen) == true
-                           }
-                       ), self.backgroundNeeded(key, expectedGen: expectedGen) {
+                           shouldContinue: shouldContinue
+                       ), shouldContinue() {
+                        if let metadata = quick.metadata { self.disk.storePhotoMetadata(metadata, for: item) }
                         images.append(quick.image)
                         let covers = min(quick.image.width, quick.image.height) >= Int(Double(size) * 0.9)
                         if quick.source != .embedded || covers {
@@ -562,10 +610,9 @@ final class FolderPreviewProvider {
                            url: item.url, maxPixelSize: edge,
                            readBudget: ThumbnailDecoder.networkReadBudget,
                            satisfies: size, knownFileSize: item.size,
-                           shouldContinue: { [weak self] in
-                               self?.backgroundNeeded(key, expectedGen: expectedGen) == true
-                           }
-                       ), self.backgroundNeeded(key, expectedGen: expectedGen) {
+                           shouldContinue: shouldContinue
+                       ), shouldContinue() {
+                        if let metadata = res.metadata { self.disk.storePhotoMetadata(metadata, for: item) }
                         images.append(res.image)
                         ThumbnailMemoryStore.shared.store(DecodedPreview(image: res.image),
                                                           url: item.url, version: stamp, edge: edge)
@@ -573,7 +620,7 @@ final class FolderPreviewProvider {
                                               fileSize: stamp.size, modified: stamp.modified))
                     }
                 }
-                guard self.backgroundNeeded(key, expectedGen: expectedGen) else { return nil }
+                guard shouldContinue() else { return nil }
                 completed = true
                 guard !images.isEmpty, let composed = Self.compose(images: images, pixelSize: size) else {
                     return nil
@@ -583,10 +630,12 @@ final class FolderPreviewProvider {
             }
 
             DispatchQueue.main.async {
+                let remainedNeeded = self.backgroundNeeded(key, expectedGen: expectedGen)
                 self.runningBackground.remove(key)
-                if completed, expectedGen == self.generation {
-                    let cacheKey = "\(target.folder.standardizedFileURL.path)|\(size)"
-                    if self.cache[cacheKey] == nil {
+                if completed, remainedNeeded, expectedGen == self.generation {
+                    let path = target.folder.standardizedFileURL.path
+                    let cacheKey = "\(path)|\(size)"
+                    if self.shouldPrefetch(path: path, size: size) {
                         self.storeEntry(preview, isQuick: producedIsQuick, forKey: cacheKey, generation: self.generation)
                         if producedIsQuick, !owedUpgradeItems.isEmpty {
                             let upKey = "\(self.generation)|up|\(cacheKey)"
@@ -597,9 +646,10 @@ final class FolderPreviewProvider {
                             }
                         }
                     }
-                } else if expectedGen == self.generation {
-                    // 被交互中断：放回队首供停手后继续。
-                    self.prefetchQueue.insert(target, at: 0)
+                } else if expectedGen == self.generation, revision == self.prefetchRevision,
+                          interrupted || (completed && !remainedNeeded) {
+                    // 若视口已提交新队列，不再把旧目标插回去。
+                    self.prefetchQueue.append(target)
                 }
                 self.synchronize()
                 self.pump()

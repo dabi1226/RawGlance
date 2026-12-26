@@ -29,6 +29,8 @@ public final class PreviewPipeline {
     private var foregroundKeys = Set<Key>()
     private var backgroundCount = 0
     private var pumpScheduled = false
+    private var pressure: MemoryPressureLevel = .normal
+    private var prefetched = Set<Key>()
     // Pin only the displayed target against NSCache eviction.
     private var currentPreview: (Key, DecodedPreview)?
 
@@ -42,9 +44,22 @@ public final class PreviewPipeline {
         cache.totalCostLimit = self.memoryBudget
     }
 
+    public func setMemoryPressure(_ level: MemoryPressureLevel) {
+        precondition(Thread.isMainThread)
+        guard pressure != level else { return }
+        pressure = level
+        if !level.allowsPrefetch {
+            prefetched.removeAll()
+            // currentPreview keeps the displayed frame alive.
+            cache.removeAllObjects()
+        }
+        schedulePump()
+    }
+
     public func reset(files: [URL]) {
         precondition(Thread.isMainThread)
         generation += 1
+        prefetched.removeAll()
         self.files = files
         target = nil
         desired = []
@@ -61,6 +76,7 @@ public final class PreviewPipeline {
         precondition(Thread.isMainThread)
         guard files.indices.contains(index) else { return nil }
         let key = Key(generation: generation, index: index, pixels: pixels)
+        if target != key { prefetched.removeAll(keepingCapacity: true) }
         target = key
         let capacity = max(3, min(25, memoryBudget / max(1, pixels * pixels * 4)))
         let behind = min(4, max(1, (capacity - 1) / 3))
@@ -82,7 +98,7 @@ public final class PreviewPipeline {
     }
 
     public func suspend() {
-        target = nil; desired = []; currentPreview = nil; cache.removeAllObjects()
+        target = nil; desired = []; currentPreview = nil; cache.removeAllObjects(); prefetched.removeAll()
     }
 
     public func failure(index: Int, pixels: Int) -> String? {
@@ -114,11 +130,15 @@ public final class PreviewPipeline {
     }
 
     private func pump() {
-        let limit = foregroundKeys.contains(where: { $0 != target }) ? 2 : 1
+        let limit = pressure.concurrentJobs(foregroundKeys.contains(where: { $0 != target }) ? 2 : 1)
         if let target, foregroundCount < limit, needsDecode(target) { start(target, isForeground: true) }
-        for key in desired where key != target {
+        guard pressure.allowsPrefetch else { return }
+        for key in desired where key != target && !prefetched.contains(key) {
             guard backgroundCount < 1 else { break }
-            if needsDecode(key) { start(key, isForeground: false) }
+            if needsDecode(key) {
+                prefetched.insert(key)
+                start(key, isForeground: false)
+            }
         }
     }
 
@@ -133,10 +153,13 @@ public final class PreviewPipeline {
                 guard let self else { return }
                 self.inFlight.remove(key)
                 if isForeground { self.foregroundCount -= 1; self.foregroundKeys.remove(key) } else { self.backgroundCount -= 1 }
-                if key.generation == self.generation, self.desired.contains(key) {
+                if key.generation == self.generation, self.desired.contains(key),
+                   self.target == key || self.pressure.allowsPrefetch {
                     switch result {
                     case .success(let preview):
-                        self.cache.setObject(preview, forKey: key.cacheKey, cost: preview.cost)
+                        if self.pressure.allowsPrefetch {
+                            self.cache.setObject(preview, forKey: key.cacheKey, cost: preview.cost)
+                        }
                         if self.target == key {
                             self.currentPreview = (key, preview)
                             self.onReady?(key.index, preview)

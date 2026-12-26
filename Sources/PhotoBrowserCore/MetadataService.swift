@@ -84,7 +84,7 @@ public enum ExifTool {
         let result = try run(executable: executable, arguments: arguments + [url.path])
         guard result.status == 0 else {
             let reason = result.error.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw ExifToolError.failed(reason.isEmpty ? "exiftool 退出码 \(result.status)" : reason)
+            throw ExifToolError.failed(reason.isEmpty ? L("exiftool 退出码 %@", String(result.status)) : reason)
         }
         guard let root = try JSONSerialization.jsonObject(with: result.output) as? [[String: Any]],
               let dictionary = root.first, !root.isEmpty else {
@@ -112,7 +112,7 @@ public enum ExifTool {
             arguments: ["-G", "-s", "-api", "largefilesupport=1", url.path])
         guard result.status == 0 else {
             let reason = result.error.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw ExifToolError.failed(reason.isEmpty ? "exiftool 退出码 \(result.status)" : reason)
+            throw ExifToolError.failed(reason.isEmpty ? L("exiftool 退出码 %@", String(result.status)) : reason)
         }
         return result.text
     }
@@ -120,11 +120,11 @@ public enum ExifTool {
     public static func describe(_ error: Error) -> String {
         switch error {
         case ExifToolError.notInstalled:
-            return "未找到 exiftool。安装（brew install exiftool）后点面板右上角重新读取。"
+            return L("未安装 exiftool")
         case ExifToolError.failed(let reason):
-            return reason.split(separator: "\n").first.map(String.init) ?? "exiftool 读取失败"
+            return reason.split(separator: "\n").first.map(String.init) ?? L("exiftool 读取失败")
         case ExifToolError.unreadableOutput:
-            return "exiftool 输出无法解析"
+            return L("exiftool 输出无法解析")
         default:
             return error.localizedDescription
         }
@@ -169,7 +169,7 @@ public enum ExifTool {
         do {
             try process.run()
         } catch {
-            throw ExifToolError.failed("无法启动 exiftool：\(error.localizedDescription)")
+            throw ExifToolError.failed(L("无法启动 exiftool：%@", error.localizedDescription))
         }
         // Read both pipes before waiting: a full pipe buffer would deadlock the child.
         let output = out.fileHandleForReading.readDataToEndOfFile()
@@ -206,6 +206,7 @@ public final class MetadataStore {
     private var cache: [Key: Result<ExifMetadata, Error>] = [:]
     private var order: [Key] = []
     private var inFlight: URL?
+    private var invalidateInFlight = false
     private var pending: [(url: URL, stamp: (size: Int64, modified: TimeInterval)?, wantsRaw: Bool, completion: Completion?)] = []
     private var rawCache: [Key: String] = [:]
 
@@ -263,8 +264,20 @@ public final class MetadataStore {
         }
     }
 
+    public func invalidate(_ url: URL) {
+        precondition(Thread.isMainThread)
+        let path = url.standardizedFileURL.path
+        if inFlight?.standardizedFileURL.path == path { invalidateInFlight = true }
+        for key in order where key.path == path {
+            cache.removeValue(forKey: key)
+            rawCache.removeValue(forKey: key)
+        }
+        order.removeAll { $0.path == path }
+    }
+
     public func clear() {
         precondition(Thread.isMainThread)
+        invalidateInFlight = true
         cache.removeAll()
         order.removeAll()
         rawCache.removeAll()
@@ -286,7 +299,10 @@ public final class MetadataStore {
     private func enqueue(url: URL, stamp: (size: Int64, modified: TimeInterval)?,
                          wantsRaw: Bool, completion: Completion?) {
         let normalized = url.standardizedFileURL
-        if let position = pending.firstIndex(where: { $0.url.standardizedFileURL == normalized }) {
+        if let position = pending.firstIndex(where: {
+            $0.url.standardizedFileURL == normalized && $0.stamp?.size == stamp?.size
+                && $0.stamp?.modified == stamp?.modified
+        }) {
             let existing = pending[position]
             let mergedCompletion: Completion? = {
                 switch (existing.completion, completion) {
@@ -312,6 +328,7 @@ public final class MetadataStore {
             processQueue()
             return
         }
+        invalidateInFlight = false
         inFlight = next.url
         let url = next.url
         let providedStamp = next.stamp
@@ -320,7 +337,7 @@ public final class MetadataStore {
         work.async { [weak self] in
             let resolved = providedStamp ?? ThumbnailCache.stamp(of: url)
             guard resolved.size >= 0 else {
-                let error = ExifToolError.failed("无法读取文件信息（文件可能已移动或网络已断开）")
+                let error = ExifToolError.failed(L("无法读取文件信息（文件可能已移动或网络已断开）"))
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.inFlight = nil
@@ -339,7 +356,7 @@ public final class MetadataStore {
             let dump = wantsRaw ? (try? ExifTool.rawDump(url: url)) : nil
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.store(result, dump: dump, for: key)
+                if !self.invalidateInFlight { self.store(result, dump: dump, for: key) }
                 self.inFlight = nil
                 completion?(result)
                 self.processQueue()

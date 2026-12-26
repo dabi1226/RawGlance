@@ -1,3 +1,4 @@
+import PhotoBrowserCore
 import AppKit
 import QuartzCore
 import AVFoundation
@@ -30,6 +31,7 @@ final class ImageCanvas: AppearanceAwareView, NSDraggingSource {
     private var mouseStart: CGPoint?
     private var lastMouse: CGPoint?
     private var didDrag = false
+    private var doubleClick = false
     private var swipeDistance: CGFloat = 0
     private var swipeDidNavigate = false
     private var lastScrollTime: TimeInterval = 0
@@ -56,7 +58,7 @@ final class ImageCanvas: AppearanceAwareView, NSDraggingSource {
         layer?.addSublayer(videoLayer)
         setAccessibilityElement(true)
         setAccessibilityRole(.image)
-        setAccessibilityLabel("照片预览，方向键翻页，滚轮或双指捏合缩放")
+        setAccessibilityLabel(L("照片预览，方向键翻页，滚轮或双指捏合缩放"))
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -148,7 +150,7 @@ final class ImageCanvas: AppearanceAwareView, NSDraggingSource {
         mouseStart = convert(event.locationInWindow, from: nil)
         lastMouse = mouseStart
         didDrag = false
-        // No double-click wait, no hold timer.
+        doubleClick = event.clickCount == 2
     }
 
     /// A drag either pans the zoomed image or, at fit, hands the file to whatever accepts a
@@ -175,11 +177,14 @@ final class ImageCanvas: AppearanceAwareView, NSDraggingSource {
     }
 
     override func mouseUp(with event: NSEvent) {
-        // Clicking the photo only focuses it. Navigation belongs to the keyboard,
-        // thumbnail strip and explicit browser controls.
+        // Only accept a complete click that began on this canvas. The mouse-up
+        // from the double-click that opened the detail must never close it again.
+        let shouldExit = doubleClick && mouseStart != nil && !didDrag && !isDraggingFile
         mouseStart = nil
         lastMouse = nil
         didDrag = false
+        doubleClick = false
+        if shouldExit { onExit?() }
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -262,9 +267,8 @@ final class ImageCanvas: AppearanceAwareView, NSDraggingSource {
         case 124: onStep?(1)
         case 115: onJump?(false)
         case 119: onJump?(true)
-        case 53:
-            if zoom > 1.01 { setZoom(1) } else { onExit?() }
-        case 49: onPlayback?()
+        case 53: if !event.isARepeat { onExit?() }
+        case 49: if !event.isARepeat { onPlayback?() }
         default: super.keyDown(with: event)
         }
     }

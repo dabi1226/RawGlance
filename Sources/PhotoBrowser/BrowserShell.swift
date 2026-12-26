@@ -1,4 +1,5 @@
 import AppKit
+import PhotoBrowserCore
 
 /// Wraps an existing view so it can be an item in an `NSSplitViewController`.
 ///
@@ -119,8 +120,8 @@ final class FolderAddressBar: NSPathControl, NSTextFieldDelegate {
         backgroundColor = .clear
         isEditable = false
         focusRingType = .none
-        placeholderString = "未打开文件夹（点此输入路径）"
-        toolTip = "点上级目录跳转，点当前目录或空白处输入路径，右键复制"
+        placeholderString = L("文件夹路径")
+        toolTip = L("点上级目录跳转，点当前目录或空白处输入路径，右键复制")
         target = self
         action = #selector(activatePathItem)
         setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -133,8 +134,8 @@ final class FolderAddressBar: NSPathControl, NSTextFieldDelegate {
         editor.cell?.usesSingleLineMode = true
         editor.cell?.isScrollable = true
         editor.font = .systemFont(ofSize: 11.5)
-        editor.placeholderString = "输入路径，按回车前往（Esc 取消）"
-        editor.setAccessibilityLabel("文件夹路径")
+        editor.placeholderString = L("输入文件夹路径")
+        editor.setAccessibilityLabel(L("文件夹路径"))
         editor.delegate = self
         editor.isHidden = true
         editor.translatesAutoresizingMaskIntoConstraints = false
@@ -268,8 +269,8 @@ final class FolderAddressBar: NSPathControl, NSTextFieldDelegate {
         guard editor.isHidden else { return super.menu(for: event) }
         let menu = NSMenu()
         menu.autoenablesItems = false
-        menu.addItem(withTitle: "编辑路径", action: #selector(beginEditing), keyEquivalent: "").target = self
-        let copy = menu.addItem(withTitle: "复制当前路径", action: #selector(copyCurrentPath), keyEquivalent: "")
+        menu.addItem(withTitle: L("编辑路径"), action: #selector(beginEditing), keyEquivalent: "").target = self
+        let copy = menu.addItem(withTitle: L("复制当前路径"), action: #selector(copyCurrentPath), keyEquivalent: "")
         copy.target = self
         copy.isEnabled = currentDirectory != nil
         return menu

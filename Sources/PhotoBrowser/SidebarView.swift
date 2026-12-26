@@ -22,6 +22,9 @@ final class SidebarView: AppearanceAwareView {
     private let scroll = NSScrollView()
     private var entries: [Entry] = []
     private var selectedPath: String?
+    private var volumeScanRunning = false
+    private var volumeRefreshNeeded = false
+    private var volumeEntries: [Entry] = []
     private var isUpdatingTable = false
     var onSelect: ((URL) -> Void)?
     var onTransfer: (([URL], URL, Bool) -> Void)?
@@ -85,28 +88,49 @@ final class SidebarView: AppearanceAwareView {
     }
     func reload() {
         reloadCountForTesting += 1
-        var built = [Entry(title: "个人收藏", url: nil, symbol: "", isSection: true)]
+        var built = [Entry(title: L("个人收藏"), url: nil, symbol: "", isSection: true)]
         let home = FileManager.default.homeDirectoryForCurrentUser
         let places: [(String, URL, String)] = [
-            ("个人文件夹", home, "house"),
-            ("图片", home.appendingPathComponent("Pictures"), "photo.on.rectangle"),
-            ("影片", home.appendingPathComponent("Movies"), "film"),
-            ("下载", home.appendingPathComponent("Downloads"), "arrow.down.circle"),
-            ("桌面", home.appendingPathComponent("Desktop"), "desktopcomputer"),
-            ("文稿", home.appendingPathComponent("Documents"), "doc")
+            (L("个人文件夹"), home, "house"),
+            (L("图片"), home.appendingPathComponent("Pictures"), "photo.on.rectangle"),
+            (L("影片"), home.appendingPathComponent("Movies"), "film"),
+            (L("下载"), home.appendingPathComponent("Downloads"), "arrow.down.circle"),
+            (L("桌面"), home.appendingPathComponent("Desktop"), "desktopcomputer"),
+            (L("文稿"), home.appendingPathComponent("Documents"), "doc")
         ]
         for (title, url, symbol) in places where FileManager.default.fileExists(atPath: url.path) {
             built.append(Entry(title: title, url: url, symbol: symbol, isSection: false))
         }
-        let volumes = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeNameKey],
-            options: [.skipHiddenVolumes]) ?? []
-        built.append(Entry(title: "位置", url: nil, symbol: "", isSection: true))
-        for volume in volumes.sorted(by: { $0.path < $1.path }) {
-            let name = (try? volume.resourceValues(forKeys: [.volumeNameKey]).volumeName) ?? volume.lastPathComponent
-            built.append(Entry(title: name, url: volume, symbol: Self.symbol(for: volume),
-                               isSection: false, isVolume: true))
+        built.append(Entry(title: L("位置"), url: nil, symbol: "", isSection: true))
+        updateTable(entries: built + volumeEntries)
+        loadVolumes(places: built)
+    }
+
+    /// Reading a volume's name or icon can wait for a remote filesystem. Keep
+    /// the existing rows usable and coalesce notifications during a slow read.
+    private func loadVolumes(places: [Entry]) {
+        guard !volumeScanRunning else { volumeRefreshNeeded = true; return }
+        volumeScanRunning = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let volumes = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeNameKey],
+                options: [.skipHiddenVolumes]) ?? []
+            let rows = volumes.sorted { $0.path < $1.path }.map { volume in
+                let name = (try? volume.resourceValues(forKeys: [.volumeNameKey]).volumeName) ?? volume.lastPathComponent
+                return Entry(title: name, url: volume, symbol: Self.symbol(for: volume),
+                             isSection: false, isVolume: true)
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.volumeScanRunning = false
+                if self.volumeRefreshNeeded {
+                    self.volumeRefreshNeeded = false
+                    self.reload()
+                    return
+                }
+                self.volumeEntries = rows
+                self.updateTable(entries: places + rows)
+            }
         }
-        updateTable(entries: built)
     }
 
     /// 用户点选发起导航。导航引起的高亮变化只更新表格。
@@ -166,7 +190,7 @@ final class SidebarView: AppearanceAwareView {
         return convert(rowView.bounds, from: rowView)
     }
 
-    private static func symbol(for url: URL) -> String {
+    nonisolated private static func symbol(for url: URL) -> String {
         let values = try? url.resourceValues(forKeys: [.volumeIsInternalKey, .volumeIsRemovableKey, .volumeIsLocalKey])
         if values?.volumeIsLocal == false { return "externaldrive.connected.to.line.below" }
         if values?.volumeIsRemovable == true { return "sdcard" }

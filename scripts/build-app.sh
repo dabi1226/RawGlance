@@ -4,7 +4,7 @@ PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$PROJECT_DIR"
 bash "$PROJECT_DIR/scripts/build-core.sh"
 BIN_DIR="$PROJECT_DIR/.build/native"
-xcrun swiftc -swift-version 5 -O -target "$(uname -m)-apple-macosx27.0" \
+xcrun swiftc -swift-version 5 -O -target "arm64-apple-macosx15.0" \
   -I "$BIN_DIR" -L "$BIN_DIR" -lPhotoBrowserCore \
   "$PROJECT_DIR"/Sources/PhotoBrowser/*.swift -o "$BIN_DIR/PhotoBrowser"
 APP_DIR="$PROJECT_DIR/dist/RawGlance.app"
@@ -13,10 +13,15 @@ cp "$BIN_DIR/PhotoBrowser" "$APP_DIR/Contents/MacOS/PhotoBrowser"
 cp "$PROJECT_DIR/Resources/Info.plist" "$APP_DIR/Contents/Info.plist"
 cp "$PROJECT_DIR/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 
-# 主版本号由 Resources/Info.plist 维护（如 1.0.0），build 号随每次 git 提交自动递进，方便系统与信息面板识别更新。
-BUILD_NUMBER=$(( $(git rev-list --count HEAD 2>/dev/null || echo 0) + 1 ))
-if [ "$BUILD_NUMBER" -gt 0 ]; then
-  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$APP_DIR/Contents/Info.plist"
+cp -R "$PROJECT_DIR"/Sources/PhotoBrowserCore/Resources/*.lproj "$APP_DIR/Contents/Resources/"
+
+# 源码压缩包和浅克隆也保留发布构建号。开发版沿用提交计数递增。
+RELEASE_BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_DIR/Contents/Info.plist")
+if [ -e "$PROJECT_DIR/.git" ] && COUNT=$(git rev-list --count HEAD 2>/dev/null); then
+  BUILD_NUMBER=$((COUNT + 1))
+  if [ "$BUILD_NUMBER" -gt "$RELEASE_BUILD" ]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$APP_DIR/Contents/Info.plist"
+  fi
 fi
 
 codesign --force --sign - "$APP_DIR"

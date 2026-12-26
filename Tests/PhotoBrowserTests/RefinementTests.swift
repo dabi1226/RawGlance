@@ -147,6 +147,55 @@ final class RefinementTests: WallTestCase {
         XCTAssertNotNil(session.loadError); XCTAssertTrue(session.items.isEmpty)
     }
 
+    @MainActor
+    func testDetailFillsCanvasAndOnlyCompleteDoubleClickExits() throws {
+        let session = BrowserSession()
+        let detail = SinglePhotoViewController(session: session)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 920, height: 610),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.contentViewController = detail
+        // Installing an unsized controller can replace NSWindow's initial content size.
+        window.setContentSize(NSSize(width: 920, height: 610))
+        window.orderFront(nil)
+        detail.setThumbnailsAllowed(true)
+        defer { detail.setThumbnailsAllowed(false); window.orderOut(nil) }
+        session.load(library)
+        XCTAssertTrue(spin { !session.isLoading })
+        session.selectFirst()
+        let item = try XCTUnwrap(session.current)
+        detail.showSelection()
+        window.layoutIfNeeded()
+        let canvas = detail.canvas
+        XCTAssertTrue(spin { detail.isShowing(item) })
+        XCTAssertEqual(canvas.bounds.height, 610, accuracy: 0.5)
+        XCTAssertEqual(canvas.frame.minY, detail.view.bounds.minY, accuracy: 0.5)
+        XCTAssertEqual(canvas.frame.width, detail.view.bounds.width, accuracy: 0.5)
+        canvas.setZoom(2)
+        let snapshot = try XCTUnwrap(detail.transitionContent(for: item))
+        XCTAssertEqual(snapshot.frame, canvas.imageFrame)
+        XCTAssertTrue(snapshot.image === canvas.displayedImage)
+
+        var exits = 0
+        detail.onExitPreview = { exits += 1 }
+        func click(_ kind: NSEvent.EventType, count: Int) throws -> NSEvent {
+            let center = NSPoint(x: canvas.bounds.midX, y: canvas.bounds.midY)
+            return try XCTUnwrap(NSEvent.mouseEvent(with: kind,
+                location: canvas.convert(center, to: nil), modifierFlags: [], timestamp: 1,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: count, pressure: 1))
+        }
+        canvas.mouseUp(with: try click(.leftMouseUp, count: 2))
+        canvas.mouseDown(with: try click(.leftMouseDown, count: 1))
+        canvas.mouseUp(with: try click(.leftMouseUp, count: 1))
+        XCTAssertEqual(exits, 0, "进入大图的抬键和普通单击均不应返回")
+        canvas.mouseDown(with: try click(.leftMouseDown, count: 2))
+        canvas.mouseUp(with: try click(.leftMouseUp, count: 2))
+        XCTAssertEqual(exits, 1, "放大状态双击同样返回浏览层")
+        detail.handleSpace()
+        XCTAssertEqual(exits, 2, "静态大图空格直接返回")
+        session.step(1)
+        XCTAssertNil(detail.transitionContent(for: item), "换选择后不能再取前一张的转场图")
+    }
+
     func testResizeAndVideoKeepNormalizedObservationCenter() throws {
         let canvas = ImageCanvas(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
         let image = try PreviewDecoder.decode(url: library.appendingPathComponent("Photo1.jpg"), maxPixelSize: 512).image
@@ -205,10 +254,13 @@ final class RefinementTests: WallTestCase {
     func testContextMenusOfferTheDocumentedOperations() throws {
         let browser = BrowserController()
         browser.session.load(library); XCTAssertTrue(spin { !browser.session.isLoading })
-        let item = try XCTUnwrap(browser.session.current, "目录里应当有选中项")
+        browser.session.selectFirst()
+        let item = try XCTUnwrap(browser.session.current, "主动选中照片后应能打开文件菜单")
         let menu = MediaContextMenu.make(browser: browser, clickedItem: item)
         let titles = menu.items.map(\.title)
-        for expected in ["打开", "打开方式", "在大图中打开", "剪切", "拷贝", "重新命名…",
+        XCTAssertEqual(titles.filter { $0 == "打开" }.count, 1)
+        XCTAssertFalse(titles.contains("在大图中打开"), "应用内预览已由「打开」接管")
+        for expected in ["打开", "打开方式", "剪切", "拷贝", "重新命名…",
                          "移到废纸篓", "显示简介", "快速查看", "在访达中显示"] {
             XCTAssertTrue(titles.contains(expected), "选中项的菜单缺少「\(expected)」")
         }
@@ -280,6 +332,63 @@ final class RefinementTests: WallTestCase {
         return url
     }
 
+    @MainActor
+    func testVideoTransportResizesAndSeeksWhilePaused() throws {
+        let video = try makeVideo()
+        let session = BrowserSession()
+        let controller = SinglePhotoViewController(session: session)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 620),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.contentViewController = controller
+        window.orderFront(nil)
+        controller.setThumbnailsAllowed(true)
+        defer {
+            controller.setThumbnailsAllowed(false)
+            window.orderOut(nil)
+        }
+        session.load(root)
+        XCTAssertTrue(spin { !session.isLoading })
+        session.select(video)
+        controller.showSelection()
+        XCTAssertTrue(spin { controller.playerForTesting?.currentItem?.status == .readyToPlay })
+        let player = try XCTUnwrap(controller.playerForTesting)
+        let ui = controller.playbackControlsForTesting
+        XCTAssertFalse(ui.bar.isHidden)
+        XCTAssertEqual(ui.elapsed.stringValue, "0:00")
+        XCTAssertEqual(ui.total.stringValue, "0:02")
+        for width in [1100, 780, 430, 320, 1100, 1500] {
+            window.setContentSize(NSSize(width: width, height: 440))
+            window.layoutIfNeeded()
+            let bar = ui.bar.convert(ui.bar.bounds, to: controller.canvas)
+            let canvas = controller.canvas.bounds
+            let expected = min(860, canvas.width - 32, max(420, canvas.width * 0.72))
+            XCTAssertEqual(bar.width, expected, accuracy: 1)
+            XCTAssertEqual(bar.midX, canvas.midX, accuracy: 1)
+            XCTAssertEqual(bar.height, 48, accuracy: 1)
+            XCTAssertTrue(canvas.contains(bar))
+            XCTAssertGreaterThanOrEqual(ui.button.bounds.width, 40)
+            XCTAssertGreaterThanOrEqual(ui.button.bounds.height, 40)
+            XCTAssertGreaterThan(ui.slider.bounds.width, canvas.width > 1000 ? 550 : 96)
+            let frames = [ui.button, ui.elapsed, ui.slider, ui.total].map { $0.convert($0.bounds, to: ui.bar) }
+            for frame in frames { XCTAssertTrue(ui.bar.bounds.contains(frame)) }
+            for (left, right) in zip(frames, frames.dropFirst()) {
+                XCTAssertLessThanOrEqual(left.maxX, right.minX)
+            }
+        }
+        ui.slider.doubleValue = 1.15
+        XCTAssertTrue(ui.slider.sendAction(ui.slider.action, to: ui.slider.target))
+        XCTAssertEqual(ui.elapsed.stringValue, "0:01")
+        XCTAssertTrue(spin { abs(player.currentTime().seconds - 1.15) < 0.1 })
+        XCTAssertEqual(player.rate, 0)
+        ui.button.performClick(nil)
+        XCTAssertTrue(spin { player.rate > 0 })
+        ui.button.performClick(nil)
+        XCTAssertEqual(player.rate, 0)
+        session.setSelection([])
+        controller.showSelection()
+        XCTAssertTrue(ui.bar.isHidden)
+    }
+
     func testVideoStartsPausedAndPlaybackSeekingAndEndKeepTheView() throws {
         let url = try makeVideo()
         let session = BrowserSession()
@@ -288,7 +397,13 @@ final class RefinementTests: WallTestCase {
         controller.canvas.frame = CGRect(x: 0, y: 0, width: 800, height: 600)
         controller.setThumbnailsAllowed(true)
         session.load(root); XCTAssertTrue(spin { !session.isLoading }); session.select(url)
+        let video = try XCTUnwrap(session.current)
+        let poster = try PreviewDecoder.decode(url: library.appendingPathComponent("Photo1.jpg"), maxPixelSize: 320).image
+        controller.backdropProvider = { _, requested in requested == video ? poster : nil }
+        controller.onExitPreview = { XCTFail("视频的空格只控制播放，不能关闭详情") }
         controller.showSelection()
+        controller.handleSpace() // While the AVAsset is still loading.
+        XCTAssertTrue(try XCTUnwrap(controller.transitionContent(for: video)).image === poster)
         XCTAssertTrue(spin { controller.playerForTesting?.currentItem?.status == .readyToPlay })
         let player = try XCTUnwrap(controller.playerForTesting)
         XCTAssertEqual(player.rate, 0, "Opening a video must not autoplay")
@@ -306,7 +421,13 @@ final class RefinementTests: WallTestCase {
         _ = controller.togglePlayback()
         XCTAssertTrue(spin { player.rate > 0 && player.currentTime().seconds < 1 })
         XCTAssertEqual(controller.canvas.imageFrame, frame)
+        let transition = try XCTUnwrap(controller.transitionContent(for: video))
+        XCTAssertEqual(transition.frame, frame)
+        XCTAssertTrue(transition.image === poster)
         controller.setThumbnailsAllowed(false)
+        XCTAssertEqual(player.rate, 0)
+        XCTAssertNil(controller.playerForTesting)
+        XCTAssertNil(controller.canvas.displayedURL)
     }
 
     func testColdSelectionCannotShowPreviousFileUnderNewName() throws {
@@ -319,6 +440,7 @@ final class RefinementTests: WallTestCase {
         let controller = SinglePhotoViewController(session: session)
         _ = controller.view
         session.load(library); XCTAssertTrue(spin { !session.isLoading })
+        session.selectFirst()
         controller.showSelection()
         XCTAssertTrue(spin { controller.canvas.displayedImage != nil })
         session.select(broken)
@@ -849,7 +971,7 @@ final class RefinementTests: WallTestCase {
         XCTAssertNil(idxCache.cachedFolderSample(for: subFolder, directoryModified: 2005.0),
                      "父目录枚举发现子目录修改时间更新时必须作废旧拼贴样本")
 
-        // 3. 顶栏全控件统一液态玻璃（NSGlassEffectView + 交互响应），且排列比例采用 .tabs 液态滑块。
+        // 3. 导航和信息栏改用系统工具栏按钮，不再给图标套一层玻璃。排列比例保留单选滑块。
         let browser = BrowserController()
         let window = try XCTUnwrap(browser.window)
         browser.showWindow(nil)
@@ -858,24 +980,34 @@ final class RefinementTests: WallTestCase {
         window.layoutIfNeeded()
         let toolbar = try XCTUnwrap(browser.toolbarForTesting)
         for id: NSToolbarItem.Identifier in [.navigationBack, .navigationForward, .photoInfo] {
-            let item = try XCTUnwrap(toolbar.items.first { $0.itemIdentifier == id } as? GlassButtonToolbarItem)
-            XCTAssertTrue(item.glass.effectIsInteractive)
+            let item = try XCTUnwrap(toolbar.items.first { $0.itemIdentifier == id })
+            XCTAssertNotNil(item.image)
+            XCTAssertTrue(item.target === browser)
+            XCTAssertEqual(item.isNavigational, id != .photoInfo)
+            XCTAssertNil(item.view, "使用系统按钮，避免任何额外的玻璃外框")
+            let action = id == .photoInfo ? #selector(BrowserController.toggleInspector)
+                : (id == .navigationBack ? #selector(BrowserController.goBack) : #selector(BrowserController.goForward))
+            XCTAssertEqual(item.action, action)
         }
         let searchItem = try XCTUnwrap(toolbar.items.first { $0.itemIdentifier == .photoSearch } as? GlassSearchToolbarItem)
-        XCTAssertTrue(searchItem.glass.effectIsInteractive)
+        if #available(macOS 27.0, *) {
+            XCTAssertTrue((searchItem.glass as? NSGlassEffectView)?.effectIsInteractive == true)
+        } else if #available(macOS 26.0, *) {
+            XCTAssertTrue(searchItem.glass is NSGlassEffectView)
+        } else {
+            XCTAssertTrue(searchItem.glass is NSVisualEffectView)
+        }
         let styleItem = try XCTUnwrap(toolbar.items.first { $0.itemIdentifier == .gridStyle } as? GlassToolbarItem)
-        XCTAssertEqual(styleItem.control.role, .tabs)
+        if #available(macOS 27.0, *) { XCTAssertEqual(styleItem.control.role, .tabs) }
+        XCTAssertEqual(styleItem.control.trackingMode, .selectOne)
 
-        // 4. 设置偏好：外观主题（跟随系统/浅色/深色）、空格预览方式与关闭窗口行为持久化往返，以及实时切换日/夜间模式时侧栏与底栏背景色同步刷新。
+        // 4. 设置偏好：外观主题（跟随系统/浅色/深色）与关闭窗口行为持久化往返，以及实时切换日/夜间模式时侧栏与底栏背景色同步刷新。
         let origAppearance = UserDefaults.standard.string(forKey: AppPreferences.appearanceModeKey)
-        let origSpace = UserDefaults.standard.string(forKey: AppPreferences.spacebarModeKey)
         let origClose = UserDefaults.standard.string(forKey: AppPreferences.closeBehaviorKey)
         defer {
             if let origAppearance { UserDefaults.standard.set(origAppearance, forKey: AppPreferences.appearanceModeKey) }
             else { UserDefaults.standard.removeObject(forKey: AppPreferences.appearanceModeKey) }
             AppPreferences.applyAppearance()
-            if let origSpace { UserDefaults.standard.set(origSpace, forKey: AppPreferences.spacebarModeKey) }
-            else { UserDefaults.standard.removeObject(forKey: AppPreferences.spacebarModeKey) }
             if let origClose { UserDefaults.standard.set(origClose, forKey: AppPreferences.closeBehaviorKey) }
             else { UserDefaults.standard.removeObject(forKey: AppPreferences.closeBehaviorKey) }
         }
@@ -901,13 +1033,9 @@ final class RefinementTests: WallTestCase {
         settingsModel.applyAppearanceMode(.system)
         XCTAssertEqual(AppPreferences.appearanceMode, .system)
 
-        settingsModel.applySpacebarMode(.quickLook)
         settingsModel.applyCloseBehavior(.quitApp)
-        XCTAssertEqual(AppPreferences.spacebarPreviewMode, .quickLook)
         XCTAssertEqual(AppPreferences.closeWindowBehavior, .quitApp)
-        settingsModel.applySpacebarMode(.gallery)
         settingsModel.applyCloseBehavior(.keepRunning)
-        XCTAssertEqual(AppPreferences.spacebarPreviewMode, .gallery)
         XCTAssertEqual(AppPreferences.closeWindowBehavior, .keepRunning)
 
         // 5. 相机 DCF 4:3 (160×120) 上下纯黑边 + 超长 APP2 挤出 SOF0 后的竖拍方向修正，以及照片墙不闪低清 JPEG 过渡态。

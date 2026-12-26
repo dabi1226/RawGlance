@@ -19,11 +19,15 @@ public struct ThumbnailResult {
     public let bytesRead: Int
     public let sourceDimensions: (width: Int, height: Int)?
 
-    public init(image: CGImage, source: ThumbnailSource, bytesRead: Int, sourceDimensions: (width: Int, height: Int)? = nil) {
+    public let metadata: PhotoMetadata?
+
+    public init(image: CGImage, source: ThumbnailSource, bytesRead: Int,
+                sourceDimensions: (width: Int, height: Int)? = nil, metadata: PhotoMetadata? = nil) {
         self.image = image
         self.source = source
         self.bytesRead = bytesRead
         self.sourceDimensions = sourceDimensions
+        self.metadata = metadata
     }
 }
 
@@ -36,12 +40,12 @@ public struct ThumbnailResult {
 /// The two sizes a picture is kept at, on disk and in memory.
 ///
 /// Everything in the app asks for one of these two, never for an arbitrary number: a wall tile
-/// downsamples the large one, a list row or a filmstrip cell downsamples the small one, and the
+/// downsamples the large one, a list row downsamples the small one, and the
 /// single-photo view reads the original instead. Two fixed sizes mean one decode per file version
 /// per size — the earlier behaviour, where every view and every density step asked for its own
 /// pixel count, stored and decoded the same picture many times over.
 public enum ThumbnailTier: String, CaseIterable, Sendable {
-    /// Table rows and the filmstrip. 512 is what makes a 512-point-wide row sharp on a 1× display
+    /// Table rows and small folder previews. 512 is what makes a 512-point-wide row sharp on a 1× display
     /// and still sharp in a 256-point cell on a 2× one.
     case small
     /// The thumbnail wall, at every density: the smallest tile is 88 points, so 512 pixels would
@@ -78,12 +82,15 @@ public enum ThumbnailDecoder {
     /// Read budget for those formats. Sized so that a whole AVIF, which is what makes the read
     /// useful, usually fits: measured on a Lightroom-exported library, 287 KB to 7 MB.
     public static let wholeFileBudget = 4 * 1024 * 1024
+    /// Limit compressed input per worker independently of the decoded-image cache.
+    /// Larger files remain readable through a file-backed ImageIO source.
+    static let maximumBufferedSourceBytes = 32 * 1024 * 1024
 
     /// The budget this file deserves: JPEGs are answered from a small header, AVIF and HEIC are
     /// not answered from a header at all.
     @inline(__always)
     static func effectiveBudget(for url: URL, requested: Int) -> Int {
-        let budget = max(64 * 1024, requested)
+        let budget = min(maximumBufferedSourceBytes, max(64 * 1024, requested))
         let ext = url.pathExtension.lowercased()
         guard indexAtEndExtensions.contains(ext) || rawExtensions.contains(ext) else { return budget }
         return max(budget, wholeFileBudget)
@@ -94,9 +101,8 @@ public enum ThumbnailDecoder {
     /// Reads once in the common case. This used to read the header, decide the embedded thumbnail
     /// was too small, read a bigger window, decide again, and then read the whole file — three
     /// passes over a 13 MB camera JPEG, measured at 23 MB of traffic for a single thumbnail. The
-    /// rule now is to work from whatever the first read turns out to be: a head that is already
-    /// the whole small file is downsampled, and a head that is only a slice of a large file means
-    /// the file is needed anyway, so it is read exactly once.
+    /// normal path reuses the first read and appends missing bytes in place. Very large
+    /// sources use ImageIO's file access instead of accumulating the entire payload.
     ///
     /// - Parameter satisfies: the edge the caller is going to draw at. The file's own thumbnail is
     ///   only accepted when it reaches this, because a 160×120 thumbnail in a 480-pixel tile is a
@@ -132,16 +138,17 @@ public enum ThumbnailDecoder {
                 guard shouldContinue() else { throw CancellationError() }
                 if let oriented = imageIOOrientationAdjusted(url: url, image: nil, edge: edge) {
                     let size = knownFileSize.map(Int.init) ?? fullSize(of: url)
+                    let info = imageInfo(for: url)
                     return ThumbnailResult(image: oriented, source: .full,
                                            bytesRead: size == Int.max ? 0 : size,
-                                           sourceDimensions: pixelDimensions(of: url))
+                                           sourceDimensions: info.dimensions, metadata: info.metadata)
                 }
-                throw failure("无法完整解码 \(fileName)")
+                throw failure(L("无法完整解码 %@", fileName))
             }
 
             let fd = open(url.path, O_RDONLY)
             guard fd >= 0 else {
-                throw failure("无法读取图片（文件可能已移动或网络已断开）")
+                throw failure(L("无法读取图片（文件可能已移动或网络已断开）"))
             }
             defer { close(fd) }
 
@@ -157,38 +164,48 @@ public enum ThumbnailDecoder {
 
             let budget = ThumbnailDecoder.effectiveBudget(for: url, requested: readBudget)
             let initialLimit = fileSize != Int.max ? min(budget, fileSize) : budget
-            let head = try readChunked(fd: fd, offset: 0, limit: max(1, initialLimit), shouldContinue: shouldContinue)
-            guard !head.isEmpty else {
-                throw failure("无法读取图片（文件可能已移动或网络已断开）")
+            var data = try readChunked(fd: fd, offset: 0, limit: max(1, initialLimit), shouldContinue: shouldContinue)
+            guard !data.isEmpty else {
+                throw failure(L("无法读取图片（文件可能已移动或网络已断开）"))
             }
 
-            let headIsComplete = fileSize != Int.max && head.count >= fileSize
-            if let result = from(buffer: head, url: url, edge: edge, satisfies: floor,
+            let headIsComplete = fileSize != Int.max && data.count >= fileSize
+            if let result = from(buffer: data, url: url, edge: edge, satisfies: floor,
                                  isComplete: headIsComplete) {
                 return result
             }
             guard !headIsComplete else {
-                throw failure("无法完整解码 \(fileName)")
+                throw failure(L("无法完整解码 %@", fileName))
             }
 
-            // Continue reading from `head.count` to EOF in 256 KiB cancellable chunks on the same fd,
-            // never re-downloading the header or blocking un-cancellably on a multi-megabyte SMB read.
-            var whole = head
-            if fileSize != Int.max, fileSize > head.count {
-                whole.reserveCapacity(fileSize)
-                let tail = try readChunked(fd: fd, offset: head.count, limit: fileSize - head.count,
-                                           shouldContinue: shouldContinue)
-                whole.append(tail)
-            } else {
-                let tail = try readChunked(fd: fd, offset: head.count, limit: 64 * 1024 * 1024,
-                                           shouldContinue: shouldContinue)
-                whole.append(tail)
-            }
             guard shouldContinue() else { throw CancellationError() }
-            if let result = downscaleComplete(whole, edge: edge) {
+            if fileSize > maximumBufferedSourceBytes {
+                // A directory listing can be stale or omit the length. Never use it to
+                // size an unbounded allocation, even if the header has no embedded image.
+                let options = [kCGImageSourceShouldCache: false] as CFDictionary
+                guard let source = CGImageSourceCreateWithURL(url as CFURL, options) else {
+                    throw failure(L("无法完整解码 %@", fileName))
+                }
+                guard shouldContinue() else { throw CancellationError() }
+                // ImageIO does not expose actual bytes consumed. Use the current file
+                // length as an estimate, as for the URL-based RAW fallback.
+                let estimate = fstat(fd, &statBuf) == 0 ? max(data.count, Int(statBuf.st_size)) : data.count
+                let result = downscaleComplete(source, edge: edge, jpeg: isJPEG(data), bytesRead: estimate)
+                guard shouldContinue() else { throw CancellationError() }
+                guard let result else { throw failure(L("无法完整解码 %@", fileName)) }
                 return result
             }
-            throw failure("无法完整解码 \(fileName)")
+
+            // Continue on the same descriptor without holding a second copy of the tail.
+            let offset = data.count
+            data.reserveCapacity(fileSize)
+            try appendChunks(to: &data, fd: fd, offset: offset, limit: fileSize - offset,
+                             chunkSize: 256 * 1024, shouldContinue: shouldContinue)
+            guard shouldContinue() else { throw CancellationError() }
+            if let result = downscaleComplete(data, edge: edge) {
+                return result
+            }
+            throw failure(L("无法完整解码 %@", fileName))
         }
     }
 
@@ -200,6 +217,13 @@ public enum ThumbnailDecoder {
         guard limit > 0 else { return Data() }
         var data = Data()
         data.reserveCapacity(min(limit, 1024 * 1024))
+        try appendChunks(to: &data, fd: fd, offset: offset, limit: limit,
+                         chunkSize: chunkSize, shouldContinue: shouldContinue)
+        return data
+    }
+
+    private static func appendChunks(to data: inout Data, fd: Int32, offset: Int, limit: Int,
+                                     chunkSize: Int, shouldContinue: () -> Bool) throws {
         var temp = [UInt8](repeating: 0, count: min(chunkSize, limit))
         var cursor = offset
         var remaining = limit
@@ -215,7 +239,6 @@ public enum ThumbnailDecoder {
             remaining -= got
             if got < ask { break }
         }
-        return data
     }
 
     /// What a buffer can answer for, in the order the answers get cheaper to trust.
@@ -235,8 +258,8 @@ public enum ThumbnailDecoder {
                 if let image = imageIOOrientationAdjusted(url: url, image: nil, edge: edge) {
                     return ThumbnailResult(image: image, source: .full, bytesRead: fullSize(of: url))
                 }
-            } else if let embedded = embeddedThumbnail(in: buffer, edge: edge, usableAs: drawnEdge) {
-                return ThumbnailResult(image: embedded, source: .embedded, bytesRead: buffer.count)
+            } else if let embedded = embeddedResult(in: buffer, edge: edge, usableAs: drawnEdge) {
+                return embedded
             }
         }
         return isComplete ? downscaleComplete(buffer, edge: edge) : nil
@@ -298,7 +321,7 @@ public enum ThumbnailDecoder {
                                                    minimumEdge: max(96, minimumEdge),
                                                    shouldContinue: shouldContinue)
         }
-        let budget = max(64 * 1024, readBudget)
+        let budget = min(maximumBufferedSourceBytes, max(64 * 1024, readBudget))
         let fd = open(url.path, O_RDONLY)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
@@ -318,10 +341,10 @@ public enum ThumbnailDecoder {
            let whole = downscaleComplete(head, edge: edge) {
             return whole
         }
-        guard let embedded = embeddedThumbnail(in: head, edge: edge, usableAs: 0) else { return nil }
+        guard let embedded = embeddedResult(in: head, edge: edge, usableAs: 0) else { return nil }
         let floor = minimumEdge > 0 ? minimumEdge : max(96, edge / max(1, covering))
-        guard min(embedded.width, embedded.height) >= floor, isUsable(embedded) else { return nil }
-        return ThumbnailResult(image: embedded, source: .embedded, bytesRead: head.count)
+        guard min(embedded.image.width, embedded.image.height) >= floor, isUsable(embedded.image) else { return nil }
+        return embedded
     }
 
     /// Finds a JPEG preview sitting inside a raw file and decodes it from the bytes at hand.
@@ -415,6 +438,10 @@ public enum ThumbnailDecoder {
     ///     header-only and therefore "complete", this is an exact measurement of the thumbnail the
     ///     file really carries, not of what ImageIO could have synthesized from the image.
     public static func embeddedThumbnail(in data: Data, edge: Int, usableAs required: Int = 0) -> CGImage? {
+        embeddedResult(in: data, edge: edge, usableAs: required)?.image
+    }
+
+    private static func embeddedResult(in data: Data, edge: Int, usableAs required: Int) -> ThumbnailResult? {
         guard !data.isEmpty else { return nil }
         let isJPEGBuffer = isJPEG(data)
         let bytes = isJPEGBuffer ? jpegMetadata(data) : data
@@ -435,8 +462,8 @@ public enum ThumbnailDecoder {
 
         // 2. 真实相机 JPEG（如索尼/理光）的 APP1+APP2 头部常超过 64 KiB，`jpegMetadata` 在 SOF0 之前截断时
         //    ImageIO 读不出主图 IFD0 的 Orientation（返回 nil），导致竖拍内嵌缩略图横躺。此时直接从 APP1 TIFF IFD0 补齐方向。
-        if isJPEGBuffer, !imageIOHadOrientation,
-           let exifOrientation = jpegExifOrientation(in: bytes),
+        let fallback = isJPEGBuffer && !imageIOHadOrientation ? jpegExif(in: bytes) : nil
+        if let exifOrientation = fallback?.tags[0x0112]?.first.map(Int.init),
            (2...8).contains(exifOrientation) {
             let needsAxisSwap = (5...8).contains(exifOrientation)
             if !needsAxisSwap || image.width >= image.height,
@@ -445,16 +472,16 @@ public enum ThumbnailDecoder {
             }
         }
 
-        guard required > 0 else { return image }
-        // Within one rounding step of the request is enough: ImageIO answers a request for 480
-        // with the exact size when the image has it, and with something smaller when it does not.
-        guard min(image.width, image.height) >= Int(Double(required) * 0.9) else { return nil }
-        return image
+        guard required <= 0 || min(image.width, image.height) >= Int(Double(required) * 0.9) else { return nil }
+        let summary = PhotoMetadata(properties: props ?? [:])
+        return ThumbnailResult(image: image, source: .embedded, bytesRead: data.count,
+                               sourceDimensions: props.flatMap(dimensions),
+                               metadata: fallback?.metadata.merging(summary) ?? summary)
     }
 
     /// 从 JPEG 头部的 `APP1 (Exif\0\0)` 段直接解析 TIFF `IFD0` 的 `Orientation (0x0112)` 标签。
-    private static func jpegExifOrientation(in data: Data) -> Int? {
-        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Int? in
+    private static func jpegExif(in data: Data) -> RawPreviewExtractor.IFDRecord? {
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> RawPreviewExtractor.IFDRecord? in
             guard let bytes = raw.bindMemory(to: UInt8.self).baseAddress else { return nil }
             let count = raw.count
             guard count > 16, bytes[0] == 0xFF, bytes[1] == 0xD8 else { return nil }
@@ -481,10 +508,9 @@ public enum ThumbnailDecoder {
                     let tiffStart = data.startIndex + payloadStart + 6
                     let tiffEnd = data.startIndex + payloadStart + payloadLen
                     let tiffSlice = data.subdata(in: tiffStart..<tiffEnd)
-                    if let ifd0 = RawPreviewExtractor.parseStandaloneTIFF(tiffSlice, requireAuthenticRoot: false),
-                       let orient = ifd0.tags[0x0112]?.first,
-                       (1...8).contains(Int(orient)) {
-                        return Int(orient)
+                    if let ifd0 = RawPreviewExtractor.parseStandaloneTIFF(tiffSlice, requireAuthenticRoot: false,
+                                                                         includeExif: true) {
+                        return ifd0
                     }
                 }
                 offset += segLen
@@ -630,22 +656,30 @@ public enum ThumbnailDecoder {
     /// end of the file — measured on a Lightroom AVIF, 256 KiB of header reports nothing while
     /// opening the file reports 7008×4672 in 5 ms.
     public static func pixelDimensions(of url: URL) -> (width: Int, height: Int)? {
-        let options = [kCGImageSourceShouldCache: false] as CFDictionary
-        if let source = CGImageSourceCreateWithURL(url as CFURL, options),
-           let dimensions = dimensions(of: source) {
-            return dimensions
-        }
-        // A file ImageIO will not open by URL is still worth a bounded attempt.
-        let incremental = CGImageSourceCreateIncremental(options)
-        guard let head = readHead(url: url, limit: 256 * 1024) else { return nil }
-        CGImageSourceUpdateData(incremental, head as CFData, false)
-        return dimensions(of: incremental)
+        imageInfo(for: url).dimensions
     }
 
-    private static func dimensions(of source: CGImageSource) -> (width: Int, height: Int)? {
-        guard CGImageSourceGetCount(source) > 0,
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+    /// 仅在原本就需要通过 URL 读取尺寸时调用，摘要缺失本身不触发读盘。
+    static func imageInfo(for url: URL) -> (dimensions: (width: Int, height: Int)?, metadata: PhotoMetadata?) {
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        if let source = CGImageSourceCreateWithURL(url as CFURL, options),
+           let props = properties(of: source), let dimensions = dimensions(props) {
+            return (dimensions, PhotoMetadata(properties: props))
+        }
+        let incremental = CGImageSourceCreateIncremental(options)
+        guard let head = readHead(url: url, limit: 256 * 1024) else { return (nil, nil) }
+        CGImageSourceUpdateData(incremental, head as CFData, false)
+        guard let props = properties(of: incremental) else { return (nil, nil) }
+        return (dimensions(props), PhotoMetadata(properties: props))
+    }
+
+    private static func properties(of source: CGImageSource) -> [CFString: Any]? {
+        guard CGImageSourceGetCount(source) > 0 else { return nil }
+        return CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+    }
+
+    private static func dimensions(_ properties: [CFString: Any]) -> (width: Int, height: Int)? {
+        guard let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
               let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
               width > 0, height > 0 else { return nil }
         // An EXIF orientation of 5–8 swaps the axes.
@@ -655,11 +689,17 @@ public enum ThumbnailDecoder {
 
     private static func downscaleComplete(_ data: Data, edge: Int) -> ThumbnailResult? {
         guard let source = CGImageSourceCreateWithData(data as CFData,
-                                                       [kCGImageSourceShouldCache: false] as CFDictionary),
-              !isJPEG(data) || CGImageSourceGetStatus(source) == .statusComplete,
+                                                       [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
+        return downscaleComplete(source, edge: edge, jpeg: isJPEG(data), bytesRead: data.count)
+    }
+
+    private static func downscaleComplete(_ source: CGImageSource, edge: Int,
+                                          jpeg: Bool, bytesRead: Int) -> ThumbnailResult? {
+        guard !jpeg || CGImageSourceGetStatus(source) == .statusComplete,
               let decoded = downscale(source: source, edge: edge) else { return nil }
-        return ThumbnailResult(image: decoded, source: .full, bytesRead: data.count,
-                               sourceDimensions: dimensions(of: source))
+        let props = properties(of: source) ?? [:]
+        return ThumbnailResult(image: decoded, source: .full, bytesRead: bytesRead,
+                               sourceDimensions: dimensions(props), metadata: PhotoMetadata(properties: props))
     }
 
     /// Rejects a thumbnail whose pixels are mostly missing.
@@ -789,6 +829,7 @@ enum RawPreviewExtractor {
         var tags: [UInt16: [UInt32]] = [:]
         var nextIFD: Int = 0
         var authenticHits: Int = 0
+        var metadata = PhotoMetadata()
     }
 
     private struct BMFFBox {
@@ -886,6 +927,7 @@ enum RawPreviewExtractor {
         ) else { return nil }
 
         var allIFDs: [IFDRecord] = [rootIFD]
+        var metadata = rootIFD.metadata
         if let subOffsets = rootIFD.tags[0x014A] {
             for sub in subOffsets.prefix(8) where Int(sub) >= 8 && Int(sub) < fileSize {
                 if let parsed = try parseIFDBlock(
@@ -902,6 +944,7 @@ enum RawPreviewExtractor {
                 isRoot: false, readBytes: readBytes
             ) {
                 allIFDs.append(parsed)
+                metadata = metadata.merging(parsed.metadata)
             }
         }
         var nextIFDOffset = rootIFD.nextIFD
@@ -972,6 +1015,7 @@ enum RawPreviewExtractor {
             orientation: orientation,
             sensorWidth: sensorWidth,
             sensorHeight: sensorHeight,
+            metadata: metadata,
             readBytes: readBytes,
             currentBytesRead: { bytesRead },
             shouldContinue: shouldContinue
@@ -1075,7 +1119,8 @@ enum RawPreviewExtractor {
                        headerLength: headerLen, type: type, uuid: uuid)
     }
 
-    static func parseStandaloneTIFF(_ tiffData: Data, requireAuthenticRoot: Bool) -> IFDRecord? {
+    static func parseStandaloneTIFF(_ tiffData: Data, requireAuthenticRoot: Bool,
+                                    includeExif: Bool = false) -> IFDRecord? {
         guard tiffData.count >= 16 else { return nil }
         let b0 = tiffData[tiffData.startIndex]
         let b1 = tiffData[tiffData.startIndex + 1]
@@ -1088,14 +1133,19 @@ enum RawPreviewExtractor {
         let ifdOffset = Int(tiffU32(tiffData, 4, littleEndian: littleEndian))
         guard ifdOffset >= 8, ifdOffset + 14 <= tiffData.count else { return nil }
 
-        return try? parseIFDBlock(
-            at: ifdOffset, limitSize: tiffData.count, littleEndian: littleEndian,
-            isRoot: requireAuthenticRoot
-        ) { offset, length in
+        func read(_ offset: Int, _ length: Int) -> Data? {
             guard offset >= 0, length > 0, offset + length <= tiffData.count else { return nil }
             let base = tiffData.startIndex + offset
             return tiffData.subdata(in: base..<(base + length))
         }
+        guard var record = try? parseIFDBlock(at: ifdOffset, limitSize: tiffData.count, littleEndian: littleEndian,
+                                              isRoot: requireAuthenticRoot, readBytes: read) else { return nil }
+        if includeExif, let offset = record.tags[0x8769]?.first,
+           let exif = try? parseIFDBlock(at: Int(offset), limitSize: tiffData.count, littleEndian: littleEndian,
+                                         isRoot: false, readBytes: read) {
+            record.metadata = record.metadata.merging(exif.metadata)
+        }
+        return record
     }
 
     /// Extracts Canon `.CR3` embedded JPEG previews (`PRVW` in top-level `uuid(eaf42b5e…)` or
@@ -1373,6 +1423,7 @@ enum RawPreviewExtractor {
             orientation: orientation,
             sensorWidth: sensorWidth,
             sensorHeight: sensorHeight,
+            metadata: cmt2IFD.map { rootIFD.metadata.merging($0.metadata) } ?? rootIFD.metadata,
             readBytes: readSlice,
             currentBytesRead: { bytesRead },
             shouldContinue: shouldContinue
@@ -1422,6 +1473,14 @@ enum RawPreviewExtractor {
                 valueData = try readBytes(valueOffset, byteLen)
             }
             guard let valueData else { continue }
+            // 复用已读的 ASCII 字节，保持既有条目数、长度和跨窗读取上限。
+            if type == 2, tag == 0x0110 || tag == 0xA434 || tag == 0x9003 {
+                let text = String(data: valueData.prefix { $0 != 0 }, encoding: .ascii)
+                record.metadata = record.metadata.merging(PhotoMetadata(
+                    camera: tag == 0x0110 ? text : nil, lens: tag == 0xA434 ? text : nil,
+                    date: tag == 0x9003 ? text : nil))
+                continue
+            }
             var numbers: [UInt32] = []
             if type == 3 {
                 for k in 0..<itemCount where k * 2 + 2 <= valueData.count {
@@ -1444,6 +1503,7 @@ enum RawPreviewExtractor {
 
     private static func decodeViablePreview(slices: [JPEGSlice], maxPixelSize: Int, minimumEdge: Int,
                                             orientation: Int, sensorWidth: Int, sensorHeight: Int,
+                                            metadata: PhotoMetadata,
                                             readBytes: (Int, Int) throws -> Data?,
                                             currentBytesRead: () -> Int,
                                             shouldContinue: () -> Bool) throws -> ThumbnailResult? {
@@ -1464,7 +1524,8 @@ enum RawPreviewExtractor {
 
         for candidate in viable {
             guard shouldContinue() else { throw CancellationError() }
-            guard let jpegData = try readBytes(candidate.offset, candidate.length),
+            guard candidate.length <= ThumbnailDecoder.maximumBufferedSourceBytes,
+                  let jpegData = try readBytes(candidate.offset, candidate.length),
                   let source = CGImageSourceCreateWithData(jpegData as CFData,
                                                            [kCGImageSourceShouldCache: false] as CFDictionary),
                   CGImageSourceGetCount(source) > 0,
@@ -1504,7 +1565,7 @@ enum RawPreviewExtractor {
                 orientedSourceDims = (finalImage.width, finalImage.height)
             }
             return ThumbnailResult(image: finalImage, source: .full, bytesRead: currentBytesRead(),
-                                   sourceDimensions: orientedSourceDims)
+                                   sourceDimensions: orientedSourceDims, metadata: metadata)
         }
         return nil
     }
@@ -1518,7 +1579,8 @@ enum RawPreviewExtractor {
         }
         let offset = be32(84)
         let length = be32(88)
-        guard offset >= 92, length > 2048, offset + length <= fileSize else { return nil }
+        guard offset >= 92, length > 2048, length <= ThumbnailDecoder.maximumBufferedSourceBytes,
+              offset + length <= fileSize else { return nil }
         var totalRead = initialBytesRead
         let jpegData: Data
         if offset + length <= head.count {
@@ -1539,8 +1601,10 @@ enum RawPreviewExtractor {
                   kCGImageSourceShouldCacheImmediately: true
               ] as CFDictionary),
               min(image.width, image.height) >= max(minimumEdge, 320) else { return nil }
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
         return ThumbnailResult(image: image, source: .full, bytesRead: totalRead,
-                               sourceDimensions: (image.width, image.height))
+                               sourceDimensions: (image.width, image.height),
+                               metadata: PhotoMetadata(properties: properties ?? [:]))
     }
 
     /// Scans an in-memory buffer for complete baseline/progressive JPEGs (`SOF0/SOF1/SOF2`),

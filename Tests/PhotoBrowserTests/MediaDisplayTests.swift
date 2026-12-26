@@ -28,12 +28,59 @@ final class MediaDisplayTests: WallTestCase {
             RunLoop.main.run(until: Date().addingTimeInterval(0.04))
             let row = try XCTUnwrap(table.rowView(atRow: index, makeIfNecessary: true))
             XCTAssertTrue(row.isSelected)
-            XCTAssertEqual(row.interiorBackgroundStyle, .normal,
-                           "选中行不能把模板文件夹自动变为白色")
             let cell = try XCTUnwrap(table.view(atColumn: 0, row: index, makeIfNecessary: true) as? NSTableCellView)
             let icon = try XCTUnwrap(cell.subviews.compactMap { $0 as? NSImageView }.first)
             XCTAssertNotNil(icon.image)
             XCTAssertNil(icon.layer?.backgroundColor, "图标下面不能再铺一张白色卡片")
+            // Exercise both AppKit states even when the test runner isn't the active app.
+            for emphasized in [true, false] {
+                row.isEmphasized = emphasized
+                XCTAssertEqual(row.isEmphasized, emphasized)
+                XCTAssertEqual(row.interiorBackgroundStyle, emphasized ? .emphasized : .normal)
+                XCTAssertEqual(cell.textField?.textColor, emphasized ? .alternateSelectedControlTextColor : .labelColor)
+                XCTAssertEqual(icon.contentTintColor, emphasized ? .alternateSelectedControlTextColor : .controlAccentColor)
+            }
+        }
+    }
+
+    @MainActor
+    func testGridSelectionTracksFocusWithoutChangingPhotoGeometry() throws {
+        let browser = BrowserController()
+        let window = try XCTUnwrap(browser.window)
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+        browser.open(library)
+        let grid = browser.gridController
+        XCTAssertTrue(spin { !browser.scanning && !browser.session.items.isEmpty })
+        let index = try XCTUnwrap(browser.session.items.firstIndex(where: \.isPhoto))
+        browser.session.select(index: index)
+        XCTAssertTrue(window.makeFirstResponder(grid.collection))
+        XCTAssertTrue(spin { grid.thumbnail(at: index) != nil })
+        window.layoutIfNeeded()
+        let path = IndexPath(item: index, section: 0)
+        let cell = try XCTUnwrap(grid.collection.item(at: path) as? MediaGridItem)
+        let frame = cell.photoFrameInCollection
+        let offset = grid.collection.visibleRect.origin
+        XCTAssertTrue(cell.isSelected)
+        XCTAssertEqual(cell.selectionBorderWidthForTesting, 3)
+        if window.isKeyWindow {
+            cell.view.effectiveAppearance.performAsCurrentDrawingAppearance {
+                XCTAssertEqual(cell.selectionBorderColorForTesting, NSColor.selectedContentBackgroundColor.cgColor)
+                XCTAssertEqual(cell.fileCaptionColorForTesting, NSColor.controlAccentColor.cgColor)
+            }
+        }
+        XCTAssertTrue(window.makeFirstResponder(nil))
+        cell.view.effectiveAppearance.performAsCurrentDrawingAppearance {
+            XCTAssertEqual(cell.selectionBorderColorForTesting, NSColor.unemphasizedSelectedContentBackgroundColor.cgColor)
+            XCTAssertEqual(cell.fileCaptionColorForTesting, NSColor.labelColor.cgColor)
+        }
+        XCTAssertEqual(cell.photoFrameInCollection, frame)
+        XCTAssertEqual(grid.collection.visibleRect.origin, offset)
+        XCTAssertEqual(browser.session.selection, IndexSet(integer: index))
+        browser.session.clearSelection()
+        XCTAssertEqual(cell.selectionBorderWidthForTesting, 0)
+        cell.view.effectiveAppearance.performAsCurrentDrawingAppearance {
+            XCTAssertEqual(cell.fileCaptionColorForTesting, NSColor.secondaryLabelColor.cgColor)
         }
     }
 
@@ -75,6 +122,7 @@ final class MediaDisplayTests: WallTestCase {
         XCTAssertEqual(MediaIcon.badgeText(for: script), "PY", "没有画面可画的格子必须说出它是什么")
         XCTAssertNotNil(MediaIcon.documentIcon(for: script), "其他类型用系统图标，不用一个通用照片符号")
         XCTAssertTrue(MediaIcon.prefersDocumentIcon(for: script))
+        XCTAssertTrue(MediaIcon.toolTip(for: script).contains("默认应用"))
 
         let noExtension = MediaItem(url: URL(fileURLWithPath: "/tmp/网络"), name: "网络", kind: .other,
                                     isDirectory: false, size: 1, modified: Date(), created: Date(), fileID: 0)
@@ -84,7 +132,10 @@ final class MediaDisplayTests: WallTestCase {
                               isDirectory: false, size: 1, modified: Date(), created: Date(), fileID: 0)
         XCTAssertNil(MediaIcon.badgeText(for: photo), "照片画它自己，不挂标签")
         XCTAssertNil(MediaIcon.documentIcon(for: photo))
-        XCTAssertTrue(MediaIcon.toolTip(for: photo).contains("默认应用"), "双击文件遵循访达语义交给默认应用")
+        XCTAssertEqual(MediaIcon.toolTip(for: photo), photo.name, "应用内打开照片时不提示外部应用")
+        let folder = MediaItem(url: URL(fileURLWithPath: "/tmp/shoot", isDirectory: true), name: "shoot",
+                               kind: .other, isDirectory: true, size: 0, modified: Date(), created: Date(), fileID: 0)
+        XCTAssertTrue(MediaIcon.toolTip(for: folder).contains("打开文件夹"))
 
         let foreignVideo = MediaItem(url: URL(fileURLWithPath: "/tmp/a.mkv"), name: "a.mkv", kind: .video,
                                      isDirectory: false, size: 1, modified: Date(), created: Date(), fileID: 0)
@@ -94,9 +145,31 @@ final class MediaDisplayTests: WallTestCase {
         let playableVideo = MediaItem(url: URL(fileURLWithPath: "/tmp/a.mp4"), name: "a.mp4", kind: .video,
                                       isDirectory: false, size: 1, modified: Date(), created: Date(), fileID: 0)
         XCTAssertNil(MediaIcon.badgeText(for: playableVideo), "能播的视频画画面和时长")
+        XCTAssertEqual(MediaIcon.toolTip(for: playableVideo), playableVideo.name)
     }
 
     // MARK: - Video posters
+
+    @MainActor
+    func testActivatingNativeVideoStaysInBrowserAndReturnsToList() throws {
+        let directory = root.appendingPathComponent("Clips", isDirectory: true)
+        let url = try makeVideo(in: directory, named: "Clip.mp4", seconds: 2)
+        let browser = BrowserController()
+        browser.showWindow(nil)
+        defer { browser.window?.orderOut(nil) }
+        browser.switchMode(.list)
+        browser.open(directory)
+        XCTAssertTrue(spin { !browser.scanning && browser.session.items.count == 1 })
+        browser.listController.openItem(at: 0)
+        XCTAssertTrue(browser.singleControllerIsVisible)
+        XCTAssertTrue(spin {
+            browser.canvas.displayedURL == url &&
+                browser.singleControllerForTesting.playerForTesting?.currentItem?.status == .readyToPlay
+        })
+        browser.goBack()
+        XCTAssertTrue(browser.listControllerIsVisible)
+        XCTAssertEqual(browser.session.currentURL, url)
+    }
 
     func testVideoPosterAndDurationComeFromTheFile() throws {
         let url = try makeVideo(named: "poster.mp4", seconds: 2)

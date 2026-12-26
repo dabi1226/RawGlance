@@ -1,22 +1,101 @@
 import AppKit
 import PhotoBrowserCore
 
-/// The EXIFTool panel: every tag the tool reports, grouped and translated, plus the literal
-/// `exiftool -G -s` dump for anyone who wants the raw truth.
-///
-/// Extraction always happens on a worker queue (`MetadataStore`), results come back on the
-/// main queue, and a late answer for a photo the user already left is dropped.
-///
-/// Layout notes, because this panel is the narrowest surface in the window:
-/// * its content starts below the titlebar/toolbar (`safeAreaLayoutGuide`), so the transparent
-///   toolbar never covers the file's name — the sidebar gets that inset from AppKit, a custom
-///   view has to ask for it;
-/// * one row is one fact: the Chinese label and the raw exiftool name on the left, the value in
-///   its own right-aligned column that can never collide with the label, however long either is;
-/// * row heights are measured from the value's wrapped text instead of guessed, so a long path
-///   wraps into a taller row instead of being clipped or pushing its neighbours around.
-/// GPU 直出的预览画布：直接把 `CGImage` 交给 `CALayer.contents` 由 WindowServer 硬件缩放，
-/// 避免 `NSImageView` 在 `CA::Transaction::commit` 时走 CPU `vImage` 16 位浮点色彩转换。
+/// 展开状态跟随面板。搜索时临时显示命中的详情，清空后恢复用户展开的项目。
+struct InspectorDisclosure {
+    enum Row {
+        case section(title: String, symbol: String)
+        case group(title: String, expanded: Bool)
+        case exposure(String)
+        case row(MetadataRow)
+    }
+
+    private(set) var expanded: Set<String> = []
+    private(set) var query = ""
+    private(set) var rows: [Row] = []
+    private(set) var copyText = ""
+    private var sections: [MetadataSection] = []
+    private var overview: MetadataPresenter.Overview?
+
+    mutating func present(_ metadata: ExifMetadata, query: String) {
+        sections = MetadataPresenter.sections(for: metadata)
+        overview = MetadataPresenter.overview(for: metadata)
+        filter(query)
+    }
+
+    mutating func clear() {
+        sections = []
+        overview = nil
+        rows = []
+        copyText = ""
+    }
+
+    mutating func toggle(_ title: String) {
+        guard query.isEmpty else { return }
+        if !expanded.insert(title).inserted { expanded.remove(title) }
+        filter("")
+    }
+
+    mutating func filter(_ text: String) {
+        query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let searching = !query.isEmpty
+        var output: [Row] = []
+        var copy: [String] = []
+        func append(_ row: MetadataRow) {
+            output.append(.row(row))
+            copy.append("\(row.label)\t\(row.value)")
+        }
+
+        if !searching, let overview {
+            if !overview.exposure.isEmpty {
+                output.append(.exposure(overview.exposure))
+                copy.append(overview.exposure)
+            }
+            overview.rows.forEach(append)
+        }
+        for section in sections {
+            if section.rows.first?.isNotice == true {
+                // 警告不能藏进折叠项。搜索别的字段时仍提示，但不混进复制结果。
+                var warnings: [Row] = []
+                for row in section.rows {
+                    warnings.append(.row(row))
+                    if !searching || matches(row, in: section) { copy.append("\(row.label)\t\(row.value)") }
+                }
+                output.insert(contentsOf: warnings, at: 0)
+            } else if searching {
+                let matches = section.rows.filter { self.matches($0, in: section) }
+                guard !matches.isEmpty else { continue }
+                output.append(.section(title: section.title, symbol: section.symbol))
+                matches.forEach(append)
+            } else {
+                let open = expanded.contains(section.title)
+                output.append(.group(title: section.title, expanded: open))
+                if open {
+                    // 相机原值与计算值经常同时存在。展开只展示一份相同读数，搜索和完整复制保留来源。
+                    var seen = Set<String>()
+                    for row in section.rows {
+                        let name = row.equivalenceKey
+                        if seen.insert(name + "\0" + row.value).inserted { append(row) }
+                    }
+                }
+            }
+        }
+        if output.isEmpty || (searching && copy.isEmpty) {
+            output.append(.section(title: searching ? L("没有匹配的标签") : L("没有可显示的标签"), symbol: "magnifyingglass"))
+        }
+        rows = output
+        copyText = copy.joined(separator: "\n")
+    }
+
+    private func matches(_ row: MetadataRow, in section: MetadataSection) -> Bool {
+        section.title.localizedCaseInsensitiveContains(query) ||
+            row.label.localizedCaseInsensitiveContains(query) ||
+            row.key.localizedCaseInsensitiveContains(query) ||
+            row.value.localizedCaseInsensitiveContains(query)
+    }
+}
+
+/// 直接向显示层交付预览，避免推拉信息栏时重复缩放图像。
 private final class InspectorPreviewCanvas: NSView {
     private let imageLayer = CALayer()
     private(set) var currentImage: CGImage?
@@ -58,11 +137,12 @@ final class InspectorView: AppearanceAwareView {
     private let previewContainer = AppearanceAwareView()
     private let previewCanvas = InspectorPreviewCanvas()
     private let previewDecodeQueue = DispatchQueue(label: "PhotoBrowser.inspectorPreview", qos: .userInitiated)
-    private let titleLabel = Theme.label("元数据", size: 13, weight: .semibold, color: Theme.primaryText)
+    private let titleLabel = Theme.label(L("元数据"), size: 13, weight: .semibold, color: Theme.primaryText)
     private let subtitleLabel = Theme.label("", size: 11)
-    private let statusLabel = Theme.label("", size: 10, color: NSColor.tertiaryLabelColor)
-    private let commandLabel = Theme.label("", size: 10, color: NSColor.tertiaryLabelColor)
-    private let modeControl = NSSegmentedControl(labels: ["分组", "原始"], trackingMode: .selectOne, target: nil, action: nil)
+    var onReload: (() -> Void)?
+    var onMetadataLoaded: ((MediaItem, ExifMetadata) -> Void)?
+    var isShowingRaw: Bool { modeControl.selectedSegment == 1 }
+    private let modeControl = NSSegmentedControl(labels: [L("信息"), L("原始")], trackingMode: .selectOne, target: nil, action: nil)
     private let searchField = NSSearchField()
     private let header = NSStackView()
     private let table = NSTableView()
@@ -72,9 +152,11 @@ final class InspectorView: AppearanceAwareView {
     private let spinner = NSProgressIndicator()
     private let copyButton = NSButton()
     private let revealButton = NSButton()
-    private var rows: [InspectorRow] = []
+    private var disclosure = InspectorDisclosure()
+    private var rows: [InspectorDisclosure.Row] = []
     private var rowHeights: [CGFloat] = []
     private var metadata: ExifMetadata?
+    private var readError: String?
     private var rawDump: String?
     private var currentURL: URL?
     private var currentItem: MediaItem?
@@ -93,11 +175,6 @@ final class InspectorView: AppearanceAwareView {
         isSlideAnimating && CACurrentMediaTime() < slideAnimationDeadline
     }
 
-    private enum InspectorRow {
-        case section(title: String, symbol: String)
-        case row(MetadataRow)
-    }
-
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         fillColor = Theme.chrome
@@ -112,8 +189,6 @@ final class InspectorView: AppearanceAwareView {
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.maximumNumberOfLines = 2
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        commandLabel.lineBreakMode = .byTruncatingMiddle
-        statusLabel.lineBreakMode = .byTruncatingTail
 
         previewContainer.translatesAutoresizingMaskIntoConstraints = false
         previewContainer.fillColor = NSColor.labelColor.withAlphaComponent(0.04)
@@ -135,7 +210,7 @@ final class InspectorView: AppearanceAwareView {
         ])
 
         // The identity block: preview card on top (like Finder's right preview pane) + file summary.
-        header.setViews([previewContainer, titleLabel, subtitleLabel, statusLabel, commandLabel], in: .leading)
+        header.setViews([previewContainer, titleLabel, subtitleLabel], in: .leading)
         header.orientation = .vertical
         header.alignment = .leading
         header.spacing = 4
@@ -146,22 +221,22 @@ final class InspectorView: AppearanceAwareView {
         modeControl.selectedSegment = 0
         modeControl.segmentStyle = .rounded
         // 选中段用系统默认配色（强调色）：以前压成中性灰，整个面板看着没上色。
-        modeControl.role = .tabs
+        if #available(macOS 27.0, *) { modeControl.role = .tabs }
         modeControl.controlSize = .small
         modeControl.translatesAutoresizingMaskIntoConstraints = false
         modeControl.target = self
         modeControl.action = #selector(modeChanged)
 
-        copyButton.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: "复制")
+        copyButton.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: L("复制"))
         copyButton.bezelStyle = .texturedRounded
         copyButton.isBordered = false
-        copyButton.toolTip = "复制当前显示的元数据"
+        copyButton.toolTip = L("复制元数据")
         copyButton.target = self
-        copyButton.action = #selector(copyAll)
-        revealButton.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "重新读取")
+        copyButton.action = #selector(chooseCopyScope)
+        revealButton.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: L("重新读取"))
         revealButton.bezelStyle = .texturedRounded
         revealButton.isBordered = false
-        revealButton.toolTip = "重新运行 exiftool"
+        revealButton.toolTip = L("重新读取元数据")
         revealButton.target = self
         revealButton.action = #selector(reloadMetadata)
 
@@ -170,15 +245,14 @@ final class InspectorView: AppearanceAwareView {
         spinner.isDisplayedWhenStopped = false
         spinner.translatesAutoresizingMaskIntoConstraints = false
 
-        // 分组 / 原始 on the left, the two icon buttons on the right: the row says "this is how the
-        // panel reads, and these are the two things you can do to it".
+        // 同一位置提供当前显示、完整元数据与原始输出的复制入口。
         let controls = NSStackView(views: [modeControl, NSView(), spinner, copyButton, revealButton])
         controls.orientation = .horizontal
         controls.spacing = 6
         controls.translatesAutoresizingMaskIntoConstraints = false
         controls.setHuggingPriority(.defaultLow, for: .horizontal)
 
-        searchField.placeholderString = "过滤标签或值"
+        searchField.placeholderString = L("搜索元数据")
         searchField.translatesAutoresizingMaskIntoConstraints = false
         searchField.target = self
         searchField.action = #selector(searchChanged)
@@ -189,7 +263,7 @@ final class InspectorView: AppearanceAwareView {
         table.headerView = nil
         table.dataSource = self
         table.delegate = self
-        table.rowHeight = 34
+        table.rowHeight = 24
         table.backgroundColor = Theme.chrome
         table.gridStyleMask = []
         table.selectionHighlightStyle = .none
@@ -297,7 +371,8 @@ final class InspectorView: AppearanceAwareView {
         let safeWidth = max(160, width)
         rowHeights = rows.map { row in
             switch row {
-            case .section: return 30
+            case .section, .group: return 29
+            case .exposure: return 32
             case .row(let metadataRow): return InspectorTagCell.height(for: metadataRow, width: safeWidth)
             }
         }
@@ -337,18 +412,21 @@ final class InspectorView: AppearanceAwareView {
         pendingDeferredApply = nil
         previewCanvas.setCGImage(nil)
         previewContainer.isHidden = true
-        rows = [.section(title: "尚未选择文件", symbol: "info.circle")]
+        rows = [.section(title: L("尚未选择文件"), symbol: "info.circle")]
         reloadTable()
-        titleLabel.stringValue = "元数据"
-        subtitleLabel.stringValue = MetadataStore.shared.isAvailable ? "选中文件后自动读取" : "未安装 exiftool"
-        statusLabel.stringValue = ""
-        commandLabel.stringValue = MetadataStore.shared.isAvailable ? "" : "brew install exiftool"
+        titleLabel.stringValue = L("元数据")
+        titleLabel.toolTip = nil
+        subtitleLabel.stringValue = ""
+        copyButton.isEnabled = false
+        revealButton.isEnabled = false
+        modeControl.isEnabled = false
+        subtitleLabel.toolTip = nil
         spinner.stopAnimation(nil)
     }
 
     /// Shows what can be shown synchronously, then asks EXIFTool in the background.
     func show(item: MediaItem?) {
-        // 反复开关右侧栏查看同一张未改动照片时直接 0ms 复用现有表格与预览图，不清空重建 200+ 行标签。
+        // 重开同一文件时保留详情、滚动位置和已加载的预览。
         if let item, !item.isDirectory,
            currentURL == item.url,
            let loadedStamp,
@@ -363,7 +441,16 @@ final class InspectorView: AppearanceAwareView {
         let token = requestToken
         pendingDeferredApply = nil
         rawTextView.string = ""
+        readError = nil
+        copyButton.isEnabled = false
+        revealButton.isEnabled = item?.isDirectory == false
+        modeControl.isEnabled = revealButton.isEnabled
+        rawScroll.isHidden = !isShowingRaw || !modeControl.isEnabled
+        scroll.isHidden = !rawScroll.isHidden
+        searchField.isHidden = !rawScroll.isHidden || !modeControl.isEnabled
         metadata = nil
+        disclosure.clear()
+        subtitleLabel.toolTip = nil
         loadedStamp = nil
         rawDump = nil
         currentItem = item
@@ -373,16 +460,15 @@ final class InspectorView: AppearanceAwareView {
             previewCanvas.setCGImage(nil)
             previewContainer.isHidden = true
             titleLabel.stringValue = item.name
-            subtitleLabel.stringValue = "文件夹 · 双击打开"
-            statusLabel.stringValue = ""
-            commandLabel.stringValue = item.url.deletingLastPathComponent().path
-            rows = [.section(title: "双击文件夹，查看其中的照片和子目录", symbol: "folder")]
+            titleLabel.toolTip = item.url.path
+            subtitleLabel.stringValue = L("文件夹")
+            subtitleLabel.toolTip = nil
+            rows = []
             reloadTable()
             spinner.stopAnimation(nil)
             return
         }
         currentURL = item.url
-        rawDump = nil
         if changingFile {
             scroll.contentView.scroll(to: .zero)
             scroll.reflectScrolledClipView(scroll.contentView)
@@ -390,19 +476,16 @@ final class InspectorView: AppearanceAwareView {
             rawScroll.reflectScrolledClipView(rawScroll.contentView)
         }
         updatePreviewThumbnail(for: item, token: token)
+        if isShowingRaw { loadRawDump() }
         titleLabel.stringValue = item.name
-        titleLabel.toolTip = item.name
+        titleLabel.toolTip = item.url.path
         subtitleLabel.stringValue = Self.subtitle(for: item)
-        commandLabel.stringValue = item.url.deletingLastPathComponent().path
-        commandLabel.toolTip = item.url.path
-        metadata = nil
         let stamp = (size: item.size, modified: item.modifiedInterval)
         if let cached = MetadataStore.shared.cached(for: item.url, stamp: stamp) {
             apply(cached, item: item)
             return
         }
-        rows = [.section(title: "正在运行 exiftool…", symbol: "hourglass")]
-        statusLabel.stringValue = "正在读取元数据…"
+        rows = [.section(title: L("正在读取元数据…"), symbol: "hourglass")]
         reloadTable()
         spinner.startAnimation(nil)
         MetadataStore.shared.request(for: item.url, stamp: stamp) { [weak self] result in
@@ -420,7 +503,7 @@ final class InspectorView: AppearanceAwareView {
         var parts = [item.kind.localizedName]
         parts.append(ByteCountFormatter.string(fromByteCount: item.size, countStyle: .file))
         if item.kind == .video, !item.isNativelyPlayableVideo {
-            parts.append("系统无法播放")
+            parts.append(L("系统无法播放"))
         } else if item.kind == .video,
                   let info = VideoPosterStore.shared.cachedInfo(for: item.url,
                                                                 stamp: (item.size, item.modifiedInterval)),
@@ -436,35 +519,28 @@ final class InspectorView: AppearanceAwareView {
         switch result {
         case .success(let metadata):
             self.metadata = metadata
+            copyButton.isEnabled = !isShowingRaw || rawDump?.isEmpty == false
             self.loadedStamp = (size: item.size, modified: item.modifiedInterval)
-            statusLabel.stringValue = "exiftool \(metadata.version ?? "") · \(metadata.tags.count) 个标签"
-            rebuildRows()
+            subtitleLabel.toolTip = L("exiftool %@ · %@ 个标签", metadata.version ?? "", String(metadata.tags.count))
+            disclosure.present(metadata, query: searchField.stringValue)
+            rows = disclosure.rows
+            reloadTable()
+            onMetadataLoaded?(item, metadata)
         case .failure(let error):
             metadata = nil
             loadedStamp = nil
-            rows = [.section(title: ExifTool.describe(error), symbol: "exclamationmark.triangle")]
-            statusLabel.stringValue = "读取失败"
+            let reason = ExifTool.describe(error)
+            readError = reason
+            rows = [.section(title: reason, symbol: "exclamationmark.triangle")]
+            if isShowingRaw && rawDump?.isEmpty != false { rawTextView.string = reason }
             reloadTable()
         }
     }
 
-    private func rebuildRows() {
-        guard let metadata else { return }
-        let needle = searchField.stringValue.trimmingCharacters(in: .whitespaces).lowercased()
-        rows = []
-        for section in MetadataPresenter.sections(for: metadata) {
-            let matching = needle.isEmpty ? section.rows : section.rows.filter {
-                $0.label.lowercased().contains(needle) || $0.tagName.lowercased().contains(needle)
-                    || $0.value.lowercased().contains(needle)
-            }
-            guard !matching.isEmpty else { continue }
-            rows.append(.section(title: section.title, symbol: section.symbol))
-            rows.append(contentsOf: matching.map { .row($0) })
-        }
-        if rows.isEmpty {
-            rows = [.section(title: needle.isEmpty ? "没有可显示的标签" : "没有匹配的标签", symbol: "magnifyingglass")]
-        }
-        // Precompute all row heights once at the target width (falling back to preferredWidth before expand).
+    private func toggleGroup(_ title: String) {
+        guard metadata != nil, !isShowingRaw else { return }
+        disclosure.toggle(title)
+        rows = disclosure.rows
         reloadTable()
     }
 
@@ -505,11 +581,19 @@ final class InspectorView: AppearanceAwareView {
     /// Test hooks: what the panel is currently showing.
     var rowCountForTesting: Int { rows.count }
     var hasPreviewImageForTesting: Bool { !previewContainer.isHidden && previewCanvas.currentImage != nil }
-    var subtitleForTesting: String { statusLabel.stringValue }
+    var subtitleForTesting: String { subtitleLabel.toolTip ?? subtitleLabel.stringValue }
     /// The identity block, so a layout test can prove it is not under the toolbar.
     var headerForTesting: NSView { header }
     func containsTagForTesting(_ fragment: String) -> Bool {
-        rows.contains { row in
+        // 文件名与大小已在预览下方展示，即使文件详情处于收起状态。
+        if let tag = metadata?.tags.first(where: { $0.name == fragment && $0.group == "File" }) {
+            if tag.name == "FileName", tag.raw == titleLabel.stringValue { return true }
+            if tag.name == "FileSize", let size = Int64(tag.raw),
+               subtitleLabel.stringValue.contains(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) {
+                return true
+            }
+        }
+        return rows.contains { row in
             if case .row(let metadataRow) = row {
                 return metadataRow.tagName.localizedCaseInsensitiveContains(fragment)
                     || metadataRow.label.localizedCaseInsensitiveContains(fragment)
@@ -518,72 +602,101 @@ final class InspectorView: AppearanceAwareView {
         }
     }
 
-    /// Menu entry point: re-runs exiftool for the current photo.
-    func reloadMetadataFromMenu() { reloadMetadata() }
-
-    @objc func reloadMetadata() {
-        guard let url = currentURL else { return }
-        MetadataStore.shared.clear()
+    func invalidateCachedContent() {
+        requestToken &+= 1
         loadedStamp = nil
+        metadata = nil
+        readError = nil
+        disclosure.clear()
+        subtitleLabel.toolTip = nil
+        rawDump = nil
         pendingDeferredApply = nil
-        requestToken += 1
-        let token = requestToken
-        rows = [.section(title: "正在重新运行 exiftool…", symbol: "hourglass")]
-        reloadTable()
-        spinner.startAnimation(nil)
-        MetadataStore.shared.request(for: url) { [weak self] result in
-            guard let self, token == self.requestToken, let item = self.currentItem else { return }
-            self.apply(result, item: item)
+        rawTextView.string = ""
+        copyButton.isEnabled = false
+        spinner.stopAnimation(nil)
+        if !rows.isEmpty {
+            rows = []
+            reloadTable()
         }
     }
+
+    @objc func reloadMetadata() { onReload?() }
 
     @objc private func modeChanged() {
         let raw = modeControl.selectedSegment == 1
         scroll.isHidden = raw
         rawScroll.isHidden = !raw
         searchField.isHidden = raw
+        copyButton.isEnabled = raw ? rawDump?.isEmpty == false : metadata != nil
+        copyButton.toolTip = raw ? L("复制原始输出") : L("复制元数据")
         if raw { loadRawDump() }
     }
 
     private func loadRawDump() {
         guard let url = currentURL else { return }
         if let rawDump {
-            rawTextView.string = rawDump
+            rawTextView.string = rawDump.isEmpty ? readError ?? L("没有原始元数据") : rawDump
             return
         }
-        rawTextView.string = "正在运行 exiftool…"
+        rawTextView.string = L("正在运行 exiftool…")
         let stamp = currentItem.map { (size: $0.size, modified: $0.modifiedInterval) }
+        let token = requestToken
         MetadataStore.shared.requestRaw(for: url, stamp: stamp) { [weak self] dump in
-            guard let self else { return }
+            guard let self, self.requestToken == token, self.currentURL == url else { return }
             self.rawDump = dump
-            self.rawTextView.string = dump.isEmpty ? "exiftool 没有输出" : dump
+            if self.isShowingRaw { self.copyButton.isEnabled = !dump.isEmpty }
+            self.rawTextView.string = dump.isEmpty ? self.readError ?? L("没有原始元数据") : dump
         }
     }
 
-    @objc private func searchChanged() { rebuildRows() }
+    @objc private func searchChanged() {
+        guard metadata != nil else { return }
+        disclosure.filter(searchField.stringValue)
+        rows = disclosure.rows
+        reloadTable()
+        scroll.contentView.scroll(to: .zero)
+        scroll.reflectScrolledClipView(scroll.contentView)
+    }
 
-    /// Menu and shortcut entry point for "复制 EXIF".
-    func copyMetadata() { copyAll() }
-
-    @objc private func copyAll() {
-        let text: String
-        if modeControl.selectedSegment == 1 {
-            text = rawDump ?? rawTextView.string
-        } else if let metadata {
-            text = MetadataPresenter.plainText(for: metadata)
-        } else {
-            text = ""
+    @objc private func chooseCopyScope() {
+        if isShowingRaw {
+            copy(rawDump ?? "")
+            return
         }
+        guard metadata != nil else { return }
+        let menu = NSMenu(title: L("复制元数据"))
+        menu.autoenablesItems = false
+        let title = disclosure.query.isEmpty ? L("复制当前显示的参数") : L("复制筛选结果")
+        let current = menu.addItem(withTitle: title, action: #selector(copyVisible(_:)), keyEquivalent: "")
+        current.isEnabled = !disclosure.copyText.isEmpty
+        let full = menu.addItem(withTitle: L("复制全部元数据"), action: #selector(copyAll(_:)), keyEquivalent: "")
+        for item in [current, full] {
+            item.target = self
+            item.tag = requestToken
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: copyButton.bounds.maxY + 3), in: copyButton)
+    }
+
+    @objc private func copyVisible(_ sender: NSMenuItem) {
+        guard sender.tag == requestToken else { return }
+        copy(disclosure.copyText)
+    }
+
+    @objc private func copyAll(_ sender: NSMenuItem) {
+        guard sender.tag == requestToken, let metadata else { return }
+        copy(MetadataPresenter.plainText(for: metadata))
+    }
+
+    private func copy(_ text: String) {
         guard !text.isEmpty else { return }
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
-        flashCopyConfirmation()
+        if pasteboard.setString(text, forType: .string) { flashCopyConfirmation() }
     }
 
     private func flashCopyConfirmation() {
-        let original = copyButton.image
-        copyButton.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "已复制")
+        let original = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: L("复制"))
+        copyButton.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: L("已复制"))
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
             self?.copyButton.image = original
         }
@@ -595,6 +708,23 @@ extension InspectorView: NSTableViewDataSource, NSTableViewDelegate {
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         switch rows[row] {
+        case .exposure(let text):
+            let id = NSUserInterfaceItemIdentifier("InspectorExposure")
+            let label = tableView.makeView(withIdentifier: id, owner: self) as? NSTextField
+                ?? NSTextField(labelWithString: "")
+            label.identifier = id
+            label.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+            label.alignment = .center
+            label.lineBreakMode = .byTruncatingTail
+            label.toolTip = text
+            label.stringValue = text
+            label.isSelectable = true
+            return label
+        case .group(let title, let expanded):
+            let cell = tableView.makeView(withIdentifier: InspectorDisclosureCell.identifier, owner: self) as? InspectorDisclosureCell
+                ?? InspectorDisclosureCell()
+            cell.configure(title: title, expanded: expanded) { [weak self] in self?.toggleGroup(title) }
+            return cell
         case .section(let title, let symbol):
             let cell = tableView.makeView(withIdentifier: InspectorSectionCell.identifier, owner: self) as? InspectorSectionCell
                 ?? InspectorSectionCell()
@@ -616,10 +746,50 @@ extension InspectorView: NSTableViewDataSource, NSTableViewDelegate {
         }
         let width = max(160, table.bounds.width > 1 ? table.bounds.width : Self.preferredWidth)
         switch rows[row] {
-        case .section: return 30
+        case .section, .group: return 29
+        case .exposure: return 32
         case .row(let metadataRow): return InspectorTagCell.height(for: metadataRow, width: width)
         }
     }
+}
+
+/// 整行可点击，展开状态同时提供给辅助功能。复用行时更新回调和箭头。
+private final class InspectorDisclosureCell: NSTableCellView {
+    static let identifier = NSUserInterfaceItemIdentifier("InspectorDisclosure")
+    private let button = NSButton()
+    private var toggle: (() -> Void)?
+
+    init() {
+        super.init(frame: .zero)
+        identifier = Self.identifier
+        autoresizesSubviews = false
+        button.isBordered = false
+        button.imagePosition = .imageLeading
+        button.imageHugsTitle = true
+        button.alignment = .left
+        button.font = .systemFont(ofSize: 12, weight: .semibold)
+        button.target = self
+        button.action = #selector(pressed)
+        addSubview(button)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func layout() {
+        super.layout()
+        button.frame = bounds.insetBy(dx: 12, dy: 0)
+    }
+
+    func configure(title: String, expanded: Bool, toggle: @escaping () -> Void) {
+        self.toggle = toggle
+        button.title = title
+        button.image = NSImage(systemSymbolName: expanded ? "chevron.down" : "chevron.right",
+                               accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold))
+        button.setAccessibilityLabel((expanded ? L("收起") : L("展开")) + " " + title)
+    }
+
+    @objc private func pressed() { toggle?() }
 }
 
 /// One group heading: a small symbol and the section's name (zero Auto Layout constraints).
@@ -675,23 +845,15 @@ private final class InspectorSectionCell: NSTableCellView {
     }
 }
 
-/// Two-line row: the exiftool tag name above its Chinese label on the left, value on the right.
-///
-/// The value column starts after the label and runs to the trailing edge, so the two never
-/// overlap; a long value wraps inside its own column and the row grows by measurement.
-/// Laid out via direct frame calculation so uncollapsing the inspector never injects 120+ constraints
-/// into the window's root `NSISEngine`.
+/// 左侧只显示字段名，完整的 ExifTool 来源键可悬停查看。
 private final class InspectorTagCell: NSTableCellView {
     static let identifier = NSUserInterfaceItemIdentifier("InspectorTag")
     private static let leadingInset: CGFloat = 14
     private static let trailingInset: CGFloat = 14
     private static let columnGap: CGFloat = 10
     private static let labelFont = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-    private static let tagFont = NSFont.monospacedSystemFont(ofSize: 9, weight: .regular)
     private static let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
     private static let labelLineHeight: CGFloat = ceil(labelFont.ascender - labelFont.descender + 2)
-    private static let tagLineHeight: CGFloat = ceil(tagFont.ascender - tagFont.descender + 2)
-    private static let leftColumnHeight: CGFloat = labelLineHeight + tagLineHeight - 1
     private static let valueMeasureAttributes: [NSAttributedString.Key: Any] = {
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byCharWrapping
@@ -700,7 +862,6 @@ private final class InspectorTagCell: NSTableCellView {
     private static var labelWidthCache: [String: CGFloat] = [:]
 
     private let label = NSTextField(labelWithString: "")
-    private let tagLabel = NSTextField(labelWithString: "")
     private let value = NSTextField(wrappingLabelWithString: "")
     private var currentLabelColumn: CGFloat = 96
 
@@ -713,16 +874,13 @@ private final class InspectorTagCell: NSTableCellView {
         label.font = Self.labelFont
         label.textColor = Theme.primaryText
         label.lineBreakMode = .byTruncatingTail
-        tagLabel.font = Self.tagFont
-        tagLabel.textColor = NSColor.tertiaryLabelColor
-        tagLabel.lineBreakMode = .byTruncatingTail
         value.font = Self.valueFont
         value.textColor = Theme.primaryText
         value.alignment = .right
         value.isSelectable = true
         value.maximumNumberOfLines = 0
         value.lineBreakMode = .byCharWrapping
-        for subview in [label, tagLabel, value] { addSubview(subview) }
+        for subview in [label, value] { addSubview(subview) }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -734,17 +892,13 @@ private final class InspectorTagCell: NSTableCellView {
         let labelCol = min(cap, max(44, currentLabelColumn))
         let valueWidth = max(60, w - Self.leadingInset - Self.trailingInset - labelCol - Self.columnGap)
 
-        let labelRect = NSRect(x: Self.leadingInset, y: 6, width: labelCol, height: Self.labelLineHeight)
+        let labelRect = NSRect(x: Self.leadingInset, y: 4, width: labelCol, height: Self.labelLineHeight)
         if label.frame != labelRect { label.frame = labelRect }
 
-        let tagRect = NSRect(x: Self.leadingInset, y: 6 + Self.labelLineHeight - 1,
-                             width: labelCol, height: Self.tagLineHeight)
-        if tagLabel.frame != tagRect { tagLabel.frame = tagRect }
-
         let valueRect = NSRect(x: w - Self.trailingInset - valueWidth,
-                               y: 6,
+                               y: 4,
                                width: valueWidth,
-                               height: max(Self.labelLineHeight, bounds.height - 10))
+                               height: max(Self.labelLineHeight, bounds.height - 8))
         if value.frame != valueRect { value.frame = valueRect }
     }
 
@@ -752,11 +906,10 @@ private final class InspectorTagCell: NSTableCellView {
         let metrics = Self.metrics(for: row, width: width)
         currentLabelColumn = metrics.labelColumn
         label.stringValue = row.label
-        tagLabel.stringValue = row.tagName
+        label.toolTip = row.key
         value.stringValue = row.value
-        let color = row.isNotice ? NSColor.systemOrange : Theme.primaryText
-        label.textColor = color
-        value.textColor = color
+        label.textColor = row.isNotice ? .systemOrange : .secondaryLabelColor
+        value.textColor = row.isNotice ? .systemOrange : .labelColor
         value.toolTip = row.value.count > 24 ? row.value : nil
         needsLayout = true
     }
@@ -782,7 +935,7 @@ private final class InspectorTagCell: NSTableCellView {
             labelWidthCache[row.label] = measured
             wanted = measured
         }
-        let labelColumn = min(cap, max(44, wanted))
+        let labelColumn = min(cap, max(75, wanted))
         let valueWidth = max(60, width - leadingInset - trailingInset - labelColumn - columnGap)
         return (labelColumn, valueWidth)
     }
@@ -794,13 +947,13 @@ private final class InspectorTagCell: NSTableCellView {
         let utf8 = row.value.utf8
         if CGFloat(utf8.count) * 8.8 <= metrics.valueWidth,
            utf8.allSatisfy({ $0 >= 0x20 && $0 <= 0x7E }) {
-            return 34
+            return 24
         }
         let bounds = (row.value as NSString).boundingRect(
             with: NSSize(width: metrics.valueWidth, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: valueMeasureAttributes)
-        let content = max(leftColumnHeight, ceil(bounds.height))
-        return min(120, max(34, content + 12))
+        let content = max(labelLineHeight, ceil(bounds.height))
+        return min(120, max(24, content + 8))
     }
 }

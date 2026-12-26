@@ -4,7 +4,7 @@ import PhotoBrowserCore
 /// Thumbnail wall. `NSCollectionView` recycles cells, so a directory with tens of thousands
 /// of photos still only keeps the visible ones alive; thumbnails are requested for the
 /// visible rectangle plus a small margin and cancelled implicitly when the view scrolls on.
-final class MediaGridViewController: NSViewController, MediaThumbnailSequence {
+final class MediaGridViewController: NSViewController {
     private let session: BrowserSession
     let collection = NavigableCollectionView()
     private let scroll = NSScrollView()
@@ -38,7 +38,8 @@ final class MediaGridViewController: NSViewController, MediaThumbnailSequence {
         pipeline.maxConcurrentJobs = 3
         pipeline.cancellableBoundedDecode = { [weak self] url, edge, knownSize, shouldContinue in
             if MediaKind(extension: url.pathExtension) == .video {
-                let poster = try VideoPosterStore.shared.poster(for: url, maxPixelSize: edge)
+                let poster = try VideoPosterStore.shared.poster(for: url, maxPixelSize: edge,
+                                                               shouldContinue: shouldContinue)
                 return ThumbnailResult(image: poster.image, source: .full, bytesRead: 0,
                     sourceDimensions: (Int(poster.info.pixelSize.width), Int(poster.info.pixelSize.height)))
             }
@@ -63,6 +64,23 @@ final class MediaGridViewController: NSViewController, MediaThumbnailSequence {
 
     private(set) var isTransitioning = false
     private var margin = 4
+    private var pressure: MemoryPressureLevel = .normal
+
+    func setMemoryPressure(_ level: MemoryPressureLevel) {
+        guard pressure != level else { return }
+        pressure = level
+        thumbnails.setMemoryPressure(level)
+        folderPreviews.setMemoryPressure(level)
+        guard isActive else { return }
+        if level.allowsPrefetch {
+            requestVisibleThumbnails()
+        } else {
+            // The thumbnail pipeline already dropped its margin. Reissuing the
+            // entire viewport after cache eviction would reread cells on screen.
+            let folders = visibleIndexes.compactMap { session.item(at: $0) }.filter(\.isDirectory)
+            folderPreviews.setVisibleFolders(Set(folders.map(\.url)))
+        }
+    }
     private var isActive = false
     static let showsFilenamesKey = "GridShowsFilenames"
     /// Core Animation 强制把所有 `CATransition` 归入标准键 `kCATransition`（`"transition"`），查询与取消也必须使用该键。
@@ -98,7 +116,7 @@ final class MediaGridViewController: NSViewController, MediaThumbnailSequence {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     var mediaItemCount: Int { session.items.count }
-    var zoomDescription: String { zoom.title }
+    var zoomDescription: String { L("一行 %@", zoom.title) }
 
     /// 比例只改变格子内部的裁切；不失效布局、不改变行高，也不写滚动位置。
     @discardableResult
@@ -217,7 +235,6 @@ final class MediaGridViewController: NSViewController, MediaThumbnailSequence {
     var diagnosticForTesting: String {
         "active=\(isActive) paused=\(thumbnails.isPausedForTesting) collectionBounds=\(Int(collection.bounds.width))x\(Int(collection.bounds.height)) clip=\(Int(scroll.contentView.bounds.width))x\(Int(scroll.contentView.bounds.height)) subview=\(view.superview != nil)"
     }
-    func mediaItem(at index: Int) -> MediaItem? { session.item(at: index) }
     /// Test hook: the collage a folder tile is showing right now.
     func folderPreviewForTesting(at index: Int) -> CGImage? {
         guard let cell = collection.item(at: IndexPath(item: index, section: 0)) as? MediaGridItem else { return nil }
@@ -238,15 +255,21 @@ final class MediaGridViewController: NSViewController, MediaThumbnailSequence {
         collection.autoresizingMask = [.width]
         collection.collectionViewLayout = layout
         collection.onOpen = { [weak self] index in
-            guard let self else { return }
-            // 双击＝访达语义的「打开」：文件交给系统默认应用，文件夹在应用里进去。
-            self.session.select(index: index)
-            self.browser?.openItem()
+            guard let self, let item = self.session.item(at: index) else { return }
+            self.browser?.activateItem(item)
         }
         collection.photoHitTest = { [weak self] point in self?.photoIndex(at: point) }
         collection.onClick = { [weak self] index, flags in
             self?.handleModifiedClick(index: index, flags: flags) ?? false
         }
+        collection.onSingleClick = { [weak self] index in
+            guard let self, self.session.selection.contains(index), self.session.selection.count > 1 else { return }
+            self.session.select(index: index)
+        }
+        collection.dragItems = { [weak self] index, point in
+            self?.fileDragItems(at: index, pointer: point) ?? []
+        }
+        collection.onCancelMarquee = { [weak self] in self?.clearMarqueePreview() }
         collection.onEmptyClick = { [weak self] in self?.handleEmptyClick() }
         collection.onMarqueeSelect = { [weak self] rect, flags, phase in
             self?.selectPhotos(in: rect, flags: flags, phase: phase)
@@ -257,8 +280,7 @@ final class MediaGridViewController: NSViewController, MediaThumbnailSequence {
         collection.allowsMultipleSelection = true
         collection.backgroundColors = [Theme.canvas]
         collection.register(MediaGridItem.self, forItemWithIdentifier: MediaGridItem.identifier)
-        collection.setDraggingSourceOperationMask([.copy, .move], forLocal: true)
-        collection.setDraggingSourceOperationMask([.copy], forLocal: false)
+        collection.registerForDraggedTypes(MediaDrag.pasteboardTypes)
         menuProvider = { [weak self] item in
             guard let self, let browser = self.browser else { return nil }
             return MediaContextMenu.make(browser: browser, clickedItem: item)
@@ -281,7 +303,17 @@ final class MediaGridViewController: NSViewController, MediaThumbnailSequence {
         // 避免 AppKit 把 NSCollectionView 及其 20+ 可见格子注册进窗口根 NSISEngine，消除改宽时逐帧求解百条 autoresizing 约束。
         NotificationCenter.default.addObserver(self, selector: #selector(scrolled),
             name: NSView.boundsDidChangeNotification, object: scroll.contentView)
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
+                     NSColor.systemColorsDidChangeNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(selectionColorsChanged(_:)),
+                                                   name: name, object: nil)
+        }
         scroll.contentView.postsBoundsChangedNotifications = true
+    }
+
+    @objc private func selectionColorsChanged(_ note: Notification) {
+        if let window = note.object as? NSWindow, window !== collection.window { return }
+        collection.refreshSelectionColors()
     }
 
     private func syncCollectionWidthToClipView() {
@@ -530,7 +562,7 @@ final class MediaGridViewController: NSViewController, MediaThumbnailSequence {
     private var latestProjectedLanding: [Int] = []
 
     @objc private func scrolled() {
-        guard !isTransitioning else { return }
+        guard isActive, !isTransitioning else { return }
         cancelZoomAnimation()
         geometryAnchor = nil
         latestProjectedLanding = projectedLanding()
@@ -586,8 +618,10 @@ final class MediaGridViewController: NSViewController, MediaThumbnailSequence {
     func setLoadingAllowed(_ allowed: Bool) {
         guard allowed != isActive else { return }
         isActive = allowed
+        folderPreviews.setPaused(!allowed)
         thumbnails.setPaused(!allowed)
         if allowed {
+            refreshLiveBadges()
             requestVisibleThumbnails()
         } else {
             collection.cancelMarquee()
@@ -625,6 +659,7 @@ final class MediaGridViewController: NSViewController, MediaThumbnailSequence {
         let isNetwork = session.volume == .network
         lastLayoutDemand = (renderedRevision, visible, currentVisibleFolderTier(area: area, visible: visible))
         let height = scroll.contentView.bounds.height
+        let margin = pressure.allowsPrefetch ? self.margin : 0
 
         if let first = visible.first, let last = visible.last,
            let range = Self.thumbnailRange(first: first, last: last,
@@ -648,18 +683,18 @@ final class MediaGridViewController: NSViewController, MediaThumbnailSequence {
                                        folderModified: media.modifiedInterval,
                                        isNetwork: isNetwork) { _ in }
             }
-            let activePaths = Set(activeFolders.map { $0.url.standardizedFileURL.path })
-            let offscreenTargets: [FolderPreviewProvider.PrefetchTarget] = session.items.compactMap { item in
-                guard item.isDirectory, !activePaths.contains(item.url.standardizedFileURL.path) else { return nil }
-                return .init(folder: item.url, modified: item.modifiedInterval)
+            if pressure.allowsPrefetch {
+                let activePaths = Set(activeFolders.map { $0.url.standardizedFileURL.path })
+                let offscreenTargets: [FolderPreviewProvider.PrefetchTarget] = session.items.compactMap { item in
+                    guard item.isDirectory, !activePaths.contains(item.url.standardizedFileURL.path) else { return nil }
+                    return .init(folder: item.url, modified: item.modifiedInterval)
+                }
+                folderPreviews.setPrefetchFolders(offscreenTargets, quadrant: quadrant, isNetwork: isNetwork)
             }
-            folderPreviews.setPrefetchFolders(offscreenTargets, quadrant: quadrant, isNetwork: isNetwork)
-
-            // Same rule as the wall: the cells on screen come before either side's margin, so
-            // scrolling to the middle of a folder does not start with the rows behind it.
             let onScreen = orderedIndices.filter(canShowPicture)
-            // 把落点排在当前视口之后。余下的静态图由管线在有空位时逐张取，每次滚动只更新前景请求。
-            thumbnails.request(indices: onScreen + extra, prefetchFrom: range.upperBound + 1)
+            let visibleCount = onScreen.prefix(while: visibleSet.contains).count
+            thumbnails.request(indices: onScreen + (pressure.allowsPrefetch ? extra : []),
+                               visibleCount: visibleCount, prefetchFrom: range.upperBound + 1)
             return
         }
         // Nothing is laid out yet (or the view has no size): estimate how many cells the
@@ -695,15 +730,19 @@ final class MediaGridViewController: NSViewController, MediaThumbnailSequence {
         thumbnails.reset(items: items, prefetching: stills)
     }
 
-    /// 硬刷新用：把"已经画过的缩略图"这笔账清掉，让每张都重新走一遍管线。
-    ///
-    /// 只管记账、不动文件：磁盘缓存该删的已经由 `ThumbnailCache.purgeSubtree` 删了，内存那两层
-    /// 也由调用方清空。这里清的是控制器和管线自己的 `renderedEdges` 之类，否则管线会认为
-    /// "这格已经画过了"，缩略图再也不会重新请求——硬刷新就成了空操作。
-    func forgetRenderedThumbnails() {
-        lastLayoutDemand = (-1, [], 0)
+    /// 取消在途请求，保留屏幕上正在展示的照片。直到下次交互才重新产生请求。
+    func clearCachedPreviews() {
         resetThumbnailDemand()
-        folderPreviews.reset()
+        folderPreviews.clearCachedPreviews()
+        renderedRevision = -1
+        lastLayoutDemand.revision = -1
+    }
+
+    /// 硬刷新才需要立即重绘。设置页清理缓存后不主动重建。
+    func forgetRenderedThumbnails() {
+        clearCachedPreviews()
+        lastLayoutDemand = (-1, [], 0)
+        renderedRevision = session.listingRevision
         fullReloadCountForTesting += 1
         collection.reloadData()
         requestVisibleThumbnails()
@@ -818,6 +857,15 @@ final class MediaGridViewController: NSViewController, MediaThumbnailSequence {
         requestVisibleThumbnails()
     }
 
+    func refreshLiveBadges() {
+        guard isViewLoaded, view.window != nil else { return }
+        for case let cell as MediaGridItem in collection.visibleItems() {
+            guard let index = collection.indexPath(for: cell)?.item, let item = session.item(at: index),
+                  cell.representedURL == item.url else { continue }
+            cell.setLiveBadge(session.photoCatalog.isLiveComponent(item))
+        }
+    }
+
     /// Called when one thumbnail lands: repaint just that cell instead of the whole wall.
     func reloadItemIfVisible(_ index: Int) {
         guard index < session.items.count else { return }
@@ -831,25 +879,51 @@ final class MediaGridViewController: NSViewController, MediaThumbnailSequence {
             let cachedCollage = media.isDirectory
                 ? folderPreviews.cachedPreview(folder: media.url, quadrant: currentFolderQuadrant(areaOverride: area))?.image
                 : nil
-            cell.configure(item: media, thumbnail: thumbnails.preview(at: index)?.image, folderCollage: cachedCollage)
+            cell.configure(item: media, thumbnail: thumbnails.preview(at: index)?.image, folderCollage: cachedCollage,
+                           isLive: session.photoCatalog.isLiveComponent(media))
             if media.isDirectory { applyFolderPreview(to: cell, item: media) }
         }
     }
 
     func scrollToSelection() {
-        guard let index = session.selection.first, index < session.items.count else { return }
+        guard let index = session.selection.first else { return }
+        revealItem(at: index)
+    }
+
+    /// Do not realign a visible tile on return, even when part of it is clipped.
+    /// For a different photo outside the viewport, let AppKit materialize its row.
+    func revealItem(at index: Int) {
+        guard session.items.indices.contains(index), index < collection.numberOfItems(inSection: 0) else { return }
         let path = IndexPath(item: index, section: 0)
-        if let frame = collection.collectionViewLayout?.layoutAttributesForItem(at: path)?.frame {
-            let clip = scroll.contentView
-            let usable = CGRect(x: 0,
-                                y: clip.bounds.minY + clip.contentInsets.top,
-                                width: clip.bounds.width,
-                                height: max(0, clip.bounds.height - clip.contentInsets.top - clip.contentInsets.bottom))
-            if usable.height > frame.height, usable.contains(frame) {
-                return
-            }
+        let viewport = BrowserTransitionSource.viewport(of: scroll, in: collection)
+        if let cell = collection.item(at: path) as? MediaGridItem,
+           cell.representedURL == session.items[index].url, cell.photoFrameInCollection.intersects(viewport) {
+            return
         }
         collection.scrollToItems(at: [path], scrollPosition: .nearestHorizontalEdge)
+        collection.layoutSubtreeIfNeeded()
+    }
+
+    func transitionSource(at index: Int, in container: NSView, fallback: CGImage? = nil) -> BrowserTransitionSource? {
+        guard let item = session.item(at: index), item.isDisplayable,
+              let window = collection.window, container.window === window else { return nil }
+        let path = IndexPath(item: index, section: 0)
+        let viewport = BrowserTransitionSource.viewport(of: scroll, in: container)
+        if let cell = collection.item(at: path) as? MediaGridItem, cell.representedURL == item.url,
+           let source = cell.transitionSource(in: container, fallback: fallback) {
+            return source.clipped(to: viewport)
+        }
+        // After paging a long way, AppKit may still be recycling the old rows.
+        // Use the new layout and the detail's pixels, never another URL's image.
+        guard let image = fallback, let layout = collection.collectionViewLayout as? GridLayout,
+              let tile = layout.layoutAttributesForItem(at: path)?.frame else { return nil }
+        let box = CGRect(x: tile.minX, y: collection.isFlipped ? tile.minY : tile.maxY - layout.photoArea,
+                         width: layout.photoArea, height: layout.photoArea)
+        let full = BrowserTransitionSource.imageRect(for: image, in: box, fill: style == .square)
+        let source = BrowserTransitionSource(image: image, frame: collection.convert(full.intersection(box), to: container),
+                                             imageFrame: collection.convert(full, to: container),
+                                             cornerRadius: style.cornerRadius(for: zoom, photoArea: layout.photoArea))
+        return source.clipped(to: viewport)
     }
 
     private func restoreSelection() {
@@ -877,10 +951,11 @@ final class MediaGridViewController: NSViewController, MediaThumbnailSequence {
         return cell.containsPhoto(atCellPoint: local) ? path.item : nil
     }
 
-    /// shift 选区间、command 增减；普通点击交回 AppKit 做单选（拖动等行为不受影响）。
+    /// Keep an existing group intact until mouse-up distinguishes a click from dragging the group.
     private func handleModifiedClick(index: Int, flags: NSEvent.ModifierFlags) -> Bool {
         if flags.contains(.shift) {
-            let anchor = selectionAnchor ?? session.selection.first ?? index
+            let anchor = selectionAnchor.flatMap { session.selection.contains($0) ? $0 : nil }
+                ?? session.selection.first ?? index
             selectionAnchor = anchor
             lastSelectedIndex = index
             session.setSelection(IndexSet(integersIn: min(anchor, index)...max(anchor, index)))
@@ -895,11 +970,44 @@ final class MediaGridViewController: NSViewController, MediaThumbnailSequence {
             return true
         }
         selectionAnchor = index
+        lastSelectedIndex = index
+        if !session.selection.contains(index) { session.select(index: index) }
         return false
+    }
+
+    /// Supply a drag image without lending AppKit the source cell itself. A
+    /// cancelled file drag must not remove, move or rebuild the tile underneath.
+    private func fileDragItems(at index: Int, pointer: NSPoint) -> [NSDraggingItem] {
+        guard session.selection.contains(index), let target = session.item(at: index) else { return [] }
+        let path = IndexPath(item: index, section: 0)
+        let cell = collection.item(at: path) as? MediaGridItem
+        let thumb = cell?.representedURL == target.url ? cell?.transitionSource(in: collection, fallback: nil) : nil
+        let preview: NSImage?
+        if let image = thumb?.image {
+            let scale = 96 / CGFloat(max(image.width, image.height))
+            preview = NSImage(cgImage: image, size: NSSize(width: CGFloat(image.width) * scale,
+                                                           height: CGFloat(image.height) * scale))
+        } else {
+            preview = NSImage(systemSymbolName: target.isDirectory ? "folder.fill" : "doc.fill",
+                              accessibilityDescription: nil)
+        }
+        let size = preview?.size ?? NSSize(width: 40, height: 40)
+        let frame = NSRect(x: pointer.x - size.width / 2, y: pointer.y - size.height / 2,
+                           width: size.width, height: size.height)
+        // One lightweight preview even for several thousand URLs. No file icon
+        // lookup on the main thread, including for network files.
+        return session.selection.compactMap { row in
+            guard let media = session.item(at: row) else { return nil }
+            let item = NSDraggingItem(pasteboardWriter: MediaDrag.pasteboardItem(for: media.url))
+            item.setDraggingFrame(frame, contents: row == index ? preview : nil)
+            return item
+        }
     }
 
     /// 点在照片之外（格子里的留白或真正的空白）：取消选择，不选中附近那一格。
     private func handleEmptyClick() {
+        selectionAnchor = nil
+        lastSelectedIndex = nil
         guard !session.selection.isEmpty else { return }
         session.clearSelection()
     }
@@ -971,7 +1079,8 @@ extension MediaGridViewController: NSCollectionViewDataSource, NSCollectionViewD
         let cachedCollage = media.isDirectory
             ? folderPreviews.cachedPreview(folder: media.url, quadrant: currentFolderQuadrant(areaOverride: area))?.image
             : nil
-        cell.configure(item: media, thumbnail: thumbnails.preview(at: indexPath.item)?.image, folderCollage: cachedCollage)
+        cell.configure(item: media, thumbnail: thumbnails.preview(at: indexPath.item)?.image, folderCollage: cachedCollage,
+                       isLive: session.photoCatalog.isLiveComponent(media))
         if media.isDirectory { applyFolderPreview(to: cell, item: media) }
         return cell
     }
@@ -989,29 +1098,19 @@ extension MediaGridViewController: NSCollectionViewDataSource, NSCollectionViewD
 
     // MARK: - Drag and drop
 
-    func collectionView(_ collectionView: NSCollectionView, canDragItemsAt indexPaths: Set<IndexPath>,
-                        with event: NSEvent) -> Bool {
-        !indexPaths.isEmpty
-    }
-
-    func collectionView(_ collectionView: NSCollectionView, pasteboardWriterForItemAt indexPath: IndexPath) -> NSPasteboardWriting? {
-        session.item(at: indexPath.item).map { MediaDrag.pasteboardItem(for: $0.url) }
-    }
-
     func collectionView(_ collectionView: NSCollectionView, validateDrop draggingInfo: NSDraggingInfo,
                         proposedIndexPath: AutoreleasingUnsafeMutablePointer<NSIndexPath>,
                         dropOperation: UnsafeMutablePointer<NSCollectionView.DropOperation>) -> NSDragOperation {
-        // A drop anywhere on the wall means "into the folder being browsed".
-        guard session.directory != nil, !MediaDrag.read(draggingInfo.draggingPasteboard).isEmpty else { return [] }
-        return MediaDrag.operation(for: draggingInfo)
+        let index = proposedIndexPath.pointee as IndexPath
+        let item = dropOperation.pointee == .on && index.count > 1 ? session.item(at: index.item) : nil
+        return MediaDrag.plan(draggingInfo, in: session.directory, over: item)?.operation ?? []
     }
 
     func collectionView(_ collectionView: NSCollectionView, acceptDrop draggingInfo: NSDraggingInfo,
                         indexPath: IndexPath, dropOperation: NSCollectionView.DropOperation) -> Bool {
-        let urls = MediaDrag.read(draggingInfo.draggingPasteboard)
-        guard !urls.isEmpty, let directory = session.directory, let browser else { return false }
-        let move = draggingInfo.draggingSourceOperationMask.contains(.move)
-        browser.transferFiles(urls, to: directory, move: move)
+        let item = dropOperation == .on && indexPath.count > 1 ? session.item(at: indexPath.item) : nil
+        guard let browser, let drop = MediaDrag.plan(draggingInfo, in: session.directory, over: item) else { return false }
+        browser.transferFiles(drop.urls, to: drop.destination, move: drop.operation == .move)
         return true
     }
 
@@ -1096,12 +1195,15 @@ final class FillImageView: NSView {
     }
     var presentedOutlineFrame: CGRect { silhouette.presentation()?.frame ?? silhouette.frame }
     var outlineFrame: CGRect { silhouette.frame }
+    var remainingTransition: CFTimeInterval { max(0, transitionDeadline - CACurrentMediaTime()) }
     var outlineWidthForTesting: CGFloat { silhouette.borderWidth }
-    func setOutline(selected: Bool, folder: Bool) {
+    var outlineColorForTesting: CGColor? { silhouette.borderColor }
+    func setOutline(selected: Bool, emphasized: Bool = true, folder: Bool) {
         CATransaction.begin(); CATransaction.setDisableActions(true)
         silhouette.borderWidth = selected ? 3 : (folder ? 1 : 0)
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            silhouette.borderColor = (selected ? NSColor.controlAccentColor : Theme.separator).cgColor
+            let tint = emphasized ? NSColor.selectedContentBackgroundColor : .unemphasizedSelectedContentBackgroundColor
+            silhouette.borderColor = (selected ? tint : Theme.separator).cgColor
         }
         CATransaction.commit()
     }
@@ -1158,13 +1260,7 @@ final class FillImageView: NSView {
     /// 照片在这块视图里被画到哪：填满模式下超出的部分就是被裁掉的。测试靠它验证"没有变形"。
     var drawnPictureFrame: CGRect {
         guard let image, bounds.width > 0, bounds.height > 0 else { return bounds }
-        let source = CGSize(width: max(1, image.width), height: max(1, image.height))
-        let scale = fillsTile
-            ? max(bounds.width / source.width, bounds.height / source.height)
-            : min(bounds.width / source.width, bounds.height / source.height)
-        let size = CGSize(width: source.width * scale, height: source.height * scale)
-        return CGRect(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2,
-                      width: size.width, height: size.height)
+        return BrowserTransitionSource.imageRect(for: image, in: bounds, fill: fillsTile)
     }
 }
 
@@ -1243,6 +1339,7 @@ final class MediaGridItem: NSCollectionViewItem {
     private let placeholderCaption = NSTextField(labelWithString: "")
     /// 视频右下角那枚时长胶囊，贴着照片本体的角，不是格子的角。
     private let durationBadge = VideoDurationBadge()
+    private var liveBadge: LiveComponentBadge?
     private let caption = NSTextField(labelWithString: "")
     private let captionShade = FolderCaptionShade()
     /// 照片区正下方的文件名直接由轻量 `CATextLayer` 渲染：普通照片格子仅挂载 1 个子 `NSView`（`thumb`），
@@ -1372,6 +1469,7 @@ final class MediaGridItem: NSCollectionViewItem {
                                  width: max(0, thumbRect.width - 8), height: h)
             if caption.frame != capRect { caption.frame = capRect }
         }
+        if let liveBadge { positionLiveBadge(liveBadge) }
         if !durationBadge.isHidden {
             let size = durationBadge.preferredSize
             let dbRect = NSRect(x: thumbRect.maxX - 8 - size.width, y: thumbRect.minY + 10,
@@ -1404,9 +1502,15 @@ final class MediaGridItem: NSCollectionViewItem {
         didSet { if marqueeSelected != oldValue { updateSelectionAppearance() } }
     }
     private var drawsSelection: Bool { marqueeSelected ?? isSelected }
+    private var emphasizesSelection: Bool {
+        drawsSelection && (collectionView as? NavigableCollectionView)?.emphasizesSelection == true
+    }
 
     func beginTransition() { thumb.beginTransition() }
-    func cancelTransition() { thumb.cancelTransition() }
+    func cancelTransition() {
+        thumb.cancelTransition()
+        liveBadge?.layer?.removeAnimation(forKey: "livePhotoCorner")
+    }
 
     /// 档位、排列、窗口宽度或文件名开关变化时重新套用：同一个格子，新尺寸。
     func applyMetrics(_ zoom: GridZoom, style: GridStyle, photoArea: CGFloat, showsFilenames: Bool = true) {
@@ -1452,16 +1556,59 @@ final class MediaGridItem: NSCollectionViewItem {
 
     private static var symbolCache: [String: NSImage] = [:]
 
-    func configure(item: MediaItem, thumbnail: CGImage?, folderCollage: CGImage? = nil) {
+    func setLiveBadge(_ visible: Bool) {
+        guard visible != (liveBadge != nil) else { return }
+        if visible {
+            let badge = LiveComponentBadge(side: 20)
+            liveBadge = badge
+            view.addSubview(badge)
+            positionLiveBadge(badge)
+        } else {
+            liveBadge?.removeFromSuperview()
+            liveBadge = nil
+        }
+    }
+
+    private func positionLiveBadge(_ badge: LiveComponentBadge) {
+        // 取图片与裁切窗口的交集，不能把上下或左右的留白算进照片。
+        guard thumb.image != nil, !thumb.bounds.isEmpty else { badge.isHidden = true; return }
+        let visible = thumb.drawnPictureFrame.intersection(thumb.bounds)
+        let frame = view.convert(visible, from: thumb)
+        let inset: CGFloat = min(frame.width, frame.height) < 78 ? 4 : 8
+        let fits = frame.width >= badge.frame.width + 2 * inset && frame.height >= badge.frame.height + 2 * inset
+        let wasVisible = !badge.isHidden && badge.frame.origin != .zero
+        badge.isHidden = !fits
+        guard !badge.isHidden else { return }
+        let origin = NSPoint(x: frame.minX + inset, y: frame.maxY - badge.frame.height - inset)
+        guard badge.frame.origin != origin else { return }
+        let layer = badge.layer
+        let previous = layer?.presentation()?.position ?? layer?.position
+        badge.setFrameOrigin(origin)
+        let duration = thumb.remainingTransition
+        guard wasVisible, duration > 0, let layer, let previous else {
+            layer?.removeAnimation(forKey: "livePhotoCorner")
+            return
+        }
+        // 和轮廓共用动画截止时间与曲线，快速反向切换从当前显示位置接续。
+        let motion = CABasicAnimation(keyPath: "position")
+        motion.fromValue = previous
+        motion.toValue = layer.position
+        motion.duration = duration
+        motion.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        layer.add(motion, forKey: "livePhotoCorner")
+    }
+
+    func configure(item: MediaItem, thumbnail: CGImage?, folderCollage: CGImage? = nil, isLive: Bool = false) {
         // 格子会被复用：上一个文件的拼贴只能留在"还是同一个文件夹"的时候，换了 URL 必须清掉。
         // 之前只在照片格子上清，于是换目录后文件夹格子还挂着上一个目录的拼贴。
         if representedURL != item.url {
-            thumb.cancelTransition()
+            cancelTransition()
             collageImage = nil
             folderImage = false
             folderRequestSize = 0
         }
         representedURL = item.url
+        setLiveBadge(isLive)
         usesDocumentIcon = MediaIcon.prefersDocumentIcon(for: item)
         // 目录在拼贴/图标底部显示覆盖标题；文件按「显示文件名」开关在照片区下方展示文件名。
         caption.stringValue = item.isDirectory ? item.name : ""
@@ -1534,7 +1681,7 @@ final class MediaGridItem: NSCollectionViewItem {
 
     private func updateCaptionAppearance() {
         let overlaysPhoto = folderImage && !caption.isHidden
-        caption.textColor = overlaysPhoto ? .white : Theme.primaryText
+        caption.textColor = overlaysPhoto ? .white : (emphasizesSelection ? Theme.accent : Theme.primaryText)
         setSubviewVisible(captionShade, visible: overlaysPhoto, below: caption)
         if !caption.isHidden {
             caption.wantsLayer = true
@@ -1581,15 +1728,18 @@ final class MediaGridItem: NSCollectionViewItem {
 
     /// 目录格子给拼贴描一条发丝线：四张图直接拼在一起会读成一张怪照片。
     private func updateFolderOutline() {
-        thumb.setOutline(selected: drawsSelection, folder: folderImage)
+        thumb.setOutline(selected: drawsSelection, emphasized: emphasizesSelection, folder: folderImage)
     }
 
     private func updateSelectionAppearance() {
-        // 选中是强调色描边，不是填色：`selectedContentBackgroundColor` 是强调色的满强度，
-        // 浅色模式下会把整格照片糊成一块纯色。
         captionShade.outlineInset = drawsSelection ? 3 : 1
         updateFolderOutline()
+        if !caption.isHidden { updateCaptionAppearance() }
         updateFileCaptionAppearance()
+    }
+
+    fileprivate func refreshSelectionColors() {
+        if drawsSelection { updateSelectionAppearance() }
     }
 
     private func updateFileCaptionAppearance() {
@@ -1599,7 +1749,7 @@ final class MediaGridItem: NSCollectionViewItem {
         fileCaptionFont = nextFont
         fileCaptionLayer.font = nextFont as CTFont
         fileCaptionLayer.fontSize = size
-        let color = drawsSelection ? Theme.primaryText : NSColor.secondaryLabelColor
+        let color = emphasizesSelection ? Theme.accent : (drawsSelection ? Theme.primaryText : .secondaryLabelColor)
         view.effectiveAppearance.performAsCurrentDrawingAppearance {
             fileCaptionLayer.foregroundColor = color.cgColor
         }
@@ -1641,8 +1791,27 @@ final class MediaGridItem: NSCollectionViewItem {
         return space.convert(thumb.outlineFrame, from: thumb)
     }
 
+    func transitionSource(in container: NSView, fallback: CGImage?) -> BrowserTransitionSource? {
+        guard !thumb.bounds.isEmpty, let image = thumb.image ?? fallback else { return nil }
+        let imageFrame: CGRect
+        let frame: CGRect
+        if thumb.image != nil, thumb.remainingTransition > 0 {
+            // A double-click during the fit/square animation starts at the visible crop.
+            imageFrame = thumb.presentedPictureFrame
+            frame = thumb.presentedOutlineFrame
+        } else {
+            imageFrame = BrowserTransitionSource.imageRect(for: image, in: thumb.bounds, fill: thumb.fillsTile)
+            frame = imageFrame.intersection(thumb.bounds)
+        }
+        return BrowserTransitionSource(image: image, frame: thumb.convert(frame, to: container),
+                                       imageFrame: thumb.convert(imageFrame, to: container),
+                                       cornerRadius: thumb.cornerRadius)
+    }
+
     // MARK: - 测试钩子
     var selectionBorderWidthForTesting: CGFloat { thumb.outlineWidthForTesting }
+    var selectionBorderColorForTesting: CGColor? { thumb.outlineColorForTesting }
+    var fileCaptionColorForTesting: CGColor? { fileCaptionLayer.foregroundColor }
     /// 时长胶囊在这一格坐标系里的位置；没有时长时是 nil。
     var durationBadgeFrameForTesting: CGRect? { durationBadge.isHidden ? nil : durationBadge.frame }
     /// 时长文字，空字符串表示没显示。
@@ -1664,8 +1833,8 @@ enum GridStyle: Int, CaseIterable {
 
     var title: String {
         switch self {
-        case .fit: return "适应"
-        case .square: return "正方形"
+        case .fit: return L("适应")
+        case .square: return L("正方形")
         }
     }
 
@@ -1703,10 +1872,10 @@ enum GridZoom: Int, CaseIterable {
 
     var title: String {
         switch self {
-        case .three: return "3 张"
-        case .five: return "5 张"
-        case .seven: return "7 张"
-        case .nine: return "9 张"
+        case .three: return L("3 张")
+        case .five: return L("5 张")
+        case .seven: return L("7 张")
+        case .nine: return L("9 张")
         }
     }
 
@@ -1816,9 +1985,50 @@ enum GridAnimation {
 }
 
 
+/// A file drag is independent of NSCollectionView's internal item reordering.
+/// The collection remains a destination for drops onto folders.
+private final class GridFileDragSource: NSObject, NSDraggingSource {
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        context == .withinApplication ? [.copy, .move] : .copy
+    }
+}
+
 /// Hit testing belongs to the collection, so both the icon and caption open the same item.
 final class NavigableCollectionView: NSCollectionView {
+    // CALayer stores resolved colors. Refresh only visible selections when
+    // focus, key window or the system accent changes.
+    private var hasSelectionFocus = false
+    fileprivate var emphasizesSelection: Bool { hasSelectionFocus && window?.isKeyWindow == true }
+
+    fileprivate func refreshSelectionColors() {
+        for case let item as MediaGridItem in visibleItems() { item.refreshSelectionColors() }
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        guard super.becomeFirstResponder() else { return false }
+        hasSelectionFocus = true
+        refreshSelectionColors()
+        return true
+    }
+
+    override func resignFirstResponder() -> Bool {
+        guard super.resignFirstResponder() else { return false }
+        hasSelectionFocus = false
+        refreshSelectionColors()
+        return true
+    }
+
     var onOpen: ((Int) -> Void)?
+    var onSingleClick: ((Int) -> Void)?
+    var onCancelMarquee: (() -> Void)?
+    var dragItems: ((Int, NSPoint) -> [NSDraggingItem])?
+    private var pressedItem: (index: Int, origin: NSPoint)?
+    private let fileDragSource = GridFileDragSource()
+    var startFileDrag: (NSView, [NSDraggingItem], NSEvent, NSDraggingSource) -> Void = { view, items, event, source in
+        let drag = view.beginDraggingSession(with: items, event: event, source: source)
+        drag.animatesToStartingPositionsOnCancelOrFail = false
+        drag.draggingFormation = .none
+    }
     /// 点（集合视图坐标）落在哪张照片本体上；空白返回 nil，交给 `onEmptyClick`。
     var photoHitTest: ((NSPoint) -> Int?)?
     /// 带 shift / command 的点击：区间与增减由控制器处理，返回 true 表示已消费这次点击。
@@ -1834,6 +2044,8 @@ final class NavigableCollectionView: NSCollectionView {
     private var marqueeLayer: CAShapeLayer?
 
     override func mouseDown(with event: NSEvent) {
+        cancelMarquee()
+        window?.makeFirstResponder(self)
         let point = convert(event.locationInWindow, from: nil)
         guard let index = photoHitTest?(point) else {
             // 留白：先记下起点，是「点一下」还是「框选」等 mouseUp 说了算。
@@ -1845,11 +2057,21 @@ final class NavigableCollectionView: NSCollectionView {
             return
         }
         if onClick?(index, event.modifierFlags) == true { return }
-        super.mouseDown(with: event)
+        pressedItem = (index, point)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let origin = marqueeOrigin else { return super.mouseDragged(with: event) }
+        let point = convert(event.locationInWindow, from: nil)
+        if let pressedItem {
+            guard hypot(point.x - pressedItem.origin.x, point.y - pressedItem.origin.y) >= marqueeThreshold else { return }
+            // A system drag may consume mouseUp. End our press *before* handing
+            // over control; the next mouseDown always performs a fresh hit test.
+            self.pressedItem = nil
+            guard let items = dragItems?(pressedItem.index, point), !items.isEmpty else { return }
+            startFileDrag(self, items, event, fileDragSource)
+            return
+        }
+        guard let origin = marqueeOrigin else { return }
         var rect = marqueeRect(from: origin, to: convert(event.locationInWindow, from: nil))
         guard marqueeLayer != nil || isMarquee(rect) else { return }
         if autoscroll(with: event) {
@@ -1861,10 +2083,15 @@ final class NavigableCollectionView: NSCollectionView {
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard let origin = marqueeOrigin else { return super.mouseUp(with: event) }
+        if let pressedItem {
+            self.pressedItem = nil
+            onSingleClick?(pressedItem.index)
+            return
+        }
+        guard let origin = marqueeOrigin else { return }
         let rect = marqueeRect(from: origin, to: convert(event.locationInWindow, from: nil))
         let dragged = marqueeLayer != nil || isMarquee(rect)
-        cancelMarquee()
+        removeMarquee()
         guard dragged else {
             onEmptyClick?()             // 只是点了一下空白：取消选择
             return
@@ -1877,6 +2104,12 @@ final class NavigableCollectionView: NSCollectionView {
     }
 
     func cancelMarquee() {
+        pressedItem = nil
+        if marqueeOrigin != nil { onCancelMarquee?() }
+        removeMarquee()
+    }
+
+    private func removeMarquee() {
         marqueeOrigin = nil
         marqueeLayer?.removeFromSuperlayer()
         marqueeLayer = nil

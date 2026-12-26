@@ -199,6 +199,49 @@ final class CoreRegressionTests: XCTestCase {
 
     // MARK: - Bounded-read thumbnails
 
+    func testOversizedListingUsesFileBackedThumbnailWithOrientation() throws {
+        // A stale listing can claim a large file even after a smaller file has replaced it.
+        // Exercise the large-source route without creating a huge fixture.
+        let photo = try writeJPEG(root.appendingPathComponent("portrait.jpg"), orientation: 6)
+        let fileBytes = try XCTUnwrap(photo.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+        let declared = Int64(ThumbnailDecoder.maximumBufferedSourceBytes) + 1
+        XCTAssertLessThan(fileBytes, ThumbnailDecoder.networkReadBudget)
+        XCTAssertEqual(ThumbnailDecoder.effectiveBudget(for: photo, requested: Int.max),
+                       ThumbnailDecoder.maximumBufferedSourceBytes)
+        let result = try ThumbnailDecoder.decode(url: photo, maxPixelSize: 192,
+                                                  readBudget: ThumbnailDecoder.networkReadBudget,
+                                                  satisfies: 512, knownFileSize: declared)
+        XCTAssertEqual(result.source, .full)
+        XCTAssertEqual(result.bytesRead, fileBytes)
+        XCTAssertEqual(result.sourceDimensions?.width, 800)
+        XCTAssertEqual(result.sourceDimensions?.height, 1200)
+        XCTAssertEqual(result.image.width, 128)
+        XCTAssertEqual(result.image.height, 192)
+
+        let renamed = root.appendingPathComponent("portrait.dng")
+        try fm.copyItem(at: photo, to: renamed)
+        let large = try PreviewDecoder.decode(url: renamed, maxPixelSize: 192)
+        XCTAssertEqual(large.image.width, result.image.width)
+        XCTAssertEqual(large.image.height, result.image.height)
+    }
+
+    func testThumbnailTailReadRemainsCancellable() throws {
+        let photo = try writeJPEG(root.appendingPathComponent("tail.jpg"))
+        let handle = try FileHandle(forWritingTo: photo)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(repeating: 0, count: 640 * 1024))
+        try handle.close()
+        var checks = 0
+        XCTAssertThrowsError(try ThumbnailDecoder.decode(url: photo, maxPixelSize: 256,
+                                                         readBudget: ThumbnailDecoder.networkReadBudget,
+                                                         satisfies: 512, shouldContinue: {
+            checks += 1
+            return checks <= 4
+        })) { error in
+            XCTAssertTrue(error is CancellationError)
+        }
+    }
+
     func testBoundedReadThumbnails() throws {
         let thumbnailFixture = library.appendingPathComponent("Photo1.jpg")
         let bounded = try ThumbnailDecoder.decode(url: thumbnailFixture, maxPixelSize: 256,

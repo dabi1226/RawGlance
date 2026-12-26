@@ -33,7 +33,7 @@ public struct VideoPosterInfo: Equatable, Sendable {
 
 /// Still frames and lengths for video files.
 ///
-/// The wall, the list and the filmstrip all draw a real frame for a video instead of a generic
+/// The wall and list both draw a real frame for a video instead of a generic
 /// film icon, and they need the length even when the frame has not been decoded yet (the tile
 /// shows the duration before the picture arrives). Both answers come from the same AVFoundation
 /// read, so they are kept together and cached per file version:
@@ -56,8 +56,8 @@ public final class VideoPosterStore {
         public let fileExtension: String
         public var errorDescription: String? {
             fileExtension.isEmpty
-                ? "这个视频容器系统无法解码，请用默认应用打开"
-                : "系统无法解码 .\(fileExtension) 视频，请用默认应用打开"
+                ? L("这个视频容器系统无法解码，请用默认应用打开")
+                : L("系统无法解码 .%@ 视频，请用默认应用打开", fileExtension)
         }
     }
 
@@ -84,6 +84,14 @@ public final class VideoPosterStore {
     /// window of decoded frames in memory, since the disk cache holds the tiles anyway.
     public init(memoryBudget: Int = 128 * 1024 * 1024) {
         cache.totalCostLimit = memoryBudget
+    }
+
+    public func removeAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        latestKeyByPath.removeAll()
+        unreadable.removeAll()
+        cache.removeAllObjects()
     }
 
     // MARK: - Info
@@ -190,23 +198,26 @@ public final class VideoPosterStore {
     /// A still frame from near the start of the video. Blocking: the thumbnail pipelines call it
     /// from their worker queue, and the answer is cached by file version and requested edge.
     public func poster(for url: URL, maxPixelSize: Int,
-                       stamp: (size: Int64, modified: TimeInterval)? = nil) throws -> Poster {
+                       stamp: (size: Int64, modified: TimeInterval)? = nil,
+                       shouldContinue: () -> Bool = { true }) throws -> Poster {
+        guard shouldContinue() else { throw CancellationError() }
         let edge = max(1, maxPixelSize)
         let path = url.standardizedFileURL.path
         let key = Self.makeKey(path: path, stamp: stamp ?? ThumbnailCache.stamp(of: url))
         if let hit = cache.object(forKey: key), let image = hit.image, hit.edge >= edge {
             return Poster(image: image, info: hit.info, edge: hit.edge)
         }
-        return try decode(url: url, path: path, edge: edge, key: key)
+        return try decode(url: url, path: path, edge: edge, key: key, shouldContinue: shouldContinue)
     }
 
-    private func decode(url: URL, path: String, edge: Int, key: NSString) throws -> Poster {
+    private func decode(url: URL, path: String, edge: Int, key: NSString, shouldContinue: () -> Bool) throws -> Poster {
         let fileExtension = url.pathExtension.lowercased()
         guard MediaKind.isNativelyPlayable(videoExtension: fileExtension) else {
             throw UnsupportedContainer(fileExtension: fileExtension)
         }
         let asset = AVURLAsset(url: url)
-        let duration = VideoPosterStore.loadDuration(asset)
+        let duration = try VideoPosterStore.loadDuration(asset, shouldContinue: shouldContinue)
+        guard shouldContinue() else { throw CancellationError() }
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: edge, height: edge)
@@ -218,11 +229,13 @@ public final class VideoPosterStore {
         // A frame at zero is very often black; ten percent in, capped at five seconds, lands on
         // real content for anything longer than a blink.
         let seconds = duration.isFinite && duration > 0 ? min(max(duration * 0.1, 0), 5) : 1
-        guard let image = VideoPosterStore.stillImage(generator, at: CMTime(seconds: seconds, preferredTimescale: 600)) else {
+        guard let image = try VideoPosterStore.stillImage(generator, at: CMTime(seconds: seconds, preferredTimescale: 600),
+                                                          shouldContinue: shouldContinue) else {
             throw NSError(domain: "PhotoBrowser.VideoPoster", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: "无法读取视频画面"
+                NSLocalizedDescriptionKey: L("无法读取视频画面")
             ])
         }
+        guard shouldContinue() else { throw CancellationError() }
         let poster = Poster(image: image,
                             info: VideoPosterInfo(duration: duration,
                                                   pixelSize: CGSize(width: image.width, height: image.height)),
@@ -254,37 +267,53 @@ public final class VideoPosterStore {
 
     /// The pipelines decode on plain dispatch queues, so the async AVFoundation APIs are awaited
     /// behind a semaphore. Never call this from the main thread.
-    private static func loadDuration(_ asset: AVURLAsset) -> Double {
+    /// 文件已滚出需求范围时释放解码槽位。按原超时封顶，避免长视频占住整个缩略图管线。
+    private static func wait(_ signal: DispatchSemaphore, seconds: Int, shouldContinue: () -> Bool) throws -> Bool {
+        let deadline = DispatchTime.now() + .seconds(seconds)
+        while shouldContinue() {
+            if signal.wait(timeout: min(deadline, .now() + .milliseconds(20))) == .success { return true }
+            if DispatchTime.now() >= deadline { return false }
+        }
+        throw CancellationError()
+    }
+
+    private static func loadDuration(_ asset: AVURLAsset, shouldContinue: () -> Bool = { true }) throws -> Double {
+        guard shouldContinue() else { throw CancellationError() }
         var seconds = 0.0
         let semaphore = DispatchSemaphore(value: 0)
-        Task {
+        let task = Task {
             seconds = (try? await asset.load(.duration).seconds) ?? 0
             semaphore.signal()
         }
-        guard semaphore.wait(timeout: .now() + 15) == .success else { return 0 }
-        return seconds
+        defer { task.cancel() }
+        return try wait(semaphore, seconds: 15, shouldContinue: shouldContinue) ? seconds : 0
     }
 
-    private static func stillImage(_ generator: AVAssetImageGenerator, at time: CMTime) -> CGImage? {
+    private static func stillImage(_ generator: AVAssetImageGenerator, at time: CMTime,
+                                   shouldContinue: () -> Bool) throws -> CGImage? {
+        guard shouldContinue() else { throw CancellationError() }
         var image: CGImage?
         let semaphore = DispatchSemaphore(value: 0)
-        Task {
+        let task = Task {
             image = try? await generator.image(at: time).image
             semaphore.signal()
         }
-        guard semaphore.wait(timeout: .now() + 30) == .success else { return nil }
-        return image
+        defer {
+            task.cancel()
+            generator.cancelAllCGImageGeneration()
+        }
+        return try wait(semaphore, seconds: 30, shouldContinue: shouldContinue) ? image : nil
     }
 
     /// Used by the asynchronous path, which has no frame to decode.
     private static func readInfo(url: URL) throws -> VideoPosterInfo {
         let asset = AVURLAsset(url: url)
-        let duration = VideoPosterStore.loadDuration(asset)
+        let duration = try VideoPosterStore.loadDuration(asset)
         let track = try? VideoPosterStore.loadFirstVideoTrack(asset)
         let size = track.map { $0.1 } ?? .zero
         guard duration > 0 || size.width > 0 else {
             throw NSError(domain: "PhotoBrowser.VideoPoster", code: 2, userInfo: [
-                NSLocalizedDescriptionKey: "无法读取视频信息"
+                NSLocalizedDescriptionKey: L("无法读取视频信息")
             ])
         }
         return VideoPosterInfo(duration: duration, pixelSize: size)
@@ -311,13 +340,13 @@ public final class VideoPosterStore {
         }
         guard semaphore.wait(timeout: .now() + 15) == .success else {
             throw NSError(domain: "PhotoBrowser.VideoPoster", code: 3, userInfo: [
-                NSLocalizedDescriptionKey: "读取视频轨道超时"
+                NSLocalizedDescriptionKey: L("读取视频轨道超时")
             ])
         }
         if let thrown { throw thrown }
         guard let result else {
             throw NSError(domain: "PhotoBrowser.VideoPoster", code: 4, userInfo: [
-                NSLocalizedDescriptionKey: "这个文件没有视频轨道"
+                NSLocalizedDescriptionKey: L("这个文件没有视频轨道")
             ])
         }
         return result

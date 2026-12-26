@@ -98,11 +98,11 @@ enum OpenWithResolver {
     }
 
     static func localizedKindDescription(for item: MediaItem) -> String {
-        if item.isDirectory { return "文件夹" }
+        if item.isDirectory { return L("文件夹") }
         let ext = item.url.pathExtension
         if let utType = contentType(forExtension: ext),
            let localized = utType.localizedDescription, !localized.isEmpty {
-            return ext.isEmpty ? localized : "\(localized)（.\(ext.uppercased())）"
+            return ext.isEmpty ? localized : L("%@（.%@）", localized, ext.uppercased())
         }
         if !ext.isEmpty {
             return "\(ext.uppercased()) \(item.kind.localizedName)"
@@ -152,7 +152,6 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
     private let mediaSpecsRowsStack = NSStackView()
 
     private var openWithCard: NSView!
-    private let openWithHintLabel = NSTextField(wrappingLabelWithString: "")
     private let appPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let changeAllButton = NSButton()
     private let openNowButton = NSButton()
@@ -257,9 +256,9 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
         rootStack.translatesAutoresizingMaskIntoConstraints = false
 
         let headerCard = buildHeaderView()
-        generalCard = buildSectionCard(title: "通用", content: buildGeneralContent())
-        mediaSpecsCard = buildSectionCard(title: "更多信息", content: mediaSpecsRowsStack)
-        openWithCard = buildSectionCard(title: "打开方式", content: buildOpenWithContent())
+        generalCard = buildSectionCard(title: L("通用"), content: buildGeneralContent())
+        mediaSpecsCard = buildSectionCard(title: L("更多信息"), content: mediaSpecsRowsStack)
+        openWithCard = buildSectionCard(title: L("打开方式"), content: buildOpenWithContent())
 
         mediaSpecsRowsStack.orientation = .vertical
         mediaSpecsRowsStack.alignment = .leading
@@ -342,14 +341,14 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
         generalRowsStack.spacing = 6
         generalRowsStack.translatesAutoresizingMaskIntoConstraints = false
 
-        copyPathButton.title = "复制路径"
+        copyPathButton.title = L("复制路径")
         copyPathButton.bezelStyle = .rounded
         copyPathButton.controlSize = .small
         copyPathButton.font = .systemFont(ofSize: 11)
         copyPathButton.target = self
         copyPathButton.action = #selector(copyPathPressed)
 
-        revealFinderButton.title = "在访达中显示"
+        revealFinderButton.title = L("在访达中显示")
         revealFinderButton.bezelStyle = .rounded
         revealFinderButton.controlSize = .small
         revealFinderButton.font = .systemFont(ofSize: 11)
@@ -371,22 +370,18 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
     }
 
     private func buildOpenWithContent() -> NSView {
-        openWithHintLabel.font = .systemFont(ofSize: 11.5)
-        openWithHintLabel.textColor = Theme.secondaryText
-        openWithHintLabel.translatesAutoresizingMaskIntoConstraints = false
-
         appPopup.target = self
         appPopup.action = #selector(openWithPopupChanged(_:))
         appPopup.translatesAutoresizingMaskIntoConstraints = false
 
-        changeAllButton.title = "全部更改…"
+        changeAllButton.title = L("全部更改…")
         changeAllButton.bezelStyle = .rounded
         changeAllButton.controlSize = .regular
         changeAllButton.target = self
         changeAllButton.action = #selector(changeAllPressed)
-        changeAllButton.toolTip = "将这台 Mac 上所有同扩展名文件都改为默认使用所选应用打开（不修改照片原文件）"
+        changeAllButton.toolTip = L("更改此类文件的默认打开方式")
 
-        openNowButton.title = "用此应用打开"
+        openNowButton.title = L("用此应用打开")
         openNowButton.bezelStyle = .rounded
         openNowButton.controlSize = .regular
         openNowButton.target = self
@@ -402,14 +397,13 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
         openWithFeedbackLabel.isHidden = true
         openWithFeedbackLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        let stack = NSStackView(views: [openWithHintLabel, appPopup, buttons, openWithFeedbackLabel])
+        let stack = NSStackView(views: [appPopup, buttons, openWithFeedbackLabel])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
         stack.detachesHiddenViews = true
         stack.translatesAutoresizingMaskIntoConstraints = false
         appPopup.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        openWithHintLabel.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         openWithFeedbackLabel.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         return stack
     }
@@ -456,17 +450,26 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
         }
     }
 
+    private static let keyColumnWidth: CGFloat = {
+        let font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        let labels = [L("种类"), L("大小"), L("位置"), L("创建时间"), L("修改时间"), L("存储卷"),
+                      L("包含"), L("总大小"), L("时间范围"), L("媒体信息"), L("规格"), L("帧尺寸"),
+                      L("时长"), L("尺寸"), L("相机"), L("镜头"), L("曝光"), L("色彩空间"), L("拍摄时间")]
+        let width = labels.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
+        return min(116, max(66, ceil(width) + 5))
+    }()
+
     @discardableResult
     private func addKeyValueRow(to stack: NSStackView, label: String, value: String, record: Bool = true) -> NSTextField {
         if record {
             recordedSummaryFields.append((label: label, value: value))
         }
-        let keyField = NSTextField(labelWithString: label)
+        let keyField = NSTextField(wrappingLabelWithString: label)
         keyField.font = .systemFont(ofSize: 11.5, weight: .medium)
         keyField.textColor = Theme.secondaryText
         keyField.alignment = .right
         keyField.translatesAutoresizingMaskIntoConstraints = false
-        keyField.widthAnchor.constraint(equalToConstant: 66).isActive = true
+        keyField.widthAnchor.constraint(equalToConstant: Self.keyColumnWidth).isActive = true
 
         let valueField = NSTextField(wrappingLabelWithString: value)
         valueField.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
@@ -483,7 +486,7 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
         row.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(row)
         row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        dynamicValueFields[label] = valueField
+        if record { dynamicValueFields[label] = valueField }
         return valueField
     }
 
@@ -499,7 +502,19 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
     private static func formattedByteSize(_ bytes: Int64) -> String {
         let human = byteFormatter.string(fromByteCount: bytes)
         let exact = exactNumberFormatter.string(from: NSNumber(value: bytes)) ?? "\(bytes)"
-        return "\(human)（\(exact) 字节）"
+        return bytes == 1 ? L("%@（1 字节）", human) : L("%@（%@ 字节）", human, exact)
+    }
+
+    /// 已知清单和后台读取的目录采用相同的统计范围与单复数规则。
+    private static func folderSummary(_ entries: [MediaItem]) -> (subtitle: String, size: String) {
+        let files = entries.filter { !$0.isDirectory }
+        let folders = entries.count - files.count
+        let total = files.reduce(Int64(0)) { $0 + $1.size }
+        let fileText = files.count == 1 ? L("1 个文件") : L("%@ 个文件", String(files.count))
+        let folderText = folders == 1 ? L("1 个子文件夹") : L("%@ 个子文件夹", String(folders))
+        let breakdown = folders > 0 ? L("%@、%@", fileText, folderText) : fileText
+        let subtitle = entries.count == 1 ? L("文件夹 · 1 项") : L("文件夹 · %@ 项", String(entries.count))
+        return (subtitle, L("%@（当前层 %@）", formattedByteSize(total), breakdown))
     }
 
     // MARK: - Configurations
@@ -515,7 +530,7 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
 
     private func configureForSingleFile(_ item: MediaItem, volume: VolumeKind, token: Int) {
         resetCommonState()
-        window?.title = "\(item.name) 简介"
+        window?.title = L("%@ 简介", item.name)
         targetFileURLs = [item.url]
         primaryPathForCopy = item.url.path
         revealURLs = [item.url]
@@ -525,12 +540,12 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
         subtitleLabel.stringValue = "\(item.kind.localizedName) · \(Self.byteFormatter.string(fromByteCount: item.size))"
         applyPreviewIcon(for: item, token: token)
 
-        addKeyValueRow(to: generalRowsStack, label: "种类", value: kindText)
-        addKeyValueRow(to: generalRowsStack, label: "大小", value: Self.formattedByteSize(item.size))
-        addKeyValueRow(to: generalRowsStack, label: "位置", value: item.url.deletingLastPathComponent().path)
-        addKeyValueRow(to: generalRowsStack, label: "创建时间", value: Self.dateFormatter.string(from: item.created))
-        addKeyValueRow(to: generalRowsStack, label: "修改时间", value: Self.dateFormatter.string(from: item.modified))
-        addKeyValueRow(to: generalRowsStack, label: "存储卷", value: volume == .network ? "网络共享卷" : "本地磁盘")
+        addKeyValueRow(to: generalRowsStack, label: L("种类"), value: kindText)
+        addKeyValueRow(to: generalRowsStack, label: L("大小"), value: Self.formattedByteSize(item.size))
+        addKeyValueRow(to: generalRowsStack, label: L("位置"), value: item.url.deletingLastPathComponent().path)
+        addKeyValueRow(to: generalRowsStack, label: L("创建时间"), value: Self.dateFormatter.string(from: item.created))
+        addKeyValueRow(to: generalRowsStack, label: L("修改时间"), value: Self.dateFormatter.string(from: item.modified))
+        addKeyValueRow(to: generalRowsStack, label: L("存储卷"), value: volume == .network ? L("网络共享卷") : L("本地磁盘"))
         probeVolumeDetailsAsync(for: item.url, fallbackVolume: volume, token: token)
 
         if item.kind.isMedia {
@@ -549,39 +564,34 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
         resetCommonState()
         let folderURL = url.standardizedFileURL
         let name = item?.name ?? (folderURL.lastPathComponent.isEmpty ? folderURL.path : folderURL.lastPathComponent)
-        window?.title = "\(name) 简介"
+        window?.title = L("%@ 简介", name)
         targetFileURLs = []
         primaryPathForCopy = folderURL.path
         revealURLs = [folderURL]
 
-        previewImageView.image = NSImage(systemSymbolName: "folder.fill", accessibilityDescription: "文件夹")?
+        previewImageView.image = NSImage(systemSymbolName: "folder.fill", accessibilityDescription: L("文件夹"))?
             .withSymbolConfiguration(.init(pointSize: 40, weight: .regular))
         previewImageView.contentTintColor = Theme.accent
         titleLabel.stringValue = name
 
         let sizePlaceholder: String
         if let knownListing {
-            let files = knownListing.filter { !$0.isDirectory }
-            let folders = knownListing.count - files.count
-            let totalBytes = files.reduce(Int64(0)) { $0 + $1.size }
-            let breakdown = folders > 0
-                ? "\(files.count) 个文件、\(folders) 个子文件夹"
-                : "\(files.count) 个文件"
-            sizePlaceholder = "\(Self.formattedByteSize(totalBytes))（当前层 \(breakdown)）"
-            subtitleLabel.stringValue = "文件夹 · \(knownListing.count) 项"
+            let summary = Self.folderSummary(knownListing)
+            sizePlaceholder = summary.size
+            subtitleLabel.stringValue = summary.subtitle
         } else {
-            sizePlaceholder = "正在统计直属项目…"
-            subtitleLabel.stringValue = "文件夹"
+            sizePlaceholder = L("正在统计直属项目…")
+            subtitleLabel.stringValue = L("文件夹")
         }
 
-        addKeyValueRow(to: generalRowsStack, label: "种类", value: "文件夹")
-        addKeyValueRow(to: generalRowsStack, label: "大小", value: sizePlaceholder)
-        addKeyValueRow(to: generalRowsStack, label: "位置", value: folderURL.deletingLastPathComponent().path)
+        addKeyValueRow(to: generalRowsStack, label: L("种类"), value: L("文件夹"))
+        addKeyValueRow(to: generalRowsStack, label: L("大小"), value: sizePlaceholder)
+        addKeyValueRow(to: generalRowsStack, label: L("位置"), value: folderURL.deletingLastPathComponent().path)
         if let item {
-            addKeyValueRow(to: generalRowsStack, label: "创建时间", value: Self.dateFormatter.string(from: item.created))
-            addKeyValueRow(to: generalRowsStack, label: "修改时间", value: Self.dateFormatter.string(from: item.modified))
+            addKeyValueRow(to: generalRowsStack, label: L("创建时间"), value: Self.dateFormatter.string(from: item.created))
+            addKeyValueRow(to: generalRowsStack, label: L("修改时间"), value: Self.dateFormatter.string(from: item.modified))
         }
-        addKeyValueRow(to: generalRowsStack, label: "存储卷", value: volume == .network ? "网络共享卷" : "本地磁盘")
+        addKeyValueRow(to: generalRowsStack, label: L("存储卷"), value: volume == .network ? L("网络共享卷") : L("本地磁盘"))
 
         mediaSpecsCard.isHidden = true
         openWithCard.isHidden = true
@@ -593,18 +603,12 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
                 DispatchQueue.main.async {
                     guard let self, self.generation == token else { return }
                     guard let entries = scanned else {
-                        self.updateRecordedField(label: "大小", value: "无法读取目录内容")
+                        self.updateRecordedField(label: L("大小"), value: L("无法读取目录内容"))
                         return
                     }
-                    let files = entries.filter { !$0.isDirectory }
-                    let folders = entries.count - files.count
-                    let totalBytes = files.reduce(Int64(0)) { $0 + $1.size }
-                    let breakdown = folders > 0
-                        ? "\(files.count) 个文件、\(folders) 个子文件夹"
-                        : "\(files.count) 个文件"
-                    self.subtitleLabel.stringValue = "文件夹 · \(entries.count) 项"
-                    self.updateRecordedField(label: "大小",
-                                             value: "\(Self.formattedByteSize(totalBytes))（当前层 \(breakdown)）")
+                    let summary = Self.folderSummary(entries)
+                    self.subtitleLabel.stringValue = summary.subtitle
+                    self.updateRecordedField(label: L("大小"), value: summary.size)
                 }
             }
         }
@@ -613,7 +617,7 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
     private func configureForMultipleItems(_ items: [MediaItem], directory: URL?,
                                            volume: VolumeKind, token: Int) {
         resetCommonState()
-        window?.title = "\(items.count) 个项目 简介"
+        window?.title = L("%@ 个项目 简介", String(items.count))
         let files = items.filter { !$0.isDirectory }
         let folders = items.count - files.count
         targetFileURLs = files.map(\.url)
@@ -622,13 +626,13 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
         primaryPathForCopy = items.map(\.url.path).joined(separator: "\n")
 
         previewImageView.image = NSImage(systemSymbolName: "square.stack.3d.up.fill",
-                                         accessibilityDescription: "多个项目")?
+                                         accessibilityDescription: L("多个项目"))?
             .withSymbolConfiguration(.init(pointSize: 38, weight: .regular))
         previewImageView.contentTintColor = Theme.accent
 
         let totalBytes = files.reduce(Int64(0)) { $0 + $1.size }
-        titleLabel.stringValue = "已选 \(items.count) 个项目"
-        subtitleLabel.stringValue = "共 \(Self.byteFormatter.string(fromByteCount: totalBytes))"
+        titleLabel.stringValue = L("已选 %@ 个项目", String(items.count))
+        subtitleLabel.stringValue = L("共 %@", Self.byteFormatter.string(fromByteCount: totalBytes))
 
         var parts: [String] = []
         let imageCount = files.filter { $0.kind == .image }.count
@@ -636,24 +640,25 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
         let videoCount = files.filter { $0.kind == .video }.count
         let audioCount = files.filter { $0.kind == .audio }.count
         let otherCount = files.filter { $0.kind == .other }.count
-        if imageCount > 0 { parts.append("\(imageCount) 张图片") }
-        if rawCount > 0 { parts.append("\(rawCount) 张 RAW") }
-        if videoCount > 0 { parts.append("\(videoCount) 个视频") }
-        if audioCount > 0 { parts.append("\(audioCount) 个音频") }
-        if otherCount > 0 { parts.append("\(otherCount) 个其他文件") }
-        if folders > 0 { parts.append("\(folders) 个文件夹") }
+        if imageCount > 0 { parts.append(imageCount == 1 ? L("1 张图片") : L("%@ 张图片", String(imageCount))) }
+        if rawCount > 0 { parts.append(rawCount == 1 ? L("1 张 RAW") : L("%@ 张 RAW", String(rawCount))) }
+        if videoCount > 0 { parts.append(videoCount == 1 ? L("1 个视频") : L("%@ 个视频", String(videoCount))) }
+        if audioCount > 0 { parts.append(audioCount == 1 ? L("1 个音频") : L("%@ 个音频", String(audioCount))) }
+        if otherCount > 0 { parts.append(otherCount == 1 ? L("1 个其他文件") : L("%@ 个其他文件", String(otherCount))) }
+        if folders > 0 { parts.append(folders == 1 ? L("1 个文件夹") : L("%@ 个文件夹", String(folders))) }
 
-        addKeyValueRow(to: generalRowsStack, label: "包含", value: parts.joined(separator: " · "))
-        let sizeSuffix = folders > 0 ? "（不含所选子文件夹内部大小）" : ""
-        addKeyValueRow(to: generalRowsStack, label: "总大小", value: Self.formattedByteSize(totalBytes) + sizeSuffix)
+        addKeyValueRow(to: generalRowsStack, label: L("包含"), value: parts.joined(separator: " · "))
+        let size = Self.formattedByteSize(totalBytes)
+        addKeyValueRow(to: generalRowsStack, label: L("总大小"),
+                       value: folders > 0 ? L("%@（不含所选子文件夹内部大小）", size) : size)
         if !parentPath.isEmpty {
-            addKeyValueRow(to: generalRowsStack, label: "位置", value: parentPath)
+            addKeyValueRow(to: generalRowsStack, label: L("位置"), value: parentPath)
         }
         if let earliest = items.map(\.created).min(), let latest = items.map(\.modified).max() {
-            addKeyValueRow(to: generalRowsStack, label: "时间范围",
-                           value: "\(Self.dateFormatter.string(from: earliest)) 至\n\(Self.dateFormatter.string(from: latest))")
+            addKeyValueRow(to: generalRowsStack, label: L("时间范围"),
+                           value: L("%@ 至\n%@", Self.dateFormatter.string(from: earliest), Self.dateFormatter.string(from: latest)))
         }
-        addKeyValueRow(to: generalRowsStack, label: "存储卷", value: volume == .network ? "网络共享卷" : "本地磁盘")
+        addKeyValueRow(to: generalRowsStack, label: L("存储卷"), value: volume == .network ? L("网络共享卷") : L("本地磁盘"))
         if let firstURL = items.first?.url {
             probeVolumeDetailsAsync(for: firstURL, fallbackVolume: volume, token: token)
         }
@@ -721,19 +726,19 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
             }
             let isLocal = values.volumeIsLocal ?? fallbackIsLocal
             if let format = values.volumeLocalizedFormatDescription, !format.isEmpty {
-                segments.append(isLocal ? "本地磁盘（\(format)）" : "网络共享（\(format)）")
+                segments.append(isLocal ? L("本地磁盘（%@）", format) : L("网络共享（%@）", format))
             } else {
-                segments.append(isLocal ? "本地磁盘" : "网络共享卷")
+                segments.append(isLocal ? L("本地磁盘") : L("网络共享卷"))
             }
             if values.volumeIsReadOnly == true || values.isWritable == false {
-                segments.append("只读")
+                segments.append(L("只读"))
             } else {
-                segments.append("可读写")
+                segments.append(L("可读写"))
             }
             let text = segments.joined(separator: " · ")
             DispatchQueue.main.async {
                 guard let self, self.generation == token else { return }
-                self.updateRecordedField(label: "存储卷", value: text)
+                self.updateRecordedField(label: L("存储卷"), value: text)
             }
         }
     }
@@ -744,7 +749,7 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
             if let info = VideoPosterStore.shared.cachedInfo(for: item.url, stamp: stamp) {
                 renderVideoSpecs(info)
             } else {
-                addKeyValueRow(to: mediaSpecsRowsStack, label: "媒体信息", value: "正在读取…", record: false)
+                addKeyValueRow(to: mediaSpecsRowsStack, label: L("媒体信息"), value: L("正在读取…"), record: false)
                 VideoPosterStore.shared.info(for: item.url, stamp: stamp) { [weak self] info in
                     guard let self, self.generation == token else { return }
                     self.clearStack(self.mediaSpecsRowsStack)
@@ -764,7 +769,7 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
             return
         }
 
-        addKeyValueRow(to: mediaSpecsRowsStack, label: "规格", value: "正在读取头部信息…", record: false)
+        addKeyValueRow(to: mediaSpecsRowsStack, label: L("规格"), value: L("正在读取头部信息…"), record: false)
         if MetadataStore.shared.isAvailable {
             MetadataStore.shared.request(for: item.url, stamp: stamp) { [weak self] result in
                 guard let self, self.generation == token else { return }
@@ -782,11 +787,11 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
 
     private func renderVideoSpecs(_ info: VideoPosterInfo) {
         if info.pixelSize.width > 0, info.pixelSize.height > 0 {
-            addKeyValueRow(to: mediaSpecsRowsStack, label: "帧尺寸",
+            addKeyValueRow(to: mediaSpecsRowsStack, label: L("帧尺寸"),
                            value: "\(Int(info.pixelSize.width)) × \(Int(info.pixelSize.height))", record: false)
         }
         if info.hasDuration {
-            addKeyValueRow(to: mediaSpecsRowsStack, label: "时长", value: info.durationText, record: false)
+            addKeyValueRow(to: mediaSpecsRowsStack, label: L("时长"), value: info.durationText, record: false)
         }
         if mediaSpecsRowsStack.arrangedSubviews.isEmpty {
             mediaSpecsCard.isHidden = true
@@ -806,18 +811,18 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
 
         if let size = tag(["ImageSize"]) {
             let normalized = size.replacingOccurrences(of: "x", with: " × ")
-            addKeyValueRow(to: mediaSpecsRowsStack, label: "尺寸", value: normalized, record: false)
+            addKeyValueRow(to: mediaSpecsRowsStack, label: L("尺寸"), value: normalized, record: false)
         } else if let w = tag(["ExifImageWidth", "ImageWidth"]),
                   let h = tag(["ExifImageHeight", "ImageHeight"]) {
-            addKeyValueRow(to: mediaSpecsRowsStack, label: "尺寸", value: "\(w) × \(h)", record: false)
+            addKeyValueRow(to: mediaSpecsRowsStack, label: L("尺寸"), value: "\(w) × \(h)", record: false)
         }
 
         let camera = [tag(["Make"]), tag(["Model"])].compactMap { $0 }.joined(separator: " ")
         if !camera.isEmpty {
-            addKeyValueRow(to: mediaSpecsRowsStack, label: "相机", value: camera, record: false)
+            addKeyValueRow(to: mediaSpecsRowsStack, label: L("相机"), value: camera, record: false)
         }
         if let lens = tag(["LensModel", "LensID", "Lens"]) {
-            addKeyValueRow(to: mediaSpecsRowsStack, label: "镜头", value: lens, record: false)
+            addKeyValueRow(to: mediaSpecsRowsStack, label: L("镜头"), value: lens, record: false)
         }
 
         var exposure: [String] = []
@@ -830,14 +835,14 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
         }
         if let iso = tag(["ISO"]) { exposure.append("ISO \(iso)") }
         if !exposure.isEmpty {
-            addKeyValueRow(to: mediaSpecsRowsStack, label: "曝光", value: exposure.joined(separator: " · "), record: false)
+            addKeyValueRow(to: mediaSpecsRowsStack, label: L("曝光"), value: exposure.joined(separator: " · "), record: false)
         }
 
         if let profile = tag(["ProfileDescription", "ColorSpace"]) {
-            addKeyValueRow(to: mediaSpecsRowsStack, label: "色彩空间", value: profile, record: false)
+            addKeyValueRow(to: mediaSpecsRowsStack, label: L("色彩空间"), value: profile, record: false)
         }
         if let taken = tag(["DateTimeOriginal", "CreateDate"]) {
-            addKeyValueRow(to: mediaSpecsRowsStack, label: "拍摄时间", value: taken, record: false)
+            addKeyValueRow(to: mediaSpecsRowsStack, label: L("拍摄时间"), value: taken, record: false)
         }
         if mediaSpecsRowsStack.arrangedSubviews.isEmpty {
             mediaSpecsCard.isHidden = true
@@ -865,11 +870,11 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
                 guard let self, self.generation == token else { return }
                 self.clearStack(self.mediaSpecsRowsStack)
                 if let width, let height, width > 0, height > 0 {
-                    self.addKeyValueRow(to: self.mediaSpecsRowsStack, label: "尺寸",
+                    self.addKeyValueRow(to: self.mediaSpecsRowsStack, label: L("尺寸"),
                                         value: "\(width) × \(height)", record: false)
                 }
                 if let profile, !profile.isEmpty {
-                    self.addKeyValueRow(to: self.mediaSpecsRowsStack, label: "色彩空间",
+                    self.addKeyValueRow(to: self.mediaSpecsRowsStack, label: L("色彩空间"),
                                         value: profile, record: false)
                 }
                 if self.mediaSpecsRowsStack.arrangedSubviews.isEmpty {
@@ -887,13 +892,6 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
         currentExtension = resolution.fileExtension
         currentDefaultAppURL = resolution.defaultAppURL
 
-        let extUpper = currentExtension.uppercased()
-        if !extUpper.isEmpty {
-            openWithHintLabel.stringValue = "打开 .\(extUpper) 文件的应用程序（修改默认关联仅更新系统设置，不改动照片原文件）："
-        } else {
-            openWithHintLabel.stringValue = "选择用于打开此类文件的应用程序："
-        }
-
         rebuildOpenWithMenu(candidates: resolution.candidates, selecting: resolution.defaultAppURL)
     }
 
@@ -903,7 +901,7 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
 
         let menu = NSMenu()
         for (index, candidate) in candidates.enumerated() {
-            let title = candidate.isDefault ? "\(candidate.name)（默认）" : candidate.name
+            let title = candidate.isDefault ? L("%@（默认）", candidate.name) : candidate.name
             let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
             item.image = OpenWithResolver.applicationIcon(for: candidate.url)
             item.tag = index
@@ -916,7 +914,7 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
         if !candidates.isEmpty {
             menu.addItem(.separator())
         }
-        let other = NSMenuItem(title: "其他…", action: nil, keyEquivalent: "")
+        let other = NSMenuItem(title: L("其他…"), action: nil, keyEquivalent: "")
         other.tag = Self.otherMenuTag
         menu.addItem(other)
 
@@ -972,8 +970,8 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
         panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
-        panel.message = "选择用于打开此类文件的应用程序"
-        panel.prompt = "选择"
+        panel.message = L("选择用于打开此类文件的应用程序")
+        panel.prompt = L("选择")
         let handleSelection: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard let self, response == .OK, let picked = panel.url?.standardizedFileURL else { return }
             self.selectOrInsertCustomApplication(picked)
@@ -1015,10 +1013,10 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
             ? (utType.localizedDescription ?? utType.identifier)
             : ".\(currentExtension.uppercased())"
         let alert = NSAlert()
-        alert.messageText = "要将所有「\(extLabel)」文件都更改为默认使用「\(appName)」打开吗？"
-        alert.informativeText = "此更改将应用于这台 Mac 上所有扩展名为 \(extLabel) 的文件（仅更新 macOS 系统关联，不会改动任何照片原文件或写入 NAS 隐藏属性）。"
-        alert.addButton(withTitle: "全部更改")
-        alert.addButton(withTitle: "取消")
+        alert.messageText = L("默认用「%@」打开 %@ 文件？", appName, extLabel)
+        alert.informativeText = L("此更改将应用到这台 Mac 上的所有 %@ 文件。", extLabel)
+        alert.addButton(withTitle: L("全部更改"))
+        alert.addButton(withTitle: L("取消"))
         if let window {
             alert.beginSheetModal(for: window) { [weak self] response in
                 guard response == .alertFirstButtonReturn else { return }
@@ -1038,7 +1036,7 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
                 guard let self else { completion?(error); return }
                 if let error {
                     self.openWithFeedbackLabel.textColor = .systemRed
-                    self.openWithFeedbackLabel.stringValue = "更改默认打开方式失败：\(error.localizedDescription)"
+                    self.openWithFeedbackLabel.stringValue = L("更改默认打开方式失败：%@", error.localizedDescription)
                     self.openWithFeedbackLabel.isHidden = false
                     self.syncOpenWithButtons()
                 } else {
@@ -1046,11 +1044,16 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
                     if let sample = self.targetFileURLs.first {
                         self.configureOpenWith(representativeURL: sample, overrideDefault: std)
                     }
-                    let extText = self.currentExtension.isEmpty ? "此类文件" : ".\(self.currentExtension.uppercased())"
+                    let extText = self.currentExtension.isEmpty ? L("此类文件") : ".\(self.currentExtension.uppercased())"
                     self.openWithFeedbackLabel.textColor = Theme.secondaryText
-                    self.openWithFeedbackLabel.stringValue = "已将所有 \(extText) 文件默认设为使用「\(appName)」打开。"
+                    let result = L("%@ 默认使用「%@」打开", extText, appName)
+                    self.openWithFeedbackLabel.stringValue = result
                     self.openWithFeedbackLabel.isHidden = false
-                    self.browser?.reportStatusFromAuxiliaryWindow("已将 \(extText) 默认打开方式设为「\(appName)」")
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                        if self?.openWithFeedbackLabel.stringValue == result {
+                            self?.openWithFeedbackLabel.isHidden = true
+                        }
+                    }
                 }
                 completion?(error)
             }
@@ -1064,7 +1067,7 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
             guard let error else { return }
             DispatchQueue.main.async {
                 self?.openWithFeedbackLabel.textColor = .systemRed
-                self?.openWithFeedbackLabel.stringValue = "无法打开：\(error.localizedDescription)"
+                self?.openWithFeedbackLabel.stringValue = L("无法打开：%@", error.localizedDescription)
                 self?.openWithFeedbackLabel.isHidden = false
             }
         }
@@ -1075,7 +1078,7 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(primaryPathForCopy, forType: .string)
-        browser?.reportStatusFromAuxiliaryWindow("已复制路径")
+        browser?.reportStatusFromAuxiliaryWindow(L("已复制路径"))
     }
 
     @objc private func revealPressed() {
