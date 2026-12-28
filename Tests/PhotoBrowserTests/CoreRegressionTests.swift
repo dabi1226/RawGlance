@@ -473,6 +473,22 @@ final class CoreRegressionTests: XCTestCase {
     }
 
     /// A large, noisy camera-style JPEG with an embedded thumbnail.
+    func testNetworkCoverDecodesOnlyTheCompleteEmbeddedJPEGAndNeverThePrimaryScan() throws {
+        let file = root.appendingPathComponent("camera.jpg")
+        try makeCameraFixture(at: file)
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.truncate(atOffset: 3 * 1024 * 1024)
+        try handle.close()
+        let preview = try XCTUnwrap(ThumbnailDecoder.decodeQuickly(url: file, maxPixelSize: 512,
+            readBudget: 65536, minimumEdge: 96, network: true))
+        XCTAssertEqual(preview.source, .embedded)
+        XCTAssertEqual(preview.bytesRead, 65536)
+        XCTAssertLessThanOrEqual(preview.image.width, 320)
+        XCTAssertGreaterThanOrEqual(preview.image.height, 96)
+        let prefix = try XCTUnwrap(ThumbnailDecoder.readHead(url: file, limit: 64))
+        XCTAssertNil(ThumbnailDecoder.embeddedThumbnail(in: prefix, edge: 512))
+    }
+
     private func makeCameraFixture(at url: URL) throws {
         let width = 1600, height = 1067
         let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height,
@@ -653,6 +669,64 @@ final class CoreRegressionTests: XCTestCase {
         _ = brokenStore.request(for: broken) { brokenResult = $0 }
         XCTAssertTrue(spin(seconds: 20) { brokenResult != nil },
                       "非图片文件也应当给出结果（EXIFTool 会描述它）")
+    }
+
+    func testMetadataCancellationRetiresAStalledOwnerAndRejectsChangedFiles() throws {
+        let a = library.appendingPathComponent("Photo1.jpg")
+        let b = library.appendingPathComponent("Photo3.jpg")
+        let gate = DispatchSemaphore(value: 0)
+        let began = expectation(description: "first reader started")
+        let returned = expectation(description: "cancelled reader saw cancellation")
+        let owner = UUID()
+        let store = MetadataStore { url, _, cancelled in
+            if url == a {
+                began.fulfill()
+                _ = gate.wait(timeout: .now() + 4)
+                XCTAssertTrue(cancelled())
+                returned.fulfill()
+            }
+            return ExifMetadata(executable: "fixture", version: nil, tags: [], invocation: url.path)
+        }
+        defer { gate.signal() }
+        store.request(for: a, owner: owner) { _ in XCTFail("取消的结果不应回传") }
+        wait(for: [began], timeout: 2)
+        var delivered = false
+        store.request(for: b) { _ in delivered = true }
+        store.cancelPending(for: owner)
+        XCTAssertTrue(spin(seconds: 2) { delivered })
+        gate.signal()
+        wait(for: [returned], timeout: 2)
+        XCTAssertFalse(store.isCached(a))
+        XCTAssertTrue(store.isCached(b))
+        let version = ThumbnailCache.stamp(of: b)
+        try Data([5]).write(to: b, options: .atomic)
+        let stale = MetadataStore { _, _, _ in
+            ExifMetadata(executable: "fixture", version: nil, tags: [], invocation: "")
+        }
+        var rejected = false
+        stale.request(for: b, stamp: version) {
+            if case .failure = $0 { rejected = true }
+        }
+        XCTAssertTrue(spin(seconds: 2) { rejected })
+        XCTAssertFalse(stale.isCached(b))
+    }
+
+    func testReadHelperEnforcesDeadlinesAndOutputBounds() {
+        let done = expectation(description: "工具超时和输出上限能释放读取队列")
+        DispatchQueue.global(qos: .utility).async {
+            defer { done.fulfill() }
+            do {
+                _ = try BoundedProcess.run(executable: URL(fileURLWithPath: "/bin/sleep"),
+                                           arguments: ["10"], timeout: 0.12)
+                XCTFail("未限时")
+            } catch BoundedProcess.Failure.timedOut {} catch { XCTFail("\(error)") }
+            do {
+                _ = try BoundedProcess.run(executable: URL(fileURLWithPath: "/usr/bin/yes"),
+                                           arguments: [], timeout: 2, outputLimit: 8192)
+                XCTFail("未限制输出")
+            } catch BoundedProcess.Failure.tooMuchOutput {} catch { XCTFail("\(error)") }
+        }
+        wait(for: [done], timeout: 4)
     }
 
     // MARK: - Metadata presenter

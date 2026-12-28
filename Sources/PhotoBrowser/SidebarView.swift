@@ -22,6 +22,8 @@ final class SidebarView: AppearanceAwareView {
     private let scroll = NSScrollView()
     private var entries: [Entry] = []
     private var selectedPath: String?
+    private var loadingPlaces = false
+    private var placeEntries: [Entry] = []
     private var volumeScanRunning = false
     private var volumeRefreshNeeded = false
     private var volumeEntries: [Entry] = []
@@ -76,7 +78,7 @@ final class SidebarView: AppearanceAwareView {
     }
 
     func selectDirectory(_ url: URL) {
-        selectedPath = url.standardizedFileURL.path
+        selectedPath = url.browsingPath
         updateTable()
     }
 
@@ -88,27 +90,49 @@ final class SidebarView: AppearanceAwareView {
     }
     func reload() {
         reloadCountForTesting += 1
-        var built = [Entry(title: L("个人收藏"), url: nil, symbol: "", isSection: true)]
+        if entries.isEmpty { displaySources() }
+        // 个人目录可能在网络卷上，或通过符号链接指向已休眠的盘。
+        // 收藏和挂载卷分别更新，任何一方阻塞时另一方及已有行都可继续使用。
+        if !loadingPlaces {
+            loadingPlaces = true
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let places = Self.existingPlaces()
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.loadingPlaces = false
+                    self.placeEntries = places
+                    self.displaySources()
+                }
+            }
+        }
+        loadVolumes()
+    }
+
+    private func displaySources() {
+        let favorites = Entry(title: L("个人收藏"), url: nil, symbol: "", isSection: true)
+        let locations = Entry(title: L("位置"), url: nil, symbol: "", isSection: true)
+        updateTable(entries: [favorites] + placeEntries + [locations] + volumeEntries)
+    }
+
+    nonisolated private static func existingPlaces() -> [Entry] {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let places: [(String, URL, String)] = [
             (L("个人文件夹"), home, "house"),
-            (L("图片"), home.appendingPathComponent("Pictures"), "photo.on.rectangle"),
-            (L("影片"), home.appendingPathComponent("Movies"), "film"),
-            (L("下载"), home.appendingPathComponent("Downloads"), "arrow.down.circle"),
-            (L("桌面"), home.appendingPathComponent("Desktop"), "desktopcomputer"),
-            (L("文稿"), home.appendingPathComponent("Documents"), "doc")
+            (L("图片"), home.appendingPathComponent("Pictures", isDirectory: true), "photo.on.rectangle"),
+            (L("影片"), home.appendingPathComponent("Movies", isDirectory: true), "film"),
+            (L("下载"), home.appendingPathComponent("Downloads", isDirectory: true), "arrow.down.circle"),
+            (L("桌面"), home.appendingPathComponent("Desktop", isDirectory: true), "desktopcomputer"),
+            (L("文稿"), home.appendingPathComponent("Documents", isDirectory: true), "doc")
         ]
-        for (title, url, symbol) in places where FileManager.default.fileExists(atPath: url.path) {
-            built.append(Entry(title: title, url: url, symbol: symbol, isSection: false))
+        return places.compactMap { title, url, symbol in
+            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+            return Entry(title: title, url: url, symbol: symbol, isSection: false)
         }
-        built.append(Entry(title: L("位置"), url: nil, symbol: "", isSection: true))
-        updateTable(entries: built + volumeEntries)
-        loadVolumes(places: built)
     }
 
     /// Reading a volume's name or icon can wait for a remote filesystem. Keep
     /// the existing rows usable and coalesce notifications during a slow read.
-    private func loadVolumes(places: [Entry]) {
+    private func loadVolumes() {
         guard !volumeScanRunning else { volumeRefreshNeeded = true; return }
         volumeScanRunning = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -128,7 +152,7 @@ final class SidebarView: AppearanceAwareView {
                     return
                 }
                 self.volumeEntries = rows
-                self.updateTable(entries: places + rows)
+                self.displaySources()
             }
         }
     }
@@ -141,7 +165,7 @@ final class SidebarView: AppearanceAwareView {
             entries = newEntries
             table.reloadData()
         }
-        let row = selectedPath.flatMap { path in entries.firstIndex { $0.url?.standardizedFileURL.path == path } }
+        let row = selectedPath.flatMap { path in entries.firstIndex { $0.url?.browsingPath == path } }
         let selection = row.map { IndexSet(integer: $0) } ?? []
         if selection != table.selectedRowIndexes {
             table.selectRowIndexes(selection, byExtendingSelection: false)

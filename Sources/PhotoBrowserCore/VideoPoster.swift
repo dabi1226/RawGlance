@@ -2,6 +2,27 @@ import AVFoundation
 import CoreGraphics
 import Foundation
 
+extension MediaLimits {
+    /// Check encoded sizes as well as the display transform before handing the
+    /// track to a decoder. A small clean aperture can hide a much larger frame.
+    public static func videoSize(_ track: AVAssetTrack) async throws -> CGSize {
+        let natural = try await track.load(.naturalSize)
+        guard acceptsVideo(natural) else { throw Limit.video }
+        try Task.checkCancellation()
+        for format in try await track.load(.formatDescriptions) {
+            let raster = CMVideoFormatDescriptionGetDimensions(format)
+            guard acceptsVideo(CGSize(width: Int(raster.width), height: Int(raster.height))) else { throw Limit.video }
+        }
+        let transform = try await track.load(.preferredTransform)
+        guard [transform.a, transform.b, transform.c, transform.d, transform.tx, transform.ty].allSatisfy(\.isFinite)
+        else { throw Limit.video }
+        let rect = CGRect(origin: .zero, size: natural).applying(transform)
+        let size = CGSize(width: abs(rect.width), height: abs(rect.height))
+        guard acceptsVideo(size) else { throw Limit.video }
+        return size
+    }
+}
+
 /// What AVFoundation can say about a video file before anyone decodes a frame of it.
 public struct VideoPosterInfo: Equatable, Sendable {
     /// Length in seconds; `0` when the container does not declare one.
@@ -131,7 +152,7 @@ public final class VideoPosterStore {
 
     /// The length already known for this file, or `nil`. Pure memory lookup; never touches disk/SMB.
     public func cachedInfo(for url: URL, stamp: MediaVersion? = nil) -> VideoPosterInfo? {
-        let path = url.standardizedFileURL.path
+        let path = url.browsingPath
         let key: String?
         if let stamp {
             key = Self.makeKey(path: path, stamp: stamp)
@@ -153,7 +174,7 @@ public final class VideoPosterStore {
             subscriber.deliver(nil)
             return
         }
-        let path = url.standardizedFileURL.path
+        let path = url.browsingPath
         if let stamp {
             enqueueInfo(url: url, path: path, key: Self.makeKey(path: path, stamp: stamp), subscriber: subscriber)
         } else if let info = cachedInfo(for: url) {
@@ -231,22 +252,26 @@ public final class VideoPosterStore {
                        stamp: MediaVersion? = nil,
                        shouldContinue: () -> Bool = { true }) throws -> Poster {
         guard shouldContinue() else { throw CancellationError() }
-        let edge = max(1, maxPixelSize)
-        let path = url.standardizedFileURL.path
-        let key = Self.makeKey(path: path, stamp: stamp ?? ThumbnailCache.stamp(of: url))
+        let edge = min(MediaLimits.previewSide, max(1, maxPixelSize))
+        let path = url.browsingPath
+        let expected = stamp ?? ThumbnailCache.stamp(of: url)
+        let key = Self.makeKey(path: path, stamp: expected)
         if let hit = cache.object(forKey: key as NSString), let image = hit.image, hit.edge >= edge {
             return Poster(image: image, info: hit.info, edge: hit.edge)
         }
-        return try decode(url: url, path: path, edge: edge, key: key, shouldContinue: shouldContinue)
+        return try decode(url: url, path: path, edge: edge, key: key, expected: expected, shouldContinue: shouldContinue)
     }
 
-    private func decode(url: URL, path: String, edge: Int, key: String, shouldContinue: () -> Bool) throws -> Poster {
+    private func decode(url: URL, path: String, edge: Int, key: String, expected: MediaVersion,
+                        shouldContinue: () -> Bool) throws -> Poster {
         let fileExtension = url.pathExtension.lowercased()
         guard MediaKind.isNativelyPlayable(videoExtension: fileExtension) else {
             throw UnsupportedContainer(fileExtension: fileExtension)
         }
         guard MediaEnumerator.isRegularFile(url) else { throw CocoaError(.fileReadUnknown) }
         let asset = AVURLAsset(url: url)
+        defer { asset.cancelLoading() }
+        let (_, size) = try Self.loadFirstVideoTrack(asset, shouldContinue: shouldContinue)
         let duration = try VideoPosterStore.loadDuration(asset, shouldContinue: shouldContinue)
         guard shouldContinue() else { throw CancellationError() }
         let generator = AVAssetImageGenerator(asset: asset)
@@ -267,10 +292,8 @@ public final class VideoPosterStore {
             ])
         }
         guard shouldContinue() else { throw CancellationError() }
-        let poster = Poster(image: image,
-                            info: VideoPosterInfo(duration: duration,
-                                                  pixelSize: CGSize(width: image.width, height: image.height)),
-                            edge: edge)
+        guard expected.matches(ThumbnailCache.stamp(of: url)) else { throw CocoaError(.fileReadUnknown) }
+        let poster = Poster(image: image, info: VideoPosterInfo(duration: duration, pixelSize: size), edge: edge)
         store(info: poster.info, image: image, edge: edge, for: key, path: path)
         return poster
     }
@@ -343,6 +366,7 @@ public final class VideoPosterStore {
         guard shouldContinue() else { throw CancellationError() }
         guard MediaEnumerator.isRegularFile(url) else { throw CocoaError(.fileReadUnknown) }
         let asset = AVURLAsset(url: url)
+        defer { asset.cancelLoading() }
         let duration = try VideoPosterStore.loadDuration(asset, shouldContinue: shouldContinue)
         guard shouldContinue() else { throw CancellationError() }
         let track = try? VideoPosterStore.loadFirstVideoTrack(asset, shouldContinue: shouldContinue)
@@ -365,10 +389,7 @@ public final class VideoPosterStore {
         let task = Task {
             do {
                 if let track = try await asset.loadTracks(withMediaType: .video).first {
-                    let natural = try await track.load(.naturalSize)
-                    let transform = try await track.load(.preferredTransform)
-                    let rect = CGRect(origin: .zero, size: natural).applying(transform)
-                    result = (track, CGSize(width: abs(rect.width), height: abs(rect.height)))
+                    result = (track, try await MediaLimits.videoSize(track))
                 }
             } catch {
                 thrown = error

@@ -2,8 +2,7 @@ import AppKit
 import PhotoBrowserCore
 
 extension NSAlert {
-    /// 高影响操作只有明确点选第二个按钮才执行。AppKit 设置默认按钮时会清掉
-    /// 它原来的 Esc 等效键，因此只在当前确认框显示期间接管该窗口的 Esc。
+    /// 仅处理当前确认框的按键。破坏性操作的回车和小键盘 Enter 都只取消。
     func beginConfirmation(for parent: NSWindow, action: String, destructive: Bool = false,
                            completion: @escaping (Bool) -> Void) {
         let cancel = addButton(withTitle: L("取消"))
@@ -13,7 +12,8 @@ extension NSAlert {
         let sheet = window
         sheet.defaultButtonCell = cancel.cell as? NSButtonCell
         let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak parent, weak sheet] event in
-            guard event.keyCode == 53, let parent, let sheet, event.window === sheet,
+            let cancels = event.keyCode == 53 || (destructive && (event.keyCode == 36 || event.keyCode == 76))
+            guard cancels, let parent, let sheet, event.window === sheet,
                   parent.attachedSheet === sheet else { return event }
             parent.endSheet(sheet, returnCode: .alertFirstButtonReturn)
             return nil
@@ -127,14 +127,21 @@ final class BrowserSplitViewController: NSSplitViewController {
 ///
 /// Breadcrumb items are built strictly from string path segments without assigning `NSPathControl.url`,
 /// preventing AppKit from synchronously probing SMB volume icons and localized names on the main thread.
-final class FolderAddressBar: NSPathControl, NSTextFieldDelegate {
-    private let editor = NSTextField()
+final class FolderAddressBar: NSPathControl, NSTextFieldDelegate, NSMenuDelegate {
+    enum DirectoryAction { case revealInParent, info, copyPath, terminal, finder }
+    private struct PathTarget {
+        let current: URL
+        let folder: URL
+        let action: DirectoryAction
+    }
+    private let editor = BrowserTextField()
     private var currentDirectory: URL?
     private var componentURLs: [URL] = []
+    private var highlightedComponent: Int? { didSet { needsDisplay = true } }
     var onNavigate: ((URL) -> Void)?
+    var onDirectoryAction: ((DirectoryAction, URL) -> Void)?
     var onSubmit: ((String) -> Void)?
     var onCancel: (() -> Void)?
-    var onCopy: (() -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -145,7 +152,6 @@ final class FolderAddressBar: NSPathControl, NSTextFieldDelegate {
         isEditable = false
         focusRingType = .none
         placeholderString = L("文件夹路径")
-        toolTip = L("点上级目录跳转，点当前目录或空白处输入路径，右键复制")
         target = self
         action = #selector(activatePathItem)
         setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -176,7 +182,8 @@ final class FolderAddressBar: NSPathControl, NSTextFieldDelegate {
 
     func showDirectory(_ directory: URL?) {
         finishEditing()
-        currentDirectory = directory?.standardizedFileURL
+        highlightedComponent = nil
+        currentDirectory = directory?.browsingDirectoryURL
         guard let directory = currentDirectory else {
             componentURLs = []
             pathItems = []
@@ -207,8 +214,24 @@ final class FolderAddressBar: NSPathControl, NSTextFieldDelegate {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        if editor.isHidden { super.draw(dirtyRect) }
+        guard editor.isHidden else { return }
+        if let index = highlightedComponent, let path = cell as? NSPathCell,
+           path.pathComponentCells.indices.contains(index) {
+            let component = path.pathComponentCells[index]
+            let rect = path.rect(of: component, withFrame: bounds, in: self).insetBy(dx: 0, dy: 2)
+            NSColor.controlAccentColor.withAlphaComponent(0.24).setFill()
+            NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5).fill()
+        }
+        super.draw(dirtyRect)
     }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        guard let target = menu.items.first?.representedObject as? PathTarget,
+              currentDirectory == target.current else { return }
+        highlightedComponent = componentURLs.firstIndex(of: target.folder)
+    }
+
+    func menuDidClose(_ menu: NSMenu) { highlightedComponent = nil }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
@@ -290,9 +313,33 @@ final class FolderAddressBar: NSPathControl, NSTextFieldDelegate {
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
-        guard editor.isHidden else { return super.menu(for: event) }
+        guard editor.isHidden else { return EditingMenu.make(for: editor) }
         let menu = NSMenu()
         menu.autoenablesItems = false
+        menu.allowsContextMenuPlugIns = false
+        let point = convert(event.locationInWindow, from: nil)
+        if let currentDirectory, let path = cell as? NSPathCell,
+           let segment = path.pathComponentCell(at: point, withFrame: bounds, in: self),
+           let index = path.pathComponentCells.firstIndex(where: { $0 === segment }),
+           componentURLs.indices.contains(index) {
+            let url = componentURLs[index]
+            menu.delegate = self
+            func add(_ title: String, _ command: DirectoryAction) {
+                let item = menu.addItem(withTitle: title, action: #selector(performPathAction(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = PathTarget(current: currentDirectory, folder: url, action: command)
+            }
+            if url.path != "/" {
+                add(L("在上层文件夹中显示"), .revealInParent)
+                menu.addItem(.separator())
+            }
+            add(L("显示简介"), .info)
+            add(L("将“%@”拷贝为路径名称", segment.title), .copyPath)
+            menu.addItem(.separator())
+            add(L("在终端中打开"), .terminal)
+            add(L("在访达中显示"), .finder)
+            return menu
+        }
         menu.addItem(withTitle: L("编辑路径"), action: #selector(beginEditing), keyEquivalent: "").target = self
         let copy = menu.addItem(withTitle: L("复制当前路径"), action: #selector(copyCurrentPath), keyEquivalent: "")
         copy.target = self
@@ -302,11 +349,17 @@ final class FolderAddressBar: NSPathControl, NSTextFieldDelegate {
 
     @objc func copyCurrentPath() {
         guard let currentDirectory else { return }
-        NSPasteboard.general.clearContents()
-        if NSPasteboard.general.setString(currentDirectory.path, forType: .string) { onCopy?() }
+        onDirectoryAction?(.copyPath, currentDirectory)
     }
 
-    static func destination(for text: String, relativeTo directory: URL?) -> URL? {
+    @objc private func performPathAction(_ sender: NSMenuItem) {
+        guard let target = sender.representedObject as? PathTarget,
+              target.current == currentDirectory, editor.isHidden else { return }
+        onDirectoryAction?(target.action, target.folder)
+    }
+
+    /// 在地址检查队列调用，保留系统对相对路径与符号链接的解析规则。
+    nonisolated static func destination(for text: String, relativeTo directory: URL?) -> URL? {
         let input = text.trimmingCharacters(in: .newlines)
         guard !input.trimmingCharacters(in: .whitespaces).isEmpty, !input.contains("\0") else { return nil }
         if input.lowercased().hasPrefix("file:") {

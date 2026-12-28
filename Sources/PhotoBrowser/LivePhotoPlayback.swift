@@ -38,6 +38,30 @@ struct LivePhotoCatalog {
         var unread: [MediaItem] = []
     }
 
+    /// Names affect only the order in which to read identifiers. An unread
+    /// movie is never proof of a unique match, even if the stem is identical.
+    func firstChecks(for still: MediaItem, counts: PhotoCatalog.Counts, id: String,
+                     metadata: (MediaItem) -> PhotoMetadata?) -> [MediaItem] {
+        let named = (byName[Self.stem(still)] ?? []).filter {
+            let info = metadata($0)
+            return info?.inspected != true && Self.identifier(info?.liveID) == nil
+        }
+        if !named.isEmpty || counts.liveMovies[id] != nil { return Array(named.prefix(16)) }
+        var result: [MediaItem] = []
+        for movie in movies {
+            let info = metadata(movie)
+            if info?.inspected != true && Self.identifier(info?.liveID) == nil { result.append(movie) }
+            if result.count == 16 { break }
+        }
+        return result
+    }
+
+    @concurrent func checks(for still: MediaItem, id: String, checkAll: Bool, counts: PhotoCatalog.Counts,
+                            values: [URL: PhotoMetadata]) async -> [MediaItem] {
+        if checkAll { return candidates(id: id) { values[$0.url] }.unread }
+        return firstChecks(for: still, counts: counts, id: id) { values[$0.url] }
+    }
+
     func candidates(id: String, metadata: (MediaItem) -> PhotoMetadata?) -> Candidates {
         var result = Candidates()
         for movie in movies {
@@ -126,7 +150,11 @@ struct LivePhotoPair {
 
     @concurrent static func inspectMovie(_ item: MediaItem) async throws -> PhotoMetadata {
         try Task.checkCancellation()
-        let id = try await movieIdentifier(AVURLAsset(url: item.url))
+        guard unchanged(item) else { throw VerificationError.changedFile }
+        let asset = AVURLAsset(url: item.url)
+        let id = try await withTaskCancellationHandler {
+            try await movieIdentifier(asset)
+        } onCancel: { asset.cancelLoading() }
         try Task.checkCancellation()
         guard unchanged(item) else { throw VerificationError.changedFile }
         return PhotoMetadata(liveID: id, inspected: true)
@@ -148,7 +176,17 @@ struct LivePhotoPair {
         }
         try Task.checkCancellation()
         let asset = AVURLAsset(url: movie.url)
-        let identifier = info.liveID == nil ? nil : try await movieIdentifier(asset)
+        let identifier: String? = try await withTaskCancellationHandler {
+            guard let id = LivePhotoCatalog.identifier(info.liveID) else { return nil }
+            let candidate = try await movieIdentifier(asset)
+            if candidate == id {
+                guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+                    throw VerificationError.invalidSource
+                }
+                _ = try await MediaLimits.videoSize(track)
+            }
+            return candidate
+        } onCancel: { asset.cancelLoading() }
         try Task.checkCancellation()
         guard unchanged(still), unchanged(movie) else { throw VerificationError.changedFile }
         return LivePhotoPair(still: still, movie: movie, stillInfo: info, movieID: identifier, asset: asset)
@@ -183,6 +221,7 @@ final class LivePhotoPlayback: NSObject, PHLivePhotoViewDelegate {
     private var activity: UUID?
     private var task: Task<Void, Never>?
     private var candidateMenu: NSMenu?
+    private var continueFor: MediaItem?
     private var request: PHLivePhotoRequestID?
     private var native: PHLivePhotoView?
     private var player: AVPlayer?
@@ -239,6 +278,7 @@ final class LivePhotoPlayback: NSObject, PHLivePhotoViewDelegate {
 
     func update(_ item: MediaItem?) {
         if item != still {
+            continueFor = nil
             stop()
             still = item
         }
@@ -248,6 +288,7 @@ final class LivePhotoPlayback: NSObject, PHLivePhotoViewDelegate {
             return
         }
         if revision != session.catalogRevision {
+            continueFor = nil
             if isBusy { stop() }
             revision = session.catalogRevision
             catalog = session.photoCatalog.liveCatalog
@@ -269,7 +310,9 @@ final class LivePhotoPlayback: NSObject, PHLivePhotoViewDelegate {
             let id = LivePhotoCatalog.identifier(session.metadata(for: still)?.liveID)
             let unread = catalog.movies.count - (id == nil ? 0 : session.photoCatalog.counts.inspectedMovies)
             if unread > 0 {
-                label(unread > 1 ? L("检查实况（%@）", String(unread)) : L("检查实况"),
+                let action = continueFor == still ? L("继续检查实况（%@）", String(unread)) :
+                    (unread > 1 ? L("检查实况（%@）", String(unread)) : L("检查实况"))
+                label(action,
                       hint: L("核对当前文件夹中尚未识别的 %@ 个 MOV，可取消", String(unread)))
             } else {
                 label(L("选择实况视频…"))
@@ -298,14 +341,25 @@ final class LivePhotoPlayback: NSObject, PHLivePhotoViewDelegate {
         case .play(let movie):
             begin(still, movie: movie, explicit: false)
         case .check, .choose:
-            resolveCandidates(for: still)
+            resolveCandidates(for: still, checkAll: continueFor == still)
         }
     }
 
     /// 只有用户点了检查，才核对尚无标识的 MOV。只读当前目录，后续照片共享已核对的结果。
-    private func resolveCandidates(for still: MediaItem) {
+    private func setDeadline(_ token: UUID) {
+        deadline?.cancel()
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self, self.isCurrent(token) else { return }
+            self.fail(L("实况加载超时"))
+        }
+        deadline = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: timeout)
+    }
+
+    private func resolveCandidates(for still: MediaItem, checkAll: Bool) {
         let token = UUID()
         activity = token
+        setDeadline(token)
         activeMovie = nil
         label(L("取消检查"), symbol: "xmark")
         task = Task { [weak self] in
@@ -326,40 +380,57 @@ final class LivePhotoPlayback: NSObject, PHLivePhotoViewDelegate {
                 self.fail(L("未匹配到实况"))
                 return
             }
-            let pending = self.catalog.candidates(id: id, metadata: self.session.metadata(for:)).unread
+            let pending = await self.catalog.checks(for: still, id: id, checkAll: checkAll,
+                                                     counts: self.session.photoCatalog.counts,
+                                                     values: self.session.photoCatalog.filterValues)
+            var failed = 0
             for (offset, movie) in pending.enumerated() {
                 guard self.isCurrent(token), !Task.isCancelled else { return }
+                self.setDeadline(token)
                 if pending.count > 1 {
                     self.label(L("检查 %@/%@", String(offset + 1), String(pending.count)), symbol: "xmark", hint: L("取消检查"))
                 }
                 // 暂时不可访问的 MOV 仍属未核对，不能由此断言某个可读文件是唯一匹配。
-                guard let result = try? await LivePhotoPair.inspectMovie(movie), self.isCurrent(token) else { continue }
+                guard let result = try? await LivePhotoPair.inspectMovie(movie), self.isCurrent(token) else {
+                    failed += 1
+                    continue
+                }
                 self.session.mergeMetadata(result, for: movie)
+                if !checkAll && LivePhotoCatalog.identifier(result.liveID) == id { break }
             }
             guard self.isCurrent(token), !Task.isCancelled else { return }
-            let result = self.catalog.candidates(id: id, metadata: self.session.metadata(for:))
+            self.deadline?.cancel()
+            self.deadline = nil
+            let counts = self.session.photoCatalog.counts
+            let matches = counts.liveMovies[id].map { Array($0.values) } ?? []
+            let unread = max(0, self.catalog.movies.count - counts.inspectedMovies)
+            let remaining = checkAll ? 0 : max(0, unread - failed)
             self.update(still)
-            if result.matching.isEmpty {
-                self.fail(result.unread.isEmpty ? L("未匹配到实况") : L("视频未能读取"))
-            } else if result.matching.count == 1 && result.unread.isEmpty {
-                self.begin(still, movie: result.matching[0], explicit: false)
+            guard self.isCurrent(token) else { return }
+            if matches.isEmpty && remaining > 0 {
+                self.continueFor = still
+                self.stop()
+            } else if matches.isEmpty {
+                self.fail(unread == 0 ? L("未匹配到实况") : L("视频未能读取"))
+            } else if matches.count == 1 && unread == 0 {
+                self.begin(still, movie: matches[0], explicit: false)
             } else {
-                await self.choose(result, for: still, token: token)
+                self.choose(matches, remaining: remaining, failed: failed, for: still, token: token)
             }
         }
     }
 
-    private func choose(_ candidates: LivePhotoCatalog.Candidates, for still: MediaItem, token: UUID) async {
+    private func choose(_ candidates: [MediaItem], remaining: Int, failed: Int, for still: MediaItem, token: UUID) {
         let menu = NSMenu(title: L("选择实况视频"))
         menu.autoenablesItems = false
         menu.addItem(.sectionHeader(title: L("选择实况视频")))
-        for movie in candidates.matching.sorted(by: { $0.name.localizedStandardCompare($1.name) == .orderedAscending }) {
+        for movie in candidates.sorted(by: { $0.name.localizedStandardCompare($1.name) == .orderedAscending }) {
             let stamp = movie.version
             let duration: Double
             if let info = VideoPosterStore.shared.cachedInfo(for: movie.url, stamp: stamp), info.hasDuration {
                 duration = info.duration
             } else {
-                duration = (try? await AVURLAsset(url: movie.url).load(.duration).seconds) ?? 0
+                duration = 0
             }
             guard isCurrent(token) else { return }
             let entry = menu.addItem(withTitle: movie.name, action: #selector(selectCandidate(_:)), keyEquivalent: "")
@@ -369,9 +440,14 @@ final class LivePhotoPlayback: NSObject, PHLivePhotoViewDelegate {
             entry.target = self
             entry.representedObject = movie
         }
-        if !candidates.unread.isEmpty {
+        if remaining > 0 {
             menu.addItem(.separator())
-            menu.addItem(.sectionHeader(title: L("%@ 个视频未能读取", String(candidates.unread.count))))
+            let more = menu.addItem(withTitle: L("继续检查实况（%@）", String(remaining)),
+                                    action: #selector(continueChecking), keyEquivalent: "")
+            more.target = self
+        }
+        if failed > 0 {
+            menu.addItem(.sectionHeader(title: L("%@ 个视频未能读取", String(failed))))
         }
         guard isCurrent(token), self.still == still else { return }
         label(L("选择实况视频…"))
@@ -379,6 +455,11 @@ final class LivePhotoPlayback: NSObject, PHLivePhotoViewDelegate {
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: badge)
         candidateMenu = nil
         if isCurrent(token) { stop() }
+    }
+
+    @objc private func continueChecking() {
+        guard let still, let token = activity, isCurrent(token) else { return }
+        resolveCandidates(for: still, checkAll: true)
     }
 
     @objc private func selectCandidate(_ sender: NSMenuItem) {
@@ -391,6 +472,8 @@ final class LivePhotoPlayback: NSObject, PHLivePhotoViewDelegate {
     private func begin(_ still: MediaItem, movie: MediaItem, explicit: Bool) {
         let token = UUID()
         activity = token
+        continueFor = nil
+        setDeadline(token)
         activeMovie = movie
         chosenByUser = explicit
         label(L("取消检查"), symbol: "xmark")
@@ -429,12 +512,7 @@ final class LivePhotoPlayback: NSObject, PHLivePhotoViewDelegate {
         label(L("取消加载"), symbol: "xmark")
         let scale = surface.window?.backingScaleFactor ?? 2
         let size = CGSize(width: surface.bounds.width * scale, height: surface.bounds.height * scale)
-        let timeout = DispatchWorkItem { [weak self] in
-            guard let self, self.isCurrent(token) else { return }
-            self.fail(L("实况加载超时"))
-        }
-        deadline = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: timeout)
+        setDeadline(token)
         request = PHLivePhoto.request(withResourceFileURLs: [pair.still.url, pair.movie.url],
                                       placeholderImage: nil, targetSize: size, contentMode: .aspectFit) { [weak self] photo, info in
             guard let self, self.isCurrent(token) else { return }

@@ -104,6 +104,25 @@ final class CoreTests: XCTestCase {
                              "目录不可访问必须抛错，不能返回空列表冒充空目录")
     }
 
+    func testSlowPartialConsumerDoesNotTriggerAnImmediateSecondPrefixSort() throws {
+        for i in 0..<24 {
+            try Data([1]).write(to: root.appendingPathComponent("\(i).txt"))
+        }
+        var batches = 0, partials = 0
+        let items = try MediaEnumerator.read(root, volume: .network, firstBatchSize: 1,
+            onPartial: { _ in
+                partials += 1
+                if partials == 1 { Thread.sleep(forTimeInterval: 0.28) }
+            }, readBatch: { fd, attrs, buffer, capacity in
+                if batches == 0 { Thread.sleep(forTimeInterval: 0.045) }
+                batches += 1
+                return getattrlistbulk(fd, &attrs, buffer, min(capacity, 512), 0)
+            })
+        XCTAssertGreaterThan(batches, 2)
+        XCTAssertEqual(partials, 1)
+        XCTAssertEqual(items.count, 24)
+    }
+
     func testInterruptedEnumerationRetriesButIOFailureDoesNotPublishPartialResults() throws {
         try writeJPEG("1.jpg")
         var calls = 0

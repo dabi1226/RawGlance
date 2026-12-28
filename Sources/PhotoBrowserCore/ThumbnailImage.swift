@@ -1,6 +1,7 @@
 import Foundation
 import CoreGraphics
 import ImageIO
+import zlib
 
 /// Where a thumbnail's pixels came from, reported so the UI and tests can prove that a
 /// cell did not pay for a full-file decode.
@@ -78,7 +79,7 @@ public enum ThumbnailDecoder {
     /// is at 96 KB and the second at 217 KB — but never in the first 128 KB, so they get the same
     /// bigger budget as the formats whose index sits at the end. Reading 4 MB to answer a raw file
     /// is still an order of magnitude better than decoding its 32 MB sensor frame.
-    public static let rawExtensions: Set<String> = ["dng", "cr2", "cr3", "nef", "arw", "raf", "rw2", "orf", "pef", "srw"]
+    public static let rawExtensions: Set<String> = ["dng", "cr2", "cr3", "nef", "arw", "raf", "rw2", "orf", "pef", "srw", "srw2"]
     /// Read budget for those formats. Sized so that a whole AVIF, which is what makes the read
     /// useful, usually fits: measured on a Lightroom-exported library, 287 KB to 7 MB.
     public static let wholeFileBudget = 4 * 1024 * 1024
@@ -117,83 +118,62 @@ public enum ThumbnailDecoder {
                               readBudget: Int = defaultReadBudget,
                               satisfies drawnEdge: Int = 0,
                               knownFileSize: Int64? = nil,
-                              shouldContinue: () -> Bool = { true }) throws -> ThumbnailResult {
+                              network: Bool = false,
+                              shouldContinue: @escaping () -> Bool = { true }) throws -> ThumbnailResult {
         try autoreleasepool {
             guard shouldContinue() else { throw CancellationError() }
-            let edge = max(1, maxPixelSize)
+            let edge = min(MediaLimits.previewSide, max(1, maxPixelSize))
             let floor = drawnEdge > 0 ? drawnEdge : edge
             let ext = url.pathExtension.lowercased()
-            let fileName = url.lastPathComponent
 
             // RAW fast path: read only the 512 KiB header (+ 64 KiB IFD0 window if IFD0 sits at EOF)
             // plus the embedded JPEG preview slice, rotated by the verified container orientation.
             if rawExtensions.contains(ext) {
                 if let fastRaw = try RawPreviewExtractor.extract(
                     url: url, maxPixelSize: edge,
-                    minimumEdge: min(floor, 480),
+                    minimumEdge: min(floor, 480), network: network,
                     shouldContinue: shouldContinue
                 ) {
                     return fastRaw
                 }
                 guard shouldContinue() else { throw CancellationError() }
-                if let oriented = imageIOOrientationAdjusted(url: url, image: nil, edge: edge) {
-                    let size = knownFileSize.map(Int.init) ?? fullSize(of: url)
-                    let info = imageInfo(for: url)
-                    return ThumbnailResult(image: oriented, source: .full,
-                                           bytesRead: size == Int.max ? 0 : size,
-                                           sourceDimensions: info.dimensions, metadata: info.metadata)
-                }
-                throw failure(L("无法完整解码 %@", fileName))
+                return try fileBacked(url: url, edge: edge, network: network, shouldContinue: shouldContinue)
+            }
+
+            if ext == "tiff" || ext == "tif" {
+                return try fileBacked(url: url, edge: edge, network: network, shouldContinue: shouldContinue)
             }
 
             let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
             guard fd >= 0 else {
-                throw failure(L("无法读取图片（文件可能已移动或网络已断开）"))
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
             defer { close(fd) }
 
+            // A hint may refer to the previous file in this directory slot.
             var statBuf = stat()
-            let fileSize: Int
-            if let knownFileSize, knownFileSize > 0 {
-                fileSize = Int(knownFileSize)
-            } else if fstat(fd, &statBuf) == 0, statBuf.st_size >= 0 {
-                fileSize = Int(statBuf.st_size)
-            } else {
-                fileSize = Int.max
+            guard fstat(fd, &statBuf) == 0, statBuf.st_mode & S_IFMT == S_IFREG, statBuf.st_size > 0 else {
+                throw CocoaError(.fileReadUnknown)
             }
-
+            guard statBuf.st_size <= MediaLimits.photoBytes else { throw MediaLimits.Limit.photo }
+            let fileSize = Int(statBuf.st_size)
+            if network { _ = fcntl(fd, F_RDAHEAD, 0) }
             let budget = ThumbnailDecoder.effectiveBudget(for: url, requested: readBudget)
-            let initialLimit = fileSize != Int.max ? min(budget, fileSize) : budget
+            let initialLimit = min(budget, fileSize)
             var data = try readChunked(fd: fd, offset: 0, limit: max(1, initialLimit), shouldContinue: shouldContinue)
             guard !data.isEmpty else {
                 throw failure(L("无法读取图片（文件可能已移动或网络已断开）"))
             }
 
-            let headIsComplete = fileSize != Int.max && data.count >= fileSize
-            if let result = from(buffer: data, url: url, edge: edge, satisfies: floor,
-                                 isComplete: headIsComplete) {
-                return result
+            let heavy = try needsIsolation(header: data)
+            if data.count >= fileSize {
+                return try finished(data, url: url, edge: edge, network: network, needed: shouldContinue)
             }
-            guard !headIsComplete else {
-                throw failure(L("无法完整解码 %@", fileName))
-            }
-
+            if let embedded = embeddedResult(in: data, edge: edge, usableAs: floor) { return embedded }
             guard shouldContinue() else { throw CancellationError() }
-            if fileSize > maximumBufferedSourceBytes {
-                // A directory listing can be stale or omit the length. Never use it to
-                // size an unbounded allocation, even if the header has no embedded image.
-                let options = [kCGImageSourceShouldCache: false] as CFDictionary
-                guard let source = CGImageSourceCreateWithURL(url as CFURL, options) else {
-                    throw failure(L("无法完整解码 %@", fileName))
-                }
-                guard shouldContinue() else { throw CancellationError() }
-                // ImageIO does not expose actual bytes consumed. Use the current file
-                // length as an estimate, as for the URL-based RAW fallback.
-                let estimate = fstat(fd, &statBuf) == 0 ? max(data.count, Int(statBuf.st_size)) : data.count
-                let result = downscaleComplete(source, edge: edge, jpeg: isJPEG(data), bytesRead: estimate)
-                guard shouldContinue() else { throw CancellationError() }
-                guard let result else { throw failure(L("无法完整解码 %@", fileName)) }
-                return result
+            if fileSize > maximumBufferedSourceBytes || heavy {
+                return try fileBacked(url: url, edge: edge, network: network, inspectedBytes: data.count,
+                                      shouldContinue: shouldContinue)
             }
 
             // Continue on the same descriptor without holding a second copy of the tail.
@@ -202,15 +182,12 @@ public enum ThumbnailDecoder {
             try appendChunks(to: &data, fd: fd, offset: offset, limit: fileSize - offset,
                              chunkSize: 256 * 1024, shouldContinue: shouldContinue)
             guard shouldContinue() else { throw CancellationError() }
-            if let result = downscaleComplete(data, edge: edge) {
-                return result
-            }
-            throw failure(L("无法完整解码 %@", fileName))
+            return try finished(data, url: url, edge: edge, network: network, needed: shouldContinue)
         }
     }
 
-    /// Reads up to `limit` bytes starting at `offset` in 256 KiB chunks, checking `shouldContinue`
-    /// between chunks so a background SMB prefetch yields within ~2 ms when the user scrolls.
+    /// Check demand between chunks. The duration of an outstanding read
+    /// depends on the volume and network, even for a small request.
     static func readChunked(fd: Int32, offset: Int, limit: Int,
                             chunkSize: Int = 256 * 1024,
                             shouldContinue: () -> Bool) throws -> Data {
@@ -233,7 +210,11 @@ public enum ThumbnailDecoder {
             let got = temp.withUnsafeMutableBytes { raw -> Int in
                 pread(fd, raw.baseAddress, ask, off_t(cursor))
             }
-            if got <= 0 { break }
+            if got < 0 && errno == EINTR { continue }
+            // A disconnected SMB handle may open successfully yet fail its first
+            // pread. A partial buffer in that case is not a corrupt photograph.
+            if got < 0 { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            if got == 0 { break }
             data.append(temp, count: got)
             cursor += got
             remaining -= got
@@ -241,53 +222,51 @@ public enum ThumbnailDecoder {
         }
     }
 
-    /// What a buffer can answer for, in the order the answers get cheaper to trust.
-    ///
-    /// A buffer that is not the whole file only ever answers with a frame that looks like a whole
-    /// picture. ImageIO will happily decode a slice of a JPEG into an image with the unread part
-    /// painted black — it cannot know the file was cut short — so both answers are checked, not
-    /// just the thumbnail: measured on a 4-megapixel fixture read to 32%, the downscale came out
-    /// 58% black while the complete decode of the same file stays under 5%.
-    private static func from(buffer: Data, url: URL, edge: Int, satisfies drawnEdge: Int,
-                             isComplete: Bool) -> ThumbnailResult? {
-        guard !buffer.isEmpty else { return nil }
-        if !isComplete {
-            if rawExtensions.contains(url.pathExtension.lowercased()) {
-                // Use the container's transformed decode. An extracted JPEG may have independent
-                // orientation/crop semantics; applying its container tag twice can invert it.
-                if let image = imageIOOrientationAdjusted(url: url, image: nil, edge: edge) {
-                    return ThumbnailResult(image: image, source: .full, bytesRead: fullSize(of: url))
-                }
-            } else if let embedded = embeddedResult(in: buffer, edge: edge, usableAs: drawnEdge) {
-                return embedded
+    /// Decide from the SOF or IHDR when possible. Asking ImageIO for properties
+    /// on a direct provider can cause a full read before any pixels are decoded.
+    static func needsIsolation(header: Data) throws -> Bool {
+        let size: (width: Int, height: Int)?
+        if header.count >= 24, header.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]),
+           header.dropFirst(12).starts(with: [73, 72, 68, 82]) {
+            size = header.withUnsafeBytes { raw in
+                (Int(UInt32(bigEndian: raw.loadUnaligned(fromByteOffset: 16, as: UInt32.self))),
+                 Int(UInt32(bigEndian: raw.loadUnaligned(fromByteOffset: 20, as: UInt32.self))))
             }
+        } else {
+            size = RawPreviewExtractor.baselineJPEGDimensions(in: header)
         }
-        return isComplete ? downscaleComplete(buffer, edge: edge) : nil
+        guard let size else { return false }
+        guard MediaLimits.accepts(width: size.width, height: size.height) else { throw MediaLimits.Limit.photo }
+        return ImageDecodeWorker.isAvailable && size.width * size.height > ImageDecodeWorker.isolationPixels
     }
 
-    /// The container's own answer for how a raw file should be turned.
-    ///
-    /// A raw container stores the orientation for the whole file, and ImageIO is the component that
-    /// knows where. Measured on two cameras: a Canon DNG declares `orientation = 8` for a 6192×4128
-    /// sensor frame while its embedded preview is a plain 3:2 landscape JPEG — so the picture has to
-    /// be turned to 4128×6192 — and a Sony DNG declares the same `8` for a preview that is likewise
-    /// landscape. Reading the tag out of the first few megabytes answered `nil` for the Canon files
-    /// (its IFD sits further in), which is why turning "by the container" silently did nothing there.
-    ///
-    /// ImageIO opens the whole file for this one question, so it is asked only when the cheap
-    /// answer is already in hand: the cost is the read, and the disk cache makes it a one-off.
-    private static func imageIOOrientationAdjusted(url: URL, image: CGImage?, edge: Int) -> CGImage? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL,
-                                                      [kCGImageSourceShouldCache: false] as CFDictionary),
-              CGImageSourceGetCount(source) > 0 else { return nil }
-        // ImageIO's own oriented thumbnail: whatever it does with this orientation is by definition
-        // what the rest of the system does.
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: max(1, edge),
-            kCGImageSourceShouldCacheImmediately: true
-        ] as CFDictionary)
+    /// A small compressed file may still describe hundreds of megapixels.
+    /// Inspect the header before allocating or entering the native decoder.
+    private static func finished(_ data: Data, url: URL, edge: Int, network: Bool,
+                                 needed: @escaping () -> Bool) throws -> ThumbnailResult {
+        guard let source = imageSource(data), let props = properties(of: source) else {
+            throw failure(L("无法完整解码 %@", url.lastPathComponent))
+        }
+        let type = CGImageSourceGetType(source) as String?
+        _ = try MediaLimits.primarySize(props, type: type)
+        if ImageDecodeWorker.isAvailable && ImageDecodeWorker.needsIsolation(props, type: type) {
+            return try fileBacked(url: url, edge: edge, network: network, inspectedBytes: data.count, shouldContinue: needed)
+        }
+        guard needed() else { throw CancellationError() }
+        guard let result = downscaleComplete(source, edge: edge, jpeg: isJPEG(data), bytesRead: data.count,
+                                             properties: props) else {
+            throw failure(L("无法完整解码 %@", url.lastPathComponent))
+        }
+        return result
+    }
+
+    private static func fileBacked(url: URL, edge: Int, network: Bool, inspectedBytes: Int = 0,
+                                   shouldContinue: @escaping () -> Bool) throws -> ThumbnailResult {
+        let (result, bytes) = try PreviewDecoder.readPrimary(url: url, edge: edge, network: network,
+            thumbnail: true, alreadyInspected: inspectedBytes > 0, shouldContinue: shouldContinue)
+        let dimensions = result.sourcePixelSize.map { (Int($0.width), Int($0.height)) }
+        return ThumbnailResult(image: result.image, source: .full, bytesRead: inspectedBytes + bytes,
+                               sourceDimensions: dimensions, metadata: result.metadata)
     }
 
     /// The camera's own embedded thumbnail, for a wall that wants to show *something* at once.
@@ -312,35 +291,30 @@ public enum ThumbnailDecoder {
                                      minimumEdge: Int = 0,
                                      covering: Int = 3,
                                      knownFileSize: Int64? = nil,
+                                     network: Bool = false,
+                                     maximumRawBytes: Int = 42 * 1024 * 1024,
                                      shouldContinue: () -> Bool = { true }) throws -> ThumbnailResult? {
         guard shouldContinue() else { throw CancellationError() }
-        let edge = max(1, maxPixelSize)
+        let edge = min(MediaLimits.previewSide, max(1, maxPixelSize))
         let ext = url.pathExtension.lowercased()
         if rawExtensions.contains(ext) {
             return try RawPreviewExtractor.extract(url: url, maxPixelSize: edge,
-                                                   minimumEdge: max(96, minimumEdge),
-                                                   shouldContinue: shouldContinue)
+                                                   minimumEdge: max(96, minimumEdge), network: network,
+                                                   maximumBytes: maximumRawBytes, shouldContinue: shouldContinue)
         }
         let budget = min(maximumBufferedSourceBytes, max(64 * 1024, readBudget))
         let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
         var statBuf = stat()
-        let knownSize: Int
-        if let knownFileSize, knownFileSize > 0 {
-            knownSize = Int(knownFileSize)
-        } else if fstat(fd, &statBuf) == 0, statBuf.st_size >= 0 {
-            knownSize = Int(statBuf.st_size)
-        } else {
-            knownSize = Int.max
-        }
-        let limit = knownSize != Int.max ? min(budget, knownSize) : budget
+        guard fstat(fd, &statBuf) == 0, statBuf.st_mode & S_IFMT == S_IFREG, statBuf.st_size > 0 else { return nil }
+        guard statBuf.st_size <= MediaLimits.photoBytes else { throw MediaLimits.Limit.photo }
+        if network { _ = fcntl(fd, F_RDAHEAD, 0) }
+        let knownSize = Int(statBuf.st_size)
+        let limit = min(budget, knownSize)
         let head = try readChunked(fd: fd, offset: 0, limit: max(1, limit), shouldContinue: shouldContinue)
         guard !head.isEmpty else { return nil }
-        if knownSize != Int.max, head.count >= knownSize,
-           let whole = downscaleComplete(head, edge: edge) {
-            return whole
-        }
+        if head.count >= knownSize { return downscaleComplete(head, edge: edge) }
         guard let embedded = embeddedResult(in: head, edge: edge, usableAs: 0) else { return nil }
         let floor = minimumEdge > 0 ? minimumEdge : max(96, edge / max(1, covering))
         guard min(embedded.image.width, embedded.image.height) >= floor, isUsable(embedded.image) else { return nil }
@@ -444,25 +418,32 @@ public enum ThumbnailDecoder {
     private static func embeddedResult(in data: Data, edge: Int, usableAs required: Int) -> ThumbnailResult? {
         guard !data.isEmpty else { return nil }
         let isJPEGBuffer = isJPEG(data)
-        let bytes = isJPEGBuffer ? jpegMetadata(data) : data
+        if data.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]) { return nil }
+        let bytes = isJPEGBuffer ? data.prefix(jpegHeaderLength(data)) : data
         let source = CGImageSourceCreateIncremental([kCGImageSourceShouldCache: false] as CFDictionary)
         CGImageSourceUpdateData(source, bytes as CFData, false)
-        guard CGImageSourceGetCount(source) > 0 else { return nil }
-        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-        let imageIOHadOrientation = (props?[kCGImagePropertyOrientation] as? NSNumber) != nil
-        guard var image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+        let indexed = CGImageSourceGetCount(source) > 0
+        let props = indexed ? CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] : nil
+        if let props, props[kCGImagePropertyPixelWidth] != nil, props[kCGImagePropertyPixelHeight] != nil,
+           MediaLimits.dimensions(props) == nil { return nil }
+        let embedded = indexed ? CGImageSourceCreateThumbnailAtIndex(source, 0, [
             kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: max(1, edge),
+            kCGImageSourceThumbnailMaxPixelSize: min(MediaLimits.previewSide, max(1, edge)),
             kCGImageSourceShouldCacheImmediately: true
-        ] as CFDictionary) else { return nil }
+        ] as CFDictionary) : nil
+        // Some complete APP1 segments are ignored by incremental ImageIO until
+        // it sees scan data. Never hand it a partial primary JPEG as a workaround.
+        let imageIOHadOrientation = embedded != nil && (props?[kCGImagePropertyOrientation] as? NSNumber) != nil
+        let fallback = isJPEGBuffer && !imageIOHadOrientation ? jpegExif(in: bytes) : nil
+        guard var image = embedded ?? fallback?.jpegThumbnail.flatMap({ downscaleComplete($0, edge: edge)?.image })
+        else { return nil }
 
         // 1. 裁掉相机 DCF 规范在 4:3 (160×120) 内嵌缩略图上下（或预旋转后左右）填充的对称纯黑边，还原真实 3:2 / 16:9 画幅。
         image = trimDCFBlackBars(image)
 
         // 2. 真实相机 JPEG（如索尼/理光）的 APP1+APP2 头部常超过 64 KiB，`jpegMetadata` 在 SOF0 之前截断时
         //    ImageIO 读不出主图 IFD0 的 Orientation（返回 nil），导致竖拍内嵌缩略图横躺。此时直接从 APP1 TIFF IFD0 补齐方向。
-        let fallback = isJPEGBuffer && !imageIOHadOrientation ? jpegExif(in: bytes) : nil
         if let exifOrientation = fallback?.tags[0x0112]?.first.map(Int.init),
            (2...8).contains(exifOrientation) {
             let needsAxisSwap = (5...8).contains(exifOrientation)
@@ -474,9 +455,19 @@ public enum ThumbnailDecoder {
 
         guard required <= 0 || min(image.width, image.height) >= Int(Double(required) * 0.9) else { return nil }
         let summary = PhotoMetadata(properties: props ?? [:])
+        let shape = isJPEGBuffer ? jpegDimensions(data, properties: props, exif: fallback) : nil
         return ThumbnailResult(image: image, source: .embedded, bytesRead: data.count,
-                               sourceDimensions: props.flatMap(dimensions),
+                               sourceDimensions: shape ?? props.flatMap(dimensions),
                                metadata: fallback?.metadata.merging(summary) ?? summary)
+    }
+
+    private static func jpegDimensions(_ data: Data, properties: [CFString: Any]?,
+                                       exif: RawPreviewExtractor.IFDRecord?) -> (width: Int, height: Int)? {
+        guard let (w, h) = RawPreviewExtractor.baselineJPEGDimensions(in: data),
+              MediaLimits.accepts(width: w, height: h) else { return nil }
+        let orientation = exif?.tags[0x0112]?.first.map(Int.init)
+            ?? (properties?[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        return (5...8).contains(orientation) ? (h, w) : (w, h)
     }
 
     /// 从 JPEG 头部的 `APP1 (Exif\0\0)` 段直接解析 TIFF `IFD0` 的 `Orientation (0x0112)` 标签。
@@ -625,8 +616,8 @@ public enum ThumbnailDecoder {
         data.starts(with: [0xFF, 0xD8, 0xFF])
     }
 
-    private static func jpegMetadata(_ data: Data) -> Data {
-        let end = data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Int in
+    static func jpegHeaderLength(_ data: Data) -> Int {
+        data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Int in
             var offset = 2
             while offset + 3 < bytes.count, bytes[offset] == 0xFF {
                 let marker = bytes[offset + 1]
@@ -642,7 +633,6 @@ public enum ThumbnailDecoder {
             }
             return offset
         }
-        return data.prefix(end)
     }
 
     /// The file's real pixel dimensions, read from its metadata without decoding it.
@@ -651,27 +641,102 @@ public enum ThumbnailDecoder {
     /// the photo is 3:2, so measuring a tile by its thumbnail would lay the wall out for the wrong
     /// shape and move everything below it when the real image arrived.
     ///
-    /// ImageIO is handed the URL rather than a buffer, and reads only what the metadata needs.
-    /// A bounded header read cannot answer this at all for AVIF and HEIC, whose index sits at the
-    /// end of the file — measured on a Lightroom AVIF, 256 KiB of header reports nothing while
-    /// opening the file reports 7008×4672 in 5 ms.
+    /// Read the header first. Even asking ImageIO only for properties on a
+    /// direct provider may cause it to read the entire payload.
     public static func pixelDimensions(of url: URL) -> (width: Int, height: Int)? {
         imageInfo(for: url).dimensions
     }
 
-    /// 仅在原本就需要通过 URL 读取尺寸时调用，摘要缺失本身不触发读盘。
-    static func imageInfo(for url: URL) -> (dimensions: (width: Int, height: Int)?, metadata: PhotoMetadata?) {
-        guard MediaEnumerator.isRegularFile(url) else { return (nil, nil) }
-        let options = [kCGImageSourceShouldCache: false] as CFDictionary
-        if let source = CGImageSourceCreateWithURL(url as CFURL, options),
-           let props = properties(of: source), let dimensions = dimensions(props) {
-            return (dimensions, PhotoMetadata(properties: props))
+    /// Explicit metadata inspection may need the index at the end of a HEIC.
+    /// Do not mark an unreadable file as inspected with empty fields.
+    public static func metadataForInspection(of url: URL, shouldContinue: @escaping () -> Bool) -> PhotoMetadata? {
+        imageInfo(for: url, byteLimit: maximumBufferedSourceBytes, shouldContinue: shouldContinue)
+            .metadata?.merging(PhotoMetadata(inspected: true))
+    }
+
+    static func imageInfo(for url: URL, byteLimit: Int = 2 * 1024 * 1024,
+                          shouldContinue: @escaping () -> Bool = { true })
+        -> (dimensions: (width: Int, height: Int)?, metadata: PhotoMetadata?) {
+        guard let file = try? PreviewFile(url: url, byteLimit: byteLimit, needed: shouldContinue) else { return (nil, nil) }
+        _ = fcntl(file.fd, F_RDAHEAD, 0)
+        return autoreleasepool {
+            do {
+                let head = try file.readPrefix(upTo: min(byteLimit, 256 * 1024))
+                let options = [kCGImageSourceShouldCache: false] as CFDictionary
+                let full = head.count == file.length
+                let source = CGImageSourceCreateIncremental(options)
+                CGImageSourceUpdateData(source, head as CFData, full)
+                let fields = properties(of: source)
+                let partial = PhotoMetadata(properties: fields ?? [:])
+                try file.check()
+                if isJPEG(head) {
+                    let exif = jpegExif(in: head)
+                    if let size = jpegDimensions(head, properties: fields, exif: exif) {
+                        return (size, exif?.metadata.merging(partial) ?? partial)
+                    }
+                } else if let index = try RawPreviewExtractor.directoryInfo(head: head, file: file) {
+                    try file.check()
+                    return (index.size, index.metadata.merging(partial))
+                }
+                if let fields, let size = dimensions(fields) {
+                    if let png = try pngMetadata(head, file: file) { return (size, png.merging(partial)) }
+                    if full { return (size, partial) }
+                }
+                if !full, file.length <= byteLimit {
+                    // The provider reuses the prefix. Check for a cancelled or
+                    // failed read even when ImageIO returns partial properties.
+                    if let complete = CGImageSourceCreateWithDataProvider(try file.provider(), options),
+                       let props = properties(of: complete), let size = dimensions(props) {
+                        try file.check()
+                        return (size, PhotoMetadata(properties: props))
+                    }
+                    try file.check()
+                }
+                // An incomplete header may establish the aspect ratio but
+                // cannot prove that the rest of the file has no metadata.
+                return (fields.flatMap(dimensions), partial == PhotoMetadata() ? nil : partial)
+            } catch {
+                return (nil, nil)
+            }
         }
-        let incremental = CGImageSourceCreateIncremental(options)
-        guard let head = readHead(url: url, limit: 256 * 1024) else { return (nil, nil) }
-        CGImageSourceUpdateData(incremental, head as CFData, false)
-        guard let props = properties(of: incremental) else { return (nil, nil) }
-        return (dimensions(props), PhotoMetadata(properties: props))
+    }
+
+    /// Skip PNG pixels by length. ImageIO can miss eXIf following IDAT, even
+    /// with the complete file. Accept a single bounded, CRC-checked TIFF there.
+    private static func pngMetadata(_ head: Data, file: PreviewFile) throws -> PhotoMetadata? {
+        guard head.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]) else { return nil }
+        var cursor = 8
+        var passedPixels = false
+        var probes = 0
+        var exif: PhotoMetadata?
+        for _ in 0..<256 {
+            guard cursor <= file.length - 12 else { return nil }
+            if cursor + 12 > head.count {
+                guard passedPixels, probes < 12 else { return nil }
+                probes += 1
+            }
+            let chunk = try file.bytes(at: cursor, count: 12)
+            if chunk.elementsEqual(MediaLimits.pngEnd) {
+                guard passedPixels, cursor + 12 == file.length else { return nil }
+                return exif ?? PhotoMetadata()
+            }
+            let length = chunk.withUnsafeBytes { Int(UInt32(bigEndian: $0.loadUnaligned(as: UInt32.self))) }
+            guard length <= file.length - cursor - 12 else { return nil }
+            if chunk[4..<8].elementsEqual("IDAT".utf8) { passedPixels = true }
+            else if chunk[4..<8].elementsEqual("eXIf".utf8) {
+                guard exif == nil, (16...1_048_576).contains(length) else { return nil }
+                let bytes = try file.bytes(at: cursor + 4, count: length + 8)
+                let valid = bytes.withUnsafeBytes { raw in
+                    crc32(0, raw.bindMemory(to: UInt8.self).baseAddress, UInt32(length + 4)) ==
+                        UInt32(bigEndian: raw.loadUnaligned(fromByteOffset: length + 4, as: UInt32.self))
+                }
+                guard valid, let record = RawPreviewExtractor.parseStandaloneTIFF(
+                    bytes[4..<(4+length)], requireAuthenticRoot: false, includeExif: true) else { return nil }
+                exif = record.metadata
+            } else if passedPixels { return nil }
+            cursor += length + 12
+        }
+        return nil
     }
 
     private static func properties(of source: CGImageSource) -> [CFString: Any]? {
@@ -680,25 +745,31 @@ public enum ThumbnailDecoder {
     }
 
     private static func dimensions(_ properties: [CFString: Any]) -> (width: Int, height: Int)? {
-        guard let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
-              let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
-              width > 0, height > 0 else { return nil }
+        guard let (width, height) = MediaLimits.dimensions(properties) else { return nil }
         // An EXIF orientation of 5–8 swaps the axes.
         let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
         return (5...8).contains(orientation) ? (height, width) : (width, height)
     }
 
-    private static func downscaleComplete(_ data: Data, edge: Int) -> ThumbnailResult? {
-        guard let source = CGImageSourceCreateWithData(data as CFData,
-                                                       [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
-        return downscaleComplete(source, edge: edge, jpeg: isJPEG(data), bytesRead: data.count)
+    private static func imageSource(_ data: Data) -> CGImageSource? {
+        guard ImageIntegrity.complete(data) else { return nil }
+        return CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
     }
 
-    private static func downscaleComplete(_ source: CGImageSource, edge: Int,
-                                          jpeg: Bool, bytesRead: Int) -> ThumbnailResult? {
+    private static func downscaleComplete(_ data: Data, edge: Int) -> ThumbnailResult? {
+        guard let source = imageSource(data), let props = properties(of: source),
+              !ImageDecodeWorker.needsIsolation(props, type: CGImageSourceGetType(source) as String?) else { return nil }
+        return downscaleComplete(source, edge: edge, jpeg: isJPEG(data), bytesRead: data.count, properties: props)
+    }
+
+    private static func downscaleComplete(_ source: CGImageSource, edge: Int, jpeg: Bool, bytesRead: Int,
+                                          properties props: [CFString: Any]) -> ThumbnailResult? {
         guard !jpeg || CGImageSourceGetStatus(source) == .statusComplete,
-              let decoded = downscale(source: source, edge: edge) else { return nil }
-        let props = properties(of: source) ?? [:]
+              let size = try? MediaLimits.primarySize(props, type: CGImageSourceGetType(source) as String?) else { return nil }
+        let maximum = PreviewDecoder.maximumEdge(for: CGSize(width: size.width, height: size.height))
+        guard let decoded = downscale(source: source, edge: min(maximum, max(1, edge))),
+              MediaLimits.accepts(width: decoded.width, height: decoded.height, pixels: MediaLimits.previewPixels)
+        else { return nil }
         return ThumbnailResult(image: decoded, source: .full, bytesRead: bytesRead,
                                sourceDimensions: dimensions(props), metadata: PhotoMetadata(properties: props))
     }
@@ -783,12 +854,6 @@ public enum ThumbnailDecoder {
         return (try? handle.read(upToCount: limit)) ?? Data()
     }
 
-    private static func fullSize(of url: URL?) -> Int {
-        guard let url,
-              let values = try? url.resourceValues(forKeys: [.fileSizeKey]) else { return Int.max }
-        return values.fileSize ?? Int.max
-    }
-
     private static func failure(_ message: String) -> NSError {
         NSError(domain: "PhotoBrowser.Thumbnail", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
@@ -829,6 +894,7 @@ enum RawPreviewExtractor {
         let length: Int
         let width: Int
         let height: Int
+        var isRenderedJXL = false
     }
 
     struct IFDRecord {
@@ -836,6 +902,7 @@ enum RawPreviewExtractor {
         var nextIFD: Int = 0
         var authenticHits: Int = 0
         var metadata = PhotoMetadata()
+        var jpegThumbnail: Data?
     }
 
     private struct BMFFBox {
@@ -850,53 +917,55 @@ enum RawPreviewExtractor {
         var payloadLength: Int { max(0, endOffset - payloadOffset) }
     }
 
-    static func extract(url: URL, maxPixelSize: Int, minimumEdge: Int,
+    static func extract(url: URL, maxPixelSize: Int, minimumEdge: Int, network: Bool,
+                        maximumBytes: Int = 42 * 1024 * 1024,
+                        largeDetailOnly: Bool = false,
+                        onTiledDNG: ((DNGDetail) -> Void)? = nil,
                         shouldContinue: () -> Bool) throws -> ThumbnailResult? {
         guard shouldContinue() else { throw CancellationError() }
         let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
-        guard fd >= 0 else { return nil }
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         defer { close(fd) }
 
+        // The next RAW bytes are usually sensor data, not the next preview.
+        // Suppress speculative reads on this descriptor only. Keep the file
+        // cache and the scheduler's own prefetch of other photos intact.
+        if network { _ = fcntl(fd, F_RDAHEAD, 0) }
         var st = stat()
         guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG else { throw CocoaError(.fileReadUnknown) }
+        guard st.st_size <= MediaLimits.photoBytes else { throw MediaLimits.Limit.photo }
         guard st.st_size > 64 else { return nil }
         let fileSize = Int(st.st_size)
         var bytesRead = 0
 
-        let headLimit = min(fileSize, initialWindowSize)
+        let headLimit = min(fileSize, initialWindowSize, max(0, maximumBytes))
         let head = try ThumbnailDecoder.readChunked(fd: fd, offset: 0, limit: headLimit,
                                                     shouldContinue: shouldContinue)
         bytesRead += head.count
         guard head.count >= 16 else { return nil }
 
         if head.starts(with: "FUJIFILMCCD-RAW ".utf8) {
+            if largeDetailOnly { return nil }
             return try extractRAF(fd: fd, head: head, fileSize: fileSize, maxPixelSize: maxPixelSize,
                                   minimumEdge: minimumEdge, initialBytesRead: bytesRead,
-                                  shouldContinue: shouldContinue)
+                                  maximumBytes: maximumBytes, shouldContinue: shouldContinue)
         }
 
         if isCR3Header(head) {
+            if largeDetailOnly { return nil }
             return try extractCR3(fd: fd, head: head, fileSize: fileSize, maxPixelSize: maxPixelSize,
                                   minimumEdge: minimumEdge, initialBytesRead: bytesRead,
-                                  shouldContinue: shouldContinue)
+                                  maximumBytes: maximumBytes, shouldContinue: shouldContinue)
         }
 
-        let littleEndian: Bool
-        if head[0] == 0x49, head[1] == 0x49 { littleEndian = true }
-        else if head[0] == 0x4D, head[1] == 0x4D { littleEndian = false }
-        else { return nil }
-
-        let magic = tiffU16(head, 2, littleEndian: littleEndian)
-        guard magic == 42 || magic == 0x0055 || magic == 0x4F52 || magic == 0x5352 else { return nil }
-        let ifd0Offset = Int(tiffU32(head, 4, littleEndian: littleEndian))
-        guard ifd0Offset >= 8, ifd0Offset + 14 <= fileSize else { return nil }
+        guard let (littleEndian, ifd0Offset) = tiffHeader(head, fileSize: fileSize) else { return nil }
 
         // Keep an optional tail window when tools like exiftool/Lightroom moved IFD0 near EOF.
         var tailWindowOffset = 0
         var tailWindow = Data()
         if ifd0Offset + 4096 > head.count {
             tailWindowOffset = ifd0Offset
-            let len = min(ifdWindowSize, fileSize - tailWindowOffset)
+            let len = min(ifdWindowSize, fileSize - tailWindowOffset, maximumBytes - bytesRead)
             tailWindow = try ThumbnailDecoder.readChunked(fd: fd, offset: tailWindowOffset, limit: len,
                                                           shouldContinue: shouldContinue)
             bytesRead += tailWindow.count
@@ -904,6 +973,7 @@ enum RawPreviewExtractor {
 
         func readBytes(offset: Int, length: Int) throws -> Data? {
             guard offset >= 0, length > 0, offset + length <= fileSize else { return nil }
+            guard shouldContinue() else { throw CancellationError() }
             if offset + length <= head.count {
                 return head.subdata(in: offset..<(offset + length))
             }
@@ -912,6 +982,7 @@ enum RawPreviewExtractor {
                 let start = offset - tailWindowOffset
                 return tailWindow.subdata(in: start..<(start + length))
             }
+            guard offset + length - max(offset, head.count) <= maximumBytes - bytesRead else { return nil }
             if offset < head.count {
                 var combined = head.subdata(in: offset..<head.count)
                 let remLen = (offset + length) - head.count
@@ -922,75 +993,53 @@ enum RawPreviewExtractor {
                 combined.append(rem)
                 return combined
             }
-            let chunk = try ThumbnailDecoder.readChunked(fd: fd, offset: offset, limit: length,
+            // Some DNGs put IFD0 at the start but move the EXIF directory
+            // to EOF. Reuse the tail window for its count, entries and strings.
+            let remaining = fileSize - offset
+            let keepTail = tailWindow.isEmpty && length <= 16 && remaining <= 4096
+                && remaining <= maximumBytes - bytesRead
+            let chunk = try ThumbnailDecoder.readChunked(fd: fd, offset: offset, limit: keepTail ? remaining : length,
                                                          shouldContinue: shouldContinue)
             bytesRead += chunk.count
-            return chunk.count == length ? chunk : nil
-        }
-
-        guard let rootIFD = try parseIFDBlock(
-            at: ifd0Offset, limitSize: fileSize, littleEndian: littleEndian,
-            isRoot: true, readBytes: readBytes
-        ) else { return nil }
-
-        var allIFDs: [IFDRecord] = [rootIFD]
-        var metadata = rootIFD.metadata
-        if let subOffsets = rootIFD.tags[0x014A] {
-            for sub in subOffsets.prefix(8) where Int(sub) >= 8 && Int(sub) < fileSize {
-                if let parsed = try parseIFDBlock(
-                    at: Int(sub), limitSize: fileSize, littleEndian: littleEndian,
-                    isRoot: false, readBytes: readBytes
-                ) {
-                    allIFDs.append(parsed)
-                }
+            guard chunk.count >= length else { return nil }
+            if keepTail {
+                tailWindowOffset = offset
+                tailWindow = chunk
+                return chunk.prefix(length)
             }
-        }
-        if let exifOffset = rootIFD.tags[0x8769]?.first, Int(exifOffset) >= 8, Int(exifOffset) < fileSize {
-            if let parsed = try parseIFDBlock(
-                at: Int(exifOffset), limitSize: fileSize, littleEndian: littleEndian,
-                isRoot: false, readBytes: readBytes
-            ) {
-                allIFDs.append(parsed)
-                metadata = metadata.merging(parsed.metadata)
-            }
-        }
-        var nextIFDOffset = rootIFD.nextIFD
-        var visitedIFDs: Set<Int> = [ifd0Offset]
-        var chainSteps = 0
-        while nextIFDOffset >= 8, nextIFDOffset < fileSize, chainSteps < 4,
-              visitedIFDs.insert(nextIFDOffset).inserted {
-            chainSteps += 1
-            guard let parsed = try parseIFDBlock(
-                at: nextIFDOffset, limitSize: fileSize, littleEndian: littleEndian,
-                isRoot: false, readBytes: readBytes
-            ) else { break }
-            allIFDs.append(parsed)
-            nextIFDOffset = parsed.nextIFD
+            return chunk
         }
 
-        let orientation: Int = {
-            for ifd in allIFDs {
-                if let raw = ifd.tags[0x0112]?.first, (1...8).contains(Int(raw)) { return Int(raw) }
-            }
-            return 1
-        }()
-
-        var sensorWidth = 0
-        var sensorHeight = 0
-        for ifd in allIFDs {
-            let w = Int(ifd.tags[0x0100]?.first ?? ifd.tags[0xA002]?.first ?? 0)
-            let h = Int(ifd.tags[0x0101]?.first ?? ifd.tags[0xA003]?.first ?? 0)
-            if w * h > sensorWidth * sensorHeight {
-                sensorWidth = w
-                sensorHeight = h
-            }
+        guard let index = try directory(at: ifd0Offset, littleEndian: littleEndian, fileSize: fileSize,
+                                        readBytes: readBytes) else { return nil }
+        let rootIFD = index.root, allIFDs = index.records, metadata = index.metadata
+        let sensorWidth = index.width, sensorHeight = index.height, orientation = index.orientation
+        let oversized = sensorWidth * sensorHeight > MediaLimits.automaticPixels
+        if largeDetailOnly && (!oversized || rootIFD.tags[0xC612] == nil) { return nil }
+        if oversized, orientation == 1, let onTiledDNG,
+           let detail = DNGDetail(head: head, length: fileSize, sensor: CGSize(width: sensorWidth, height: sensorHeight)) {
+            onTiledDNG(detail)
         }
-
-        // Collect embedded JPEG preview candidates from IFD tags and from the 512 KiB head buffer.
+        // DNG 1.7 may contain JPEG XL in both the camera data and rendered previews.
+        // A LinearRaw tile is not display RGB. Accept only a complete, single-strip
+        // sRGB preview described by an authenticated DNG directory.
         var candidateRanges: [(offset: Int, length: Int)] = []
+        var slices = [JPEGSlice]()
         for ifd in allIFDs {
             let subfileType = ifd.tags[0x00FE]?.first ?? 1
             let compression = ifd.tags[0x0103]?.first ?? 0
+            if compression == 52546, let version = rootIFD.tags[0xC612], version.count == 4,
+               version[0] == 1, version[1] >= 7, ifd.tags[0x00FE] == [1],
+               ifd.tags[0x0106] == [2], ifd.tags[0x0115] == [3], ifd.tags[0x0102] == [8, 8, 8],
+               (ifd.tags[0x011C]?.first ?? 1) == 1, (ifd.tags[0xC71A]?.first ?? 2) == 2,
+               let w = ifd.tags[0x0100]?.first, let h = ifd.tags[0x0101]?.first,
+               MediaLimits.accepts(width: Int(w), height: Int(h), pixels: MediaLimits.previewPixels),
+               let offsets = ifd.tags[0x0111], offsets.count == 1, let lengths = ifd.tags[0x0117], lengths.count == 1,
+               offsets[0] >= 8, lengths[0] > 0, Int(offsets[0]) + Int(lengths[0]) <= fileSize,
+               (ifd.tags[0x0116]?.first ?? h) >= h {
+                slices.append(JPEGSlice(offset: Int(offsets[0]), length: Int(lengths[0]),
+                                        width: Int(w), height: Int(h), isRenderedJXL: true))
+            }
             if let jOff = ifd.tags[0x0201]?.first, let jLen = ifd.tags[0x0202]?.first,
                jLen > 2048, Int(jOff) + Int(jLen) <= fileSize {
                 candidateRanges.append((Int(jOff), Int(jLen)))
@@ -1003,7 +1052,7 @@ enum RawPreviewExtractor {
             }
         }
 
-        var slices: [JPEGSlice] = scanBaselineJPEGs(in: head)
+        slices += scanBaselineJPEGs(in: head)
         for range in candidateRanges {
             if slices.contains(where: { $0.offset == range.offset }) { continue }
             // Read the first 4 KiB of the candidate JPEG to verify it is a baseline/progressive
@@ -1015,7 +1064,7 @@ enum RawPreviewExtractor {
             }
         }
 
-        return try decodeViablePreview(
+        let result = try decodeViablePreview(
             slices: slices,
             maxPixelSize: maxPixelSize,
             minimumEdge: minimumEdge,
@@ -1027,6 +1076,19 @@ enum RawPreviewExtractor {
             currentBytesRead: { bytesRead },
             shouldContinue: shouldContinue
         )
+        if oversized && result == nil {
+            // Even without a supported RGB preview some DNGs contain a reduced
+            // raw plane. Never fall through to a full-sized sensor decode here.
+            guard shouldContinue() else { throw CancellationError() }
+            if orientation == 1, let detail = DNGDetail(head: head, length: fileSize,
+                                                        sensor: CGSize(width: sensorWidth, height: sensorHeight)),
+               let image = detail.overviewImage(edge: maxPixelSize) {
+                return ThumbnailResult(image: image, source: .full, bytesRead: bytesRead,
+                                       sourceDimensions: (sensorWidth, sensorHeight), metadata: metadata)
+            }
+            throw MediaLimits.Limit.automatic
+        }
+        return result
     }
 
     // MARK: - Canon CR3 (ISO-BMFF / ftypcrx )
@@ -1152,6 +1214,17 @@ enum RawPreviewExtractor {
                                          isRoot: false, readBytes: read) {
             record.metadata = record.metadata.merging(exif.metadata)
         }
+        if includeExif, record.nextIFD >= 8, record.nextIFD != ifdOffset,
+           let thumb = try? parseIFDBlock(at: record.nextIFD, limitSize: tiffData.count, littleEndian: littleEndian,
+                                          isRoot: false, readBytes: read),
+           (thumb.tags[0x0103]?.first ?? 6) == 6,
+           let offset = thumb.tags[0x0201]?.first, let length = thumb.tags[0x0202]?.first,
+           offset >= 8, length > 64, let jpeg = read(Int(offset), Int(length)),
+           jpeg.suffix(2).elementsEqual([0xff, 0xd9]),
+           let size = baselineJPEGDimensions(in: jpeg),
+           MediaLimits.accepts(width: size.width, height: size.height, pixels: 4_000_000) {
+            record.jpegThumbnail = jpeg
+        }
         return record
     }
 
@@ -1159,7 +1232,7 @@ enum RawPreviewExtractor {
     /// `JpgFromRaw` in `trak` #1 `CRAW`/`JPEG`) rotated by the verified `moov` → `CMT1` IFD0 orientation,
     /// skipping the multi-tens-of-megabytes `mdat` CRX sensor box without reading it.
     private static func extractCR3(fd: Int32, head: Data, fileSize: Int, maxPixelSize: Int,
-                                   minimumEdge: Int, initialBytesRead: Int,
+                                   minimumEdge: Int, initialBytesRead: Int, maximumBytes: Int,
                                    shouldContinue: () -> Bool) throws -> ThumbnailResult? {
         var bytesRead = initialBytesRead
 
@@ -1168,6 +1241,7 @@ enum RawPreviewExtractor {
             if offset + length <= head.count {
                 return head.subdata(in: offset..<(offset + length))
             }
+            guard offset + length - max(offset, head.count) <= maximumBytes - bytesRead else { return nil }
             if offset < head.count {
                 var combined = head.subdata(in: offset..<head.count)
                 let remLen = (offset + length) - head.count
@@ -1364,6 +1438,7 @@ enum RawPreviewExtractor {
         for ifd in allIFDs {
             let w = Int(ifd.tags[0x0100]?.first ?? ifd.tags[0xA002]?.first ?? 0)
             let h = Int(ifd.tags[0x0101]?.first ?? ifd.tags[0xA003]?.first ?? 0)
+            if w > 0 && h > 0 && !MediaLimits.accepts(width: w, height: h) { throw MediaLimits.Limit.photo }
             if w * h > sensorWidth * sensorHeight {
                 sensorWidth = w
                 sensorHeight = h
@@ -1439,6 +1514,116 @@ enum RawPreviewExtractor {
 
     // MARK: - Shared TIFF IFD & Preview Orientation Helpers
 
+    private static func tiffHeader(_ head: Data, fileSize: Int) -> (Bool, Int)? {
+        guard head.count >= 8 else { return nil }
+        let littleEndian: Bool
+        if head[0] == 0x49, head[1] == 0x49 { littleEndian = true }
+        else if head[0] == 0x4D, head[1] == 0x4D { littleEndian = false }
+        else { return nil }
+
+        let magic = tiffU16(head, 2, littleEndian: littleEndian)
+        guard magic == 42 || magic == 0x0055 || magic == 0x4F52 || magic == 0x5352 else { return nil }
+        let ifd0Offset = Int(tiffU32(head, 4, littleEndian: littleEndian))
+        guard ifd0Offset >= 8, ifd0Offset + 14 <= fileSize else { return nil }
+        return (littleEndian, ifd0Offset)
+    }
+
+    private struct Directory {
+        let root: IFDRecord
+        let records: [IFDRecord]
+        let metadata: PhotoMetadata
+        let width, height, orientation: Int
+    }
+
+    private static func directory(at ifd0Offset: Int, littleEndian: Bool, fileSize: Int,
+                                  readBytes: (Int, Int) throws -> Data?) throws -> Directory? {
+        guard let rootIFD = try parseIFDBlock(
+            at: ifd0Offset, limitSize: fileSize, littleEndian: littleEndian,
+            isRoot: true, readBytes: readBytes
+        ) else { return nil }
+
+        var allIFDs: [IFDRecord] = [rootIFD]
+        var metadata = rootIFD.metadata
+        if let subOffsets = rootIFD.tags[0x014A] {
+            for sub in subOffsets.prefix(8) where Int(sub) >= 8 && Int(sub) < fileSize {
+                if let parsed = try parseIFDBlock(
+                    at: Int(sub), limitSize: fileSize, littleEndian: littleEndian,
+                    isRoot: false, readBytes: readBytes
+                ) {
+                    allIFDs.append(parsed)
+                }
+            }
+        }
+        if let exifOffset = rootIFD.tags[0x8769]?.first, Int(exifOffset) >= 8, Int(exifOffset) < fileSize {
+            if let parsed = try parseIFDBlock(
+                at: Int(exifOffset), limitSize: fileSize, littleEndian: littleEndian,
+                isRoot: false, readBytes: readBytes
+            ) {
+                allIFDs.append(parsed)
+                metadata = metadata.merging(parsed.metadata)
+            }
+        }
+        var nextIFDOffset = rootIFD.nextIFD
+        var visitedIFDs: Set<Int> = [ifd0Offset]
+        var chainSteps = 0
+        while nextIFDOffset >= 8, nextIFDOffset < fileSize, chainSteps < 4,
+              visitedIFDs.insert(nextIFDOffset).inserted {
+            chainSteps += 1
+            guard let parsed = try parseIFDBlock(
+                at: nextIFDOffset, limitSize: fileSize, littleEndian: littleEndian,
+                isRoot: false, readBytes: readBytes
+            ) else { break }
+            allIFDs.append(parsed)
+            nextIFDOffset = parsed.nextIFD
+        }
+
+        let orientation: Int = {
+            for ifd in allIFDs {
+                if let raw = ifd.tags[0x0112]?.first, (1...8).contains(Int(raw)) { return Int(raw) }
+            }
+            return 1
+        }()
+
+        var sensorWidth = 0
+        var sensorHeight = 0
+        for ifd in allIFDs {
+            let w = Int(ifd.tags[0x0100]?.first ?? ifd.tags[0xA002]?.first ?? 0)
+            let h = Int(ifd.tags[0x0101]?.first ?? ifd.tags[0xA003]?.first ?? 0)
+            if w > 0 && h > 0 && !MediaLimits.accepts(width: w, height: h) { throw MediaLimits.Limit.photo }
+            if w * h > sensorWidth * sensorHeight {
+                sensorWidth = w
+                sensorHeight = h
+            }
+        }
+        return Directory(root: rootIFD, records: allIFDs, metadata: metadata,
+                         width: sensorWidth, height: sensorHeight, orientation: orientation)
+    }
+
+    /// Reuse the RAW directory reader without decoding any image planes. Most
+    /// TIFFs put IFD0 after the pixels. Batch nearby tags into one read and
+    /// cap the number of distinct ranges even when the offsets are scattered.
+    static func directoryInfo(head: Data, file: PreviewFile) throws
+        -> (size: (Int, Int), metadata: PhotoMetadata)? {
+        guard let (little, root) = tiffHeader(head, fileSize: file.length) else { return nil }
+        var windows = [(start: Int, data: Data)]()
+        let index = try directory(at: root, littleEndian: little, fileSize: file.length) { offset, count in
+            guard offset >= 0, count > 0, offset <= file.length - count else { return nil }
+            try file.check()
+            if offset + count <= head.count { return head.subdata(in: offset..<(offset + count)) }
+            if let window = windows.first(where: { offset >= $0.start && offset + count <= $0.start + $0.data.count }) {
+                let start = offset - window.start
+                return window.data.subdata(in: start..<(start + count))
+            }
+            guard windows.count < 12, count <= ifdWindowSize else { throw MediaLimits.Limit.readBudget }
+            let block = try file.bytes(at: offset, count: min(ifdWindowSize, file.length - offset))
+            windows.append((offset, block))
+            return block.prefix(count)
+        }
+        guard let index, MediaLimits.accepts(width: index.width, height: index.height) else { return nil }
+        let size = (5...8).contains(index.orientation) ? (index.height, index.width) : (index.width, index.height)
+        return (size, index.metadata)
+    }
+
     private static func parseIFDBlock(at offset: Int, limitSize: Int, littleEndian: Bool,
                                       isRoot: Bool,
                                       readBytes: (Int, Int) throws -> Data?) throws -> IFDRecord? {
@@ -1462,14 +1647,22 @@ enum RawPreviewExtractor {
             if idx > 0, tag < previousTag { ascendingViolations += 1 }
             previousTag = tag
             if authenticRootTags.contains(tag) { record.authenticHits += 1 }
-            guard (1...12).contains(type), itemCount > 0, itemCount <= 64 else { continue }
+            // Validate the whole directory above, but never seek to fields
+            // we do not consume (software, copyright, matrices, etc.).
+            guard itemCount > 0, itemCount <= 64 else { continue }
             let unitSize: Int
             switch type {
-            case 1, 2, 6, 7: unitSize = 1
-            case 3, 8: unitSize = 2
-            case 4, 9, 11: unitSize = 4
-            case 5, 10, 12: unitSize = 8
-            default: unitSize = 1
+            case 1 where tag == 0xC612 && itemCount == 4: unitSize = 1
+            case 2 where tag == 0x0110 || tag == 0xA434 || tag == 0x9003: unitSize = 1
+            case 3, 4:
+                switch tag {
+                case 0x00FE, 0x0100, 0x0101, 0x0102, 0x0103, 0x0106, 0x0111,
+                     0x0112, 0x0115, 0x0116, 0x0117, 0x011C, 0x014A, 0x0201,
+                     0x0202, 0x8769, 0xA002, 0xA003, 0xC71A, 0xC612:
+                    unitSize = type == 3 ? 2 : 4
+                default: continue
+                }
+            default: continue
             }
             let byteLen = unitSize * itemCount
             let valueData: Data?
@@ -1480,8 +1673,7 @@ enum RawPreviewExtractor {
                 valueData = try readBytes(valueOffset, byteLen)
             }
             guard let valueData else { continue }
-            // 复用已读的 ASCII 字节，保持既有条目数、长度和跨窗读取上限。
-            if type == 2, tag == 0x0110 || tag == 0xA434 || tag == 0x9003 {
+            if type == 2 {
                 let text = String(data: valueData.prefix { $0 != 0 }, encoding: .ascii)
                 record.metadata = record.metadata.merging(PhotoMetadata(
                     camera: tag == 0x0110 ? text : nil, lens: tag == 0xA434 ? text : nil,
@@ -1489,7 +1681,9 @@ enum RawPreviewExtractor {
                 continue
             }
             var numbers: [UInt32] = []
-            if type == 3 {
+            if type == 1 {
+                numbers = valueData.map(UInt32.init)
+            } else if type == 3 {
                 for k in 0..<itemCount where k * 2 + 2 <= valueData.count {
                     numbers.append(UInt32(tiffU16(valueData, k * 2, littleEndian: littleEndian)))
                 }
@@ -1517,7 +1711,18 @@ enum RawPreviewExtractor {
         let requiredShortEdge = max(minimumEdge, 320)
         let targetLongEdge = max(maxPixelSize, requiredShortEdge)
         let viable = slices
-            .filter { min($0.width, $0.height) >= requiredShortEdge }
+            .filter {
+                guard MediaLimits.accepts(width: $0.width, height: $0.height, pixels: MediaLimits.automaticPixels)
+                else { return false }
+                if min($0.width, $0.height) >= requiredShortEdge { return true }
+                // A 1024 × 139 panorama fills a wall tile despite its very short edge.
+                // Don't accept a cropped strip or a mask from an unrelated aspect ratio.
+                let long = max(sensorWidth, sensorHeight), short = min(sensorWidth, sensorHeight)
+                let edge = max($0.width, $0.height)
+                guard short > 0, long > short * 2, edge >= max(requiredShortEdge, 512) else { return false }
+                let expected = Double(short * edge) / Double(long)
+                return abs(Double(min($0.width, $0.height)) - expected) <= max(1.5, expected * 0.02)
+            }
             .sorted { lhs, rhs in
                 let lhsCovers = max(lhs.width, lhs.height) >= targetLongEdge
                 let rhsCovers = max(rhs.width, rhs.height) >= targetLongEdge
@@ -1529,17 +1734,22 @@ enum RawPreviewExtractor {
                 return lhs.width * lhs.height > rhs.width * rhs.height
             }
 
-        for candidate in viable {
+        for candidate in viable.prefix(12) {
             guard shouldContinue() else { throw CancellationError() }
             guard candidate.length <= ThumbnailDecoder.maximumBufferedSourceBytes,
                   let jpegData = try readBytes(candidate.offset, candidate.length),
                   let source = CGImageSourceCreateWithData(jpegData as CFData,
                                                            [kCGImageSourceShouldCache: false] as CFDictionary),
                   CGImageSourceGetCount(source) > 0,
+                  CGImageSourceGetType(source) as String? == (candidate.isRenderedJXL ? "public.jpeg-xl" : "public.jpeg"),
+                  let actual = MediaLimits.dimensions(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]),
+                  actual.width == candidate.width, actual.height == candidate.height,
+                  !candidate.isRenderedJXL || CGImageSourceGetStatus(source) == .statusComplete,
                   let unrotated = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                       kCGImageSourceCreateThumbnailFromImageAlways: true,
                       kCGImageSourceCreateThumbnailWithTransform: false,
-                      kCGImageSourceThumbnailMaxPixelSize: max(1, maxPixelSize),
+                      kCGImageSourceThumbnailMaxPixelSize: min(max(1, maxPixelSize),
+                          PreviewDecoder.maximumEdge(for: CGSize(width: actual.width, height: actual.height))),
                       kCGImageSourceShouldCacheImmediately: true
                   ] as CFDictionary) else { continue }
             let isCompleteJPEG = jpegData.count == candidate.length
@@ -1547,7 +1757,7 @@ enum RawPreviewExtractor {
                 && jpegData[jpegData.endIndex - 2] == 0xFF
                 && jpegData[jpegData.endIndex - 1] == 0xD9
                 && CGImageSourceGetStatus(source) == .statusComplete
-            guard isCompleteJPEG || !ThumbnailDecoder.isPartlyBlack(unrotated) else { continue }
+            guard candidate.isRenderedJXL || isCompleteJPEG || !ThumbnailDecoder.isPartlyBlack(unrotated) else { continue }
 
             let effectiveOrientation: Int
             if sensorWidth > 0, sensorHeight > 0, sensorWidth != sensorHeight, unrotated.width != unrotated.height {
@@ -1578,7 +1788,7 @@ enum RawPreviewExtractor {
     }
 
     private static func extractRAF(fd: Int32, head: Data, fileSize: Int, maxPixelSize: Int,
-                                   minimumEdge: Int, initialBytesRead: Int,
+                                   minimumEdge: Int, initialBytesRead: Int, maximumBytes: Int,
                                    shouldContinue: () -> Bool) throws -> ThumbnailResult? {
         guard head.count >= 92 else { return nil }
         func be32(_ at: Int) -> Int {
@@ -1593,6 +1803,7 @@ enum RawPreviewExtractor {
         if offset + length <= head.count {
             jpegData = head.subdata(in: offset..<(offset + length))
         } else {
+            guard length <= maximumBytes - totalRead else { return nil }
             jpegData = try ThumbnailDecoder.readChunked(fd: fd, offset: offset, limit: length,
                                                         shouldContinue: shouldContinue)
             totalRead += jpegData.count
@@ -1601,6 +1812,9 @@ enum RawPreviewExtractor {
               let source = CGImageSourceCreateWithData(jpegData as CFData,
                                                        [kCGImageSourceShouldCache: false] as CFDictionary),
               CGImageSourceGetCount(source) > 0,
+              CGImageSourceGetType(source) as String? == "public.jpeg",
+              let dimensions = MediaLimits.dimensions(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]),
+              MediaLimits.accepts(width: dimensions.width, height: dimensions.height, pixels: MediaLimits.automaticPixels),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                   kCGImageSourceCreateThumbnailFromImageAlways: true,
                   kCGImageSourceCreateThumbnailWithTransform: true,
@@ -1674,8 +1888,8 @@ enum RawPreviewExtractor {
         return found
     }
 
-    private static func baselineJPEGDimensions(in header: Data) -> (width: Int, height: Int)? {
-        guard header.count > 16, header[0] == 0xFF, header[1] == 0xD8, header[2] == 0xFF else { return nil }
+    fileprivate static func baselineJPEGDimensions(in header: Data) -> (width: Int, height: Int)? {
+        guard header.count > 16, header.starts(with: [0xFF, 0xD8, 0xFF]) else { return nil }
         return header.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> (Int, Int)? in
             guard let bytes = raw.bindMemory(to: UInt8.self).baseAddress else { return nil }
             let count = raw.count
@@ -1726,18 +1940,14 @@ enum RawPreviewExtractor {
             context.translateBy(x: 0, y: CGFloat(height))
             context.scaleBy(x: 1, y: -1)
         case 5:
-            context.translateBy(x: 0, y: CGFloat(height))
-            context.rotate(by: -.pi / 2)
-            context.translateBy(x: CGFloat(height), y: 0)
-            context.scaleBy(x: -1, y: 1)
+            // EXIF's transpose uses a top-left origin; Quartz is bottom-left.
+            context.concatenate(CGAffineTransform(a: 0, b: -1, c: -1, d: 0,
+                                                  tx: CGFloat(width), ty: CGFloat(height)))
         case 6:
             context.translateBy(x: 0, y: CGFloat(height))
             context.rotate(by: -.pi / 2)
         case 7:
-            context.translateBy(x: CGFloat(width), y: 0)
-            context.rotate(by: .pi / 2)
-            context.translateBy(x: CGFloat(height), y: 0)
-            context.scaleBy(x: -1, y: 1)
+            context.concatenate(CGAffineTransform(a: 0, b: 1, c: 1, d: 0, tx: 0, ty: 0))
         case 8:
             context.translateBy(x: CGFloat(width), y: 0)
             context.rotate(by: .pi / 2)

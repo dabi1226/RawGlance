@@ -2,10 +2,9 @@ import Foundation
 
 /// What kind of volume a folder lives on.
 ///
-/// Only used to describe the location in the status bar. It used to decide how long a directory
-/// snapshot could stay stale; the snapshot is gone (the design reads every directory live), so
-/// this is now purely a label and `refreshDelay` went with the snapshot.
-public enum VolumeKind: String, Codable {
+/// The listing worker determines this once for display, cache validation
+/// and the read policy shared by the grid, inspector and detail.
+public enum VolumeKind: String, Codable, Sendable {
     case local
     case network
     case removable

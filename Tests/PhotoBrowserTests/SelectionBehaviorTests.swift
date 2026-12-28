@@ -4,6 +4,68 @@ import AppKit
 @testable import PhotoBrowserCore
 
 final class SelectionBehaviorTests: WallTestCase {
+    @MainActor
+    func testLargeSelectionIsCompleteAfterScrollAccessibilityDragDetailAndReplacement() throws {
+        let folder = root.appendingPathComponent("bulk", isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let photo = try writeJPEG(folder.appendingPathComponent("0.jpg"), width: 160, height: 120)
+        for i in 1...4500 { try Data([1]).write(to: folder.appendingPathComponent("\(i).txt", isDirectory: false)) }
+        let b = BrowserController()
+        let w = try XCTUnwrap(b.window)
+        w.orderBack(nil)
+        defer { w.orderOut(nil) }
+        b.open(folder)
+        let s = b.session, grid = b.gridController, view = grid.collection
+        XCTAssertTrue(spin { !s.isLoading && s.items.count == 4501 })
+        w.layoutIfNeeded()
+        s.selectAll()
+        XCTAssertEqual(view.selectionIndexes, s.selection)
+        XCTAssertEqual(view.selectionIndexPaths.count, s.items.count)
+        XCTAssertEqual(s.selectedItems, s.items)
+        let groupKeys = IndexSet(integersIn: 5..<4400)
+        s.setSelection(groupKeys)
+        w.makeFirstResponder(view)
+        let extend = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
+            modifierFlags: [.shift, .function, .numericPad], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: w.windowNumber, context: nil, characters: "\u{f700}", charactersIgnoringModifiers: "\u{f700}",
+            isARepeat: false, keyCode: 126))
+        view.keyDown(with: extend)
+        XCTAssertTrue(groupKeys.isSubset(of: s.selection))
+        XCTAssertEqual(view.selectionIndexes, s.selection)
+        s.selectAll()
+        grid.scrollToOffsetForTesting(12_000)
+        w.layoutIfNeeded()
+        let visible = grid.visibleIndexes
+        XCTAssertGreaterThan(visible.first ?? 0, 0)
+        let index = try XCTUnwrap(visible.first)
+        let cell = try XCTUnwrap(view.item(at: IndexPath(item: index, section: 0)))
+        XCTAssertTrue(cell.view.isAccessibilitySelected())
+        cell.view.setAccessibilitySelected(false)
+        XCTAssertFalse(cell.isSelected)
+        XCTAssertFalse(s.selection.contains(index))
+        let dragged = try XCTUnwrap(view.dragItems?(visible.last!, .zero))
+        XCTAssertEqual(dragged.originals, s.selectedItems)
+        XCTAssertFalse(dragged.originals.contains(s.items[index]))
+        let group = s.selection
+        let open = try XCTUnwrap(s.items.first { $0.url == photo })
+        b.activateItem(open)
+        XCTAssertEqual(b.deletionTargets, [photo])
+        b.goBack()
+        XCTAssertEqual(s.selection, group)
+        XCTAssertEqual(view.selectionIndexes, group)
+        b.activateItem(open)
+        let replaced = s.items[1000].url
+        try Data([2]).write(to: replaced, options: .atomic)
+        s.reloadFromDisk()
+        XCTAssertTrue(spin { !s.isLoading })
+        b.goBack()
+        XCTAssertEqual(s.selection, group.subtracting([1000]))
+        XCTAssertFalse(b.deletionTargets.contains(replaced))
+        s.clearSelection()
+        XCTAssertTrue(view.selectionIndexes.isEmpty)
+        XCTAssertTrue(view.visibleItems().allSatisfy { !$0.isSelected })
+    }
+
     func testQuickLookKeepsTheViewedMemberThroughRefreshResortAndRemoval() throws {
         let session = BrowserSession()
         session.load(library)

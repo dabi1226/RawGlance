@@ -28,6 +28,71 @@ final class ThumbnailScaleTests: XCTestCase {
         return ready()
     }
 
+    func testOnlyFailedNetworkFoldersRequestRecovery() {
+        let failed = root.appendingPathComponent("Interrupted", isDirectory: true)
+        let empty = root.appendingPathComponent("Empty", isDirectory: true)
+        let provider = FolderPreviewProvider(diskCache: ThumbnailCache(root: root, byteLimit: 0),
+                                             scan: { folder in
+            if folder == failed { throw POSIXError(.EIO) }
+            return []
+        })
+        var failures: [URL] = []
+        provider.onNetworkReadFailure = { url, error in
+            XCTAssertEqual((error as NSError).code, Int(EIO))
+            failures.append(url)
+        }
+        for folder in [failed, empty] {
+            provider.request(folder: folder, quadrant: 256, isNetwork: true) { _ in }
+        }
+        XCTAssertTrue(waitUntil { provider.pendingCountForTesting == 0 })
+        XCTAssertEqual(failures, [failed])
+    }
+
+    func testPreparedNetworkFoldersCannotBypassTheVisibleSetOrStartUnboundedUpgrades() {
+        let paths = (0..<100).map { root.appendingPathComponent("folder\($0)", isDirectory: true) }
+        let lock = NSLock()
+        var scans = [URL]()
+        let provider = FolderPreviewProvider(diskCache: ThumbnailCache(root: root, byteLimit: 0),
+            scan: { url in lock.withLock { scans.append(url) }; return [] })
+        provider.setVisibleFolders(Set(paths.prefix(12)))
+        for folder in paths {
+            provider.request(folder: folder, quadrant: 256, isNetwork: true) { _ in }
+        }
+        XCTAssertTrue(waitUntil { provider.pendingCountForTesting == 0 })
+        XCTAssertEqual(lock.withLock { Set(scans) }, Set(paths.prefix(12)))
+        provider.setPrefetchFolders(paths.dropFirst(12).map { .init(folder: $0, modified: nil) },
+                                    quadrant: 256, isNetwork: true)
+        XCTAssertTrue(waitUntil { provider.activeBackgroundCountForTesting == 0 })
+        XCTAssertEqual(lock.withLock { Set(scans) }, Set(paths.prefix(14)))
+        let jpeg = item("picture.jpg")
+        let camera = MediaItem(url: jpeg.url, name: jpeg.name, kind: .image, isDirectory: false,
+                               size: 15 * 1024 * 1024, modified: jpeg.modified, created: jpeg.created, fileID: 0)
+        XCTAssertFalse(FolderPreviewProvider.canUpgrade([jpeg], quadrant: 256))
+        XCTAssertTrue(FolderPreviewProvider.canUpgrade([jpeg], quadrant: 576))
+        XCTAssertFalse(FolderPreviewProvider.canUpgrade([jpeg, camera], quadrant: 576))
+        XCTAssertFalse(FolderPreviewProvider.canUpgrade([item("sensor.rw2")], quadrant: 576))
+    }
+
+    func testAbandonedNetworkFolderCannotOccupyLastLocalSlot() {
+        let remote = root.appendingPathComponent("Remote", isDirectory: true)
+        let local = root.appendingPathComponent("Local", isDirectory: true)
+        let entered = expectation(description: "SMB 读取正在等待")
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        let provider = FolderPreviewProvider(diskCache: ThumbnailCache(root: root, byteLimit: 0),
+                                             scan: { folder in
+            if folder == remote { entered.fulfill(); _ = gate.wait(timeout: .now() + 4) }
+            return []
+        })
+        provider.setMemoryPressure(.critical)
+        provider.request(folder: remote, quadrant: 256, isNetwork: true) { _ in XCTFail("旧请求已取消") }
+        wait(for: [entered], timeout: 2)
+        provider.reset()
+        var done = false
+        provider.request(folder: local, quadrant: 256) { _ in done = true }
+        XCTAssertTrue(waitUntil { done })
+    }
+
     func testHiddenWallCannotRunFolderPrefetch() {
         let started = expectation(description: "回到照片墙后继续预热")
         let provider = FolderPreviewProvider(diskCache: ThumbnailCache(root: root, byteLimit: 0), scan: { _ in

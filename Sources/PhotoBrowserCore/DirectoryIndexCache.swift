@@ -91,7 +91,7 @@ public final class DirectoryIndexCache {
     /// Memory pressure is not a purge. Pending disk writes and the current
     /// session's listing remain valid, even with disk persistence disabled.
     public func releaseHistory(keeping current: URL?) {
-        let path = current?.standardizedFileURL.path
+        let path = current?.browsingPath
         memoryLock.withLock {
             for other in recency where other != path { evictLocked(other) }
         }
@@ -159,7 +159,7 @@ public final class DirectoryIndexCache {
 
     /// 纯内存快照探测：零磁盘与网络 I/O，供导航入口决定能否瞬时铺出已知清单。
     public func memorySnapshot(for directory: URL) -> Snapshot? {
-        let path = directory.standardizedFileURL.path
+        let path = directory.browsingPath
         memoryLock.lock()
         let entry = cachedLocked(path)
         memoryLock.unlock()
@@ -170,7 +170,7 @@ public final class DirectoryIndexCache {
 
     /// 本机缓存快照（内存 + 本机 SSD plist）：绝不触碰目标挂载卷，供网络目录先上屏、后台再核实。
     public func localSnapshot(for directory: URL) -> Snapshot? {
-        let path = directory.standardizedFileURL.path
+        let path = directory.browsingPath
         guard let entry = load(path: path) else { return nil }
         return Snapshot(items: entry.items, volume: entry.volume,
                         isFresh: Self.freshnessEnabled && Self.isFresh(entry, now: Date()))
@@ -178,7 +178,7 @@ public final class DirectoryIndexCache {
 
     /// 命中就返回清单，没命中（或验证不过）返回 nil。**阻塞**，只在扫描队列上调用。
     public func listing(for directory: URL, validate: Bool = true) -> [MediaItem]? {
-        let path = directory.standardizedFileURL.path
+        let path = directory.browsingPath
         guard var entry = load(path: path) else {
             memoryLock.withLock { stats.misses += 1 }
             return nil
@@ -240,7 +240,7 @@ public final class DirectoryIndexCache {
 
     /// 在扫描队列取目录属性。等到扫描结果仍是当前目录时，再发布这份清单。
     public static func prepareEntry(_ items: [MediaItem], for directory: URL, volume: VolumeKind) -> Entry {
-        Entry(directory: directory.standardizedFileURL.path, scannedAt: Date(), volume: volume,
+        Entry(directory: directory.browsingPath, scannedAt: Date(), volume: volume,
               directoryModified: directoryModified(directory) ?? 0, items: items)
     }
 
@@ -259,7 +259,9 @@ public final class DirectoryIndexCache {
                 return persistsToDisk
             }
             guard current else { return }
-            guard let data = try? PropertyListEncoder().encode(entry) else { return }
+            let encoder = PropertyListEncoder()
+            encoder.outputFormat = .binary
+            guard let data = try? encoder.encode(entry) else { return }
             try? CacheFile(root: root, name: Self.fileName(for: path)).write(data)
         }
     }
@@ -268,7 +270,7 @@ public final class DirectoryIndexCache {
     /// 命中时完全省去跨 SMB 打开子目录跑 `getattrlistbulk` 的网络往返；子目录一旦增删改名文件，`directoryModified` 变化即自动失效。
     public func cachedFolderSample(for directory: URL, directoryModified: TimeInterval) -> [MediaItem]? {
         guard directoryModified > 0 else { return nil }
-        let path = directory.standardizedFileURL.path
+        let path = directory.browsingPath
         if let fullEntry = load(path: path),
            abs(fullEntry.directoryModified - directoryModified) < 0.000001 {
             let stills = fullEntry.items.lazy.filter { !$0.isDirectory && ($0.kind == .image || $0.kind == .raw) }
@@ -292,7 +294,7 @@ public final class DirectoryIndexCache {
 
     public func storeFolderSample(_ items: [MediaItem], for directory: URL, directoryModified: TimeInterval) {
         guard directoryModified > 0, items.count <= 8 else { return }
-        let path = directory.standardizedFileURL.path
+        let path = directory.browsingPath
         ensureSamplesLoaded()
         memoryLock.lock(); defer { memoryLock.unlock() }
         folderSamples[path] = SampleEntry(directoryModified: directoryModified, items: items,
@@ -375,7 +377,7 @@ public final class DirectoryIndexCache {
 
     /// 移动、删除等已知写入后立即使本层失效。磁盘删除排在下一次磁盘读取之前。
     public func invalidateDirectory(_ directory: URL) {
-        remove(path: directory.standardizedFileURL.path)
+        remove(path: directory.browsingPath)
     }
 
     @discardableResult
@@ -385,7 +387,7 @@ public final class DirectoryIndexCache {
 
     @discardableResult
     public func purgeSubtree(of directory: URL) -> CacheMutationResult {
-        queue.sync { purge(subtree: directory.standardizedFileURL.path) }
+        queue.sync { purge(subtree: directory.browsingPath) }
     }
 
     @discardableResult

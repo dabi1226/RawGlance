@@ -486,7 +486,7 @@ final class GridPinchPreview {
                 let focused = session.selection.contains(index)
                 let onScreen = visible.contains(index)
                 let cell = onScreen ? wall.collection.item(at: IndexPath(item: index, section: 0)) as? MediaGridItem : nil
-                let held = cell?.pinchContent(for: item)
+                let held = cell?.displayedContent(for: item)
                 let image = held?.image ?? wall.pinchImage(at: index, item: item)
                 let collage = item.isDirectory && image != nil
                 shape.frame = box
@@ -751,7 +751,7 @@ private final class PinchArtwork {
                 var rect = layer.bounds
                 icons[key] = image.cgImage(forProposedRect: &rect, context: nil, hints: nil)
             }
-            if icons[key] == nil { icons[key] = pixels(image, tint: icon.tint, edge: iconEdge) }
+            if icons[key] == nil { icons[key] = GridArtwork.pixels(image, tint: icon.tint, edge: iconEdge) }
         }
         layer.contents = icons[key]
         return layer
@@ -786,7 +786,7 @@ private final class PinchArtwork {
         let mark = VideoDurationDrawing(text: text, fontSize: max(10, tier.captionFont))
         let size = mark.preferredSize
         if durations[text] == nil {
-            durations[text] = bitmap(size: size, scale: scale, draw: mark.draw(in:))
+            durations[text] = GridArtwork.bitmap(size: size, scale: scale, draw: mark.draw(in:))
         }
         let layer = CALayer()
         layer.anchorPoint = CGPoint(x: 1, y: 0)
@@ -800,7 +800,7 @@ private final class PinchArtwork {
         let side: CGFloat = 20
         guard let frame = LiveComponentBadge.placement(in: photo, side: side) else { return nil }
         if live == nil, let glyph = LiveComponentBadge.glyph(side: side) {
-            live = pixels(glyph, tint: .white, edge: ceil(glyph.size.width * scale))
+            live = GridArtwork.pixels(glyph, tint: .white, edge: ceil(glyph.size.width * scale))
         }
         let badge = CALayer()
         badge.anchorPoint = CGPoint(x: 0, y: 1)
@@ -811,30 +811,5 @@ private final class PinchArtwork {
         badge.contentsGravity = .center
         badge.contents = live
         return badge
-    }
-
-    private func pixels(_ image: NSImage, tint: NSColor?, edge: CGFloat) -> CGImage? {
-        let size = image.size
-        let factor = edge / max(1, size.width, size.height)
-        let target = CGSize(width: ceil(size.width * factor), height: ceil(size.height * factor))
-        return bitmap(size: target, scale: 1) { rect in
-            image.draw(in: rect)
-            if let tint {
-                tint.setFill()
-                rect.fill(using: .sourceIn)
-            }
-        }
-    }
-
-    private func bitmap(size: CGSize, scale: CGFloat, draw: (CGRect) -> Void) -> CGImage? {
-        guard let context = CGContext(data: nil, width: Int(ceil(size.width * scale)), height: Int(ceil(size.height * scale)),
-            bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-        context.scaleBy(x: scale, y: scale)
-        NSGraphicsContext.saveGraphicsState()
-        defer { NSGraphicsContext.restoreGraphicsState() }
-        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
-        draw(CGRect(origin: .zero, size: size))
-        return context.makeImage()
     }
 }

@@ -92,15 +92,18 @@ struct CacheFile {
         }
     }
 
-    func read() throws -> Data {
+    func read(maxBytes: Int = 256 * 1024 * 1024) throws -> Data {
         try withParent { fd in
             let input = openat(fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
             guard input >= 0 else { throw Self.failure }
             let file = FileHandle(fileDescriptor: input, closeOnDealloc: true)
             defer { try? file.close() }
             var info = stat()
-            guard fstat(input, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-                  let data = try file.readToEnd() else { throw POSIXError(.EIO) }
+            guard fstat(input, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size > 0,
+                  info.st_size <= maxBytes,
+                  let data = try file.read(upToCount: Int(info.st_size)), data.count == info.st_size else {
+                throw POSIXError(.EIO)
+            }
             return data
         }
     }

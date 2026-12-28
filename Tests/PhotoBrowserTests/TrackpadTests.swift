@@ -254,6 +254,44 @@ final class PhotoPagingTests: WallTestCase {
     }
 
     @MainActor
+    func testInterruptedCloseWithColdWallCanReopenAndZoomButNotLendPixelsToAnotherFile() throws {
+        let b = try detail()
+        let grid = b.gridController
+        defer { b.window?.orderOut(nil) }
+        // Remove all synchronous sources independent of timing or cache warmth.
+        let previous = try XCTUnwrap(b.canvas.displayedImage)
+        let original = try XCTUnwrap(b.session.current)
+        b.singleControllerForTesting.backdropProvider = nil
+        grid.thumbnails.diskCache = nil
+        ThumbnailMemoryStore.shared.removeAll()
+        grid.forgetRenderedThumbnails()
+        func closeAndScroll() {
+            b.goBack()
+            let event = SampleGesture()
+            let host = b.contentHostForTesting
+            event.point = host.convert(CGPoint(x: host.bounds.midX, y: host.bounds.midY), to: nil)
+            event.y = -20
+            XCTAssertFalse(b.routeInput(event))
+            event.stagePhase = .ended
+            XCTAssertFalse(b.routeInput(event))
+            XCTAssertNil(b.detailTransitionForTesting)
+        }
+        closeAndScroll()
+        b.openSelection()
+        XCTAssertTrue(b.canvas.displayedImage === previous)
+        XCTAssertEqual(b.canvas.displayedURL, original.url)
+        b.canvas.setZoom(2)
+        XCTAssertEqual(b.canvas.zoom, 2)
+        closeAndScroll()
+        b.session.step(1)
+        XCTAssertNotEqual(b.session.current, original)
+        b.openSelection()
+        XCTAssertFalse(b.canvas.displayedImage === previous)
+        XCTAssertNotEqual(b.canvas.displayedURL, original.url)
+        XCTAssertTrue(spin { b.canvas.displayedURL == b.session.currentURL })
+    }
+
+    @MainActor
     func testWindowProtectsOpeningFromGridInertiaAndKeepsEdgeWheelZoom() throws {
         let b = try detail()
         defer { b.window?.orderOut(nil) }

@@ -13,8 +13,8 @@ struct BrowserTransitionSource {
         let x = bounds.width / CGFloat(image.width)
         let y = bounds.height / CGFloat(image.height)
         let scale = fill ? max(x, y) : min(x, y)
-        let width = CGFloat(image.width) * scale
-        let height = CGFloat(image.height) * scale
+        let width = max(1, CGFloat(image.width) * scale)
+        let height = max(1, CGFloat(image.height) * scale)
         return CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
     }
 
@@ -81,6 +81,11 @@ final class FinderListTableView: NSTableView, MediaDragOrigin {
     override func draggingExited(_ sender: NSDraggingInfo?) {
         dropReceiver.reset()
         super.draggingExited(sender)
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        dropReceiver.reset()
+        super.draggingEnded(sender)
     }
 
     private struct BlankDrag {
@@ -204,8 +209,8 @@ final class MediaListViewController: NSViewController {
     private let scroll = MediaListScrollView()
     private(set) lazy var thumbnails: ThumbnailPipeline = {
         let pipeline = ThumbnailPipeline(maxPixelSize: ThumbnailTier.small.pixels,
-                                         memoryBudget: ThumbnailMemoryStore.preferredMemoryBudget.listBytes)
-        pipeline.metadataCache = .shared
+                                         memoryBudget: ThumbnailMemoryStore.preferredMemoryBudget.listBytes,
+                                         diskCache: .shared)
         pipeline.configureMediaDecoding(volume: session.volume, tier: .small)
         return pipeline
     }()
@@ -221,7 +226,7 @@ final class MediaListViewController: NSViewController {
     private var loadedRevision = -1
     private var loadedVolume: VolumeKind?
     private var renderedRevision = -1
-    private var pendingFileChange: (old: [MediaItem], removed: Set<URL>, inserted: Set<URL>)?
+    private var pendingFileChange: BrowserSession.FileChange?
     private var filterAnchor: BrowserSession.FilterAnchor?
     private var scrollOffsets: [String: CGFloat] = [:]
     private var scrollOffsetKey: String?
@@ -354,8 +359,19 @@ final class MediaListViewController: NSViewController {
         updateVisibleRows()
     }
 
+    /// AppKit lays out rows underneath the translucent toolbar and header.
+    /// Keep partly exposed rows, including those in the bottom drag margin.
+    private var thumbnailRows: NSRange {
+        let clip = scroll.contentView
+        var rect = clip.convert(clip.bounds, to: table)
+        let covered = min(rect.height, max(0, clip.contentInsets.top))
+        rect.origin.y += covered
+        rect.size.height -= covered
+        return table.rows(in: rect)
+    }
+
     private func updateVisibleRows() {
-        let range = table.rows(in: scroll.contentView.bounds)
+        let range = thumbnailRows
         if lastLayoutRevision != loadedRevision || lastLayoutVisibleRange != range {
             lastLayoutRevision = loadedRevision
             lastLayoutVisibleRange = range
@@ -410,22 +426,37 @@ final class MediaListViewController: NSViewController {
         }
         let becameVisible = allowed && !isActive
         isActive = allowed
-        thumbnails.setPaused(!allowed)
         if becameVisible { refreshLiveBadges() }
+        // Install the current viewport before waking reads left over from a
+        // previous visit to the list.
         if allowed { requestVisibleThumbnails() }
+        thumbnails.setPaused(!allowed)
     }
 
     func requestVisibleThumbnails() {
         guard isActive else { return }
-        let range = table.rows(in: scroll.contentView.bounds)
-        guard range.length > 0 else { return }
+        let range = thumbnailRows
+        guard range.length > 0, range.location != NSNotFound else {
+            thumbnails.request(indices: [])
+            return
+        }
         let visible = range.location..<(range.location + range.length)
         let first = max(0, range.location - 12)
         let last = min(session.items.count - 1, range.location + range.length + 24)
         guard last >= first else { return }
+        let nameColumn = table.column(withIdentifier: NSUserInterfaceItemIdentifier("\(SortKey.name.rawValue)"))
         let needed = visibleFirstOrder(visible: Array(visible), lower: first, upper: last).filter { index in
             guard let item = session.item(at: index), !item.isDirectory, item.kind.hasPoster else { return false }
-            return cachedRowThumbnail(for: item, index: index) == nil
+            guard let image = cachedRowThumbnail(for: item, index: index) else { return true }
+            // Native row insertions retain the surrounding views. A preview can have
+            // reached shared memory since those views were created, without an onReady
+            // for this list. Fill only matching visible placeholders, with no new read.
+            if renderedRevision == session.listingRevision, visible.contains(index), nameColumn >= 0,
+               index < table.numberOfRows,
+               let cell = table.view(atColumn: nameColumn, row: index, makeIfNecessary: false) as? MediaNameCell {
+                cell.fillPlaceholder(for: item, image: image)
+            }
+            return false
         }
         thumbnails.request(indices: needed, visibleCount: needed.prefix(while: visible.contains).count)
     }
@@ -458,7 +489,7 @@ final class MediaListViewController: NSViewController {
     }
 
     private func restoreScrollOffsetIfNeeded() {
-        let key = session.directory?.standardizedFileURL.path ?? ""
+        let key = session.directory?.browsingPath ?? ""
         if key != restoredDirectoryKey {
             scrollOffsetKey = key
         }
@@ -504,7 +535,7 @@ final class MediaListViewController: NSViewController {
     }
 
     func updateFiles() {
-        let currentKey = session.directory?.standardizedFileURL.path ?? ""
+        let currentKey = session.directory?.browsingPath ?? ""
         let changingDirectory = scrollOffsetKey != nil && scrollOffsetKey != currentKey
         if changingDirectory || loadedRevision != session.listingRevision {
             table.cancelRowPress()
@@ -523,39 +554,65 @@ final class MediaListViewController: NSViewController {
         thumbnails.reset(items: session.items)
     }
 
-    func prepareFileChange(removing: [URL], inserting: [URL]) {
+    func prepareFileChange(_ change: BrowserSession.FileChange) {
         guard isActive, renderedRevision == session.listingRevision, !table.isSelectingFromBlank,
-              table.window?.isVisible == true, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-        pendingFileChange = (session.items, Set(removing), Set(inserting))
+              table.numberOfRows == change.oldCount else { return }
+        pendingFileChange = change
     }
 
-    /// NSTableView requires exact old/new row counts and order. If a concurrent
-    /// edit, filter or sort changed anything else, use the normal reload path.
+    /// Apply the whole verified batch together, even if additions and removals cancel out in count.
     private func animateFileChange() -> Bool {
-        guard let change = pendingFileChange, change.old.count == table.numberOfRows,
-              change.old.count != session.items.count, filterAnchor == nil, session.loadError == nil else { return false }
-        let adding = session.items.count > change.old.count
-        let more = adding ? session.items : change.old
-        let fewer = adding ? change.old : session.items
-        let changed = adding ? change.inserted : change.removed
-        var rows = IndexSet()
-        var next = 0
-        for (row, item) in more.enumerated() {
-            if changed.contains(item.url) {
-                rows.insert(row)
-            } else {
-                guard next < fewer.count, item == fewer[next] else { return false }
-                next += 1
-            }
-        }
-        guard next == fewer.count, !rows.isEmpty else { return false }
+        guard let change = pendingFileChange, change.canAnimate, change.oldCount == table.numberOfRows,
+              change.newCount == session.items.count, filterAnchor == nil, session.loadError == nil,
+              table.window?.isVisible == true, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        else { return false }
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.22
+            // Growing the table without implicit animation can immediately finish
+            // AppKit's insertion. Scope this to row updates, never the clip view.
+            context.allowsImplicitAnimation = true
             context.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.74, 0.28, 1)
             table.beginUpdates()
-            if adding { table.insertRows(at: rows, withAnimation: .effectFade) }
-            else { table.removeRows(at: rows, withAnimation: .effectFade) }
+            if !change.removed.isEmpty { table.removeRows(at: change.removed, withAnimation: .effectFade) }
+            if !change.inserted.isEmpty { table.insertRows(at: change.inserted, withAnimation: .effectFade) }
             table.endUpdates()
+        }
+        if !change.updated.isEmpty {
+            table.reloadData(forRowIndexes: change.updated, columnIndexes: IndexSet(integersIn: 0..<table.numberOfColumns))
+        }
+        return true
+    }
+
+    /// Keep already realised rows for large batches. Adjust only the contiguous
+    /// tail, then rebind every available cell by its final index (including any
+    /// AppKit has prepared just outside the viewport). Never animate the tail.
+    private func rebindRows() -> Bool {
+        let old = table.numberOfRows, new = session.items.count
+        guard let change = pendingFileChange, !change.canAnimate, change.oldCount == old,
+              change.newCount == new, abs(new - old) <= 4096, old > 0, new > 0 else { return false }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            context.allowsImplicitAnimation = false
+            if old != new {
+                table.beginUpdates()
+                if old > new { table.removeRows(at: IndexSet(integersIn: new..<old), withAnimation: []) }
+                else { table.insertRows(at: IndexSet(integersIn: old..<new), withAnimation: []) }
+                table.endUpdates()
+            }
+            let columns = table.tableColumns.map { SortKey(rawValue: Int($0.identifier.rawValue) ?? 0) ?? .name }
+            table.enumerateAvailableRowViews { rowView, index in
+                guard let item = self.session.item(at: index) else { return }
+                for (column, key) in columns.enumerated() {
+                    let view = rowView.view(atColumn: column)
+                    if let name = view as? MediaNameCell {
+                        name.configure(item: item, thumbnail: self.cachedRowThumbnail(for: item, index: index),
+                                       isLive: self.session.photoCatalog.isLiveComponent(item))
+                        name.updateTransitionVisibility(self.detailTransitionURL)
+                    } else if let cell = view as? DetailTextCell {
+                        self.configure(cell, item: item, key: key)
+                    }
+                }
+            }
         }
         return true
     }
@@ -566,6 +623,7 @@ final class MediaListViewController: NSViewController {
         let listingChanged = renderedRevision != session.listingRevision
         if pendingFileChange == nil, filterAnchor == nil,
            let changes = session.replacements(since: renderedRevision),
+           changes.count <= BrowserSession.FileChange.animationLimit,
            table.numberOfRows == session.items.count {
             renderedRevision = session.listingRevision
             suppressSelectionCallback = true
@@ -576,7 +634,9 @@ final class MediaListViewController: NSViewController {
             renderedRevision = session.listingRevision
             // 访达排序原则：重排列表绝不拽走当前滚动视口（停在顶部点大小正/反序永远稳稳停在顶部）。
             var preservedOrigin = scroll.contentView.bounds.origin
-            let isSameDirectory = restoredDirectoryKey == (session.directory?.standardizedFileURL.path ?? "")
+            // An initially empty folder has not needed a scroll restoration yet.
+            let isSameDirectory = restoredDirectoryKey == (session.directory?.browsingPath ?? "")
+                || pendingFileChange?.oldCount == 0
             suppressSelectionCallback = true
             let animated = isSameDirectory && animateFileChange()
             CATransaction.begin()
@@ -587,7 +647,21 @@ final class MediaListViewController: NSViewController {
                 preservedOrigin.y = table.rect(ofRow: index).minY - anchor.top - scroll.contentView.contentInsets.top
                 if preservedOrigin.y < currentOffset { scroll.contentView.scroll(to: preservedOrigin) }
             }
-            if !animated { table.reloadData() }
+            if animated || (isSameDirectory && filterAnchor == nil && rebindRows()) {
+                // NSScrollView constrains its document using the last measured intrinsic
+                // height. Row updates alone can leave the last inserted rows unreachable.
+                table.invalidateIntrinsicContentSize()
+                scroll.layoutSubtreeIfNeeded()
+                preservedOrigin = scroll.contentView.constrainBoundsRect(
+                    NSRect(origin: preservedOrigin, size: scroll.contentView.bounds.size)).origin
+            } else {
+                table.reloadData()
+                if isSameDirectory, let batch = pendingFileChange, !batch.canAnimate {
+                    scroll.layoutSubtreeIfNeeded()
+                    preservedOrigin = scroll.contentView.constrainBoundsRect(
+                        NSRect(origin: preservedOrigin, size: scroll.contentView.bounds.size)).origin
+                }
+            }
             if isSameDirectory {
                 if let anchor = filterAnchor, let index {
                     filterAnchor = nil
@@ -598,14 +672,16 @@ final class MediaListViewController: NSViewController {
                     let limit = max(minimumOffset, table.frame.height - clip.bounds.height + clip.contentInsets.bottom)
                     preservedOrigin.y = min(limit, max(minimumOffset, target))
                 }
-                scroll.contentView.scroll(to: preservedOrigin)
-                scroll.reflectScrolledClipView(scroll.contentView)
+                if scroll.contentView.bounds.origin != preservedOrigin {
+                    scroll.contentView.scroll(to: preservedOrigin)
+                    scroll.reflectScrolledClipView(scroll.contentView)
+                }
                 rememberScrollOffset()
             }
             suppressSelectionCallback = false
         }
         if listingChanged || !session.isLoading { pendingFileChange = nil }
-        if !table.isSelectingFromBlank {
+        if !table.isSelectingFromBlank && table.selectedRowIndexes != session.selection {
             suppressSelectionCallback = true
             table.selectRowIndexes(session.selection, byExtendingSelection: false)
             suppressSelectionCallback = false
@@ -699,6 +775,11 @@ extension MediaListViewController: NSTableViewDataSource, NSTableViewDelegate {
             return nameCell(item: item, row: row, tableView: tableView)
         }
         let cell = textCell(tableView: tableView, identifier: identifier, rightAligned: key == .size)
+        configure(cell, item: item, key: key)
+        return cell
+    }
+
+    private func configure(_ cell: DetailTextCell, item: MediaItem, key: SortKey) {
         switch key {
         case .kind:
             let ext = item.url.pathExtension.uppercased()
@@ -719,7 +800,6 @@ extension MediaListViewController: NSTableViewDataSource, NSTableViewDelegate {
             cell.textField?.stringValue = ""
         }
         cell.setBaseColor(key == .size && !item.isDirectory ? .labelColor : .secondaryLabelColor)
-        return cell
     }
 
     private func nameCell(item: MediaItem, row: Int, tableView: NSTableView) -> NSView {
@@ -864,6 +944,7 @@ private final class MediaNameCell: NSTableCellView {
     private let durationLabel = NSTextField(labelWithString: "")
     private var durationToken: VideoPosterStore.InfoToken?
     private var representedURL: URL?
+    private var representedVersion: MediaVersion?
     private var symbolTint: NSColor?
 
     init(identifier: NSUserInterfaceItemIdentifier) {
@@ -963,17 +1044,29 @@ private final class MediaNameCell: NSTableCellView {
         liveBadge?.alphaValue = alpha
     }
 
+    func fillPlaceholder(for item: MediaItem, image: CGImage) {
+        guard displayedThumbnail == nil, representedURL == item.url, representedVersion == item.version else { return }
+        display(image)
+        applyColors()
+    }
+
+    private func display(_ image: CGImage) {
+        displayedThumbnail = image
+        thumb.image = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+        symbolTint = nil
+    }
+
     func configure(item: MediaItem, thumbnail: CGImage?, isLive: Bool) {
         cancelDurationRequest()
         representedURL = item.url
-        displayedThumbnail = thumbnail
+        representedVersion = item.version
+        displayedThumbnail = nil
         setLiveBadge(isLive, for: item.url)
         textField?.stringValue = item.name
         if let thumbnail {
-            thumb.image = NSImage(cgImage: thumbnail, size: NSSize(width: thumbnail.width, height: thumbnail.height))
-            symbolTint = nil
+            display(thumbnail)
         } else if let icon = MediaIcon.documentIcon(for: item) {
-            thumb.image = icon
+            if thumb.image !== icon { thumb.image = icon }
             symbolTint = nil
         } else {
             thumb.image = NSImage(systemSymbolName: MediaIcon.symbolName(for: item), accessibilityDescription: nil)

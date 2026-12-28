@@ -77,22 +77,30 @@ public enum ExifTool {
 
     /// Blocking call. Never use it from the main thread.
     public static func extract(url: URL) throws -> ExifMetadata {
+        try extract(url: url, timeout: 30, cancelled: { false })
+    }
+
+    static func extract(url: URL, timeout: TimeInterval, cancelled: () -> Bool) throws -> ExifMetadata {
+        guard !cancelled() else { throw CancellationError() }
         guard MediaEnumerator.isRegularFile(url) else { throw CocoaError(.fileReadUnknown) }
         let invocation = invocationText(for: url)
         guard let executable = locate() else {
             throw ExifToolError.notInstalled
         }
-        let result = try run(executable: executable, arguments: arguments + [url.path])
+        let result = try run(executable: executable, arguments: arguments + [url.path],
+                             timeout: timeout, cancelled: cancelled)
         guard result.status == 0 else {
-            let reason = result.error.trimmingCharacters(in: .whitespacesAndNewlines)
+            let reason = String(decoding: result.errors, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             throw ExifToolError.failed(reason.isEmpty ? L("exiftool 退出码 %@", String(result.status)) : reason)
         }
         guard let root = try JSONSerialization.jsonObject(with: result.output) as? [[String: Any]],
               let dictionary = root.first, !root.isEmpty else {
             throw ExifToolError.unreadableOutput
         }
+        guard dictionary.count <= 16_384 else { throw BoundedProcess.Failure.tooMuchOutput }
         var tags: [ExifTag] = []
         for (key, value) in dictionary {
+            if tags.count.isMultiple(of: 128), cancelled() { throw CancellationError() }
             let pieces = key.split(separator: ":", maxSplits: 1).map(String.init)
             let group = pieces.count == 2 ? pieces[0] : ""
             let name = pieces.count == 2 ? pieces[1] : key
@@ -108,15 +116,21 @@ public enum ExifTool {
 
     /// Blocking call. The standard `exiftool -G -s` dump, as shown in a terminal.
     public static func rawDump(url: URL) throws -> String {
+        try rawDump(url: url, timeout: 30, cancelled: { false })
+    }
+
+    static func rawDump(url: URL, timeout: TimeInterval, cancelled: () -> Bool) throws -> String {
+        guard !cancelled() else { throw CancellationError() }
         guard MediaEnumerator.isRegularFile(url) else { throw CocoaError(.fileReadUnknown) }
         guard let executable = locate() else { throw ExifToolError.notInstalled }
         let result = try run(executable: executable,
-            arguments: ["-G", "-s", "-api", "largefilesupport=1", url.path])
+            arguments: ["-G", "-s", "-api", "largefilesupport=1", url.path],
+            timeout: timeout, cancelled: cancelled)
         guard result.status == 0 else {
-            let reason = result.error.trimmingCharacters(in: .whitespacesAndNewlines)
+            let reason = String(decoding: result.errors, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             throw ExifToolError.failed(reason.isEmpty ? L("exiftool 退出码 %@", String(result.status)) : reason)
         }
-        return result.text
+        return String(decoding: result.output, as: UTF8.self)
     }
 
     public static func describe(_ error: Error) -> String {
@@ -152,50 +166,25 @@ public enum ExifTool {
         return String(describing: value)
     }
 
-    private struct ProcessResult {
-        let output: Data
-        let error: String
-        let text: String
-        let status: Int32
+    private static func run(executable: String, arguments: [String], timeout: TimeInterval,
+                            cancelled: () -> Bool) throws -> BoundedProcess.Result {
+        try BoundedProcess.run(executable: URL(fileURLWithPath: executable, isDirectory: false),
+            arguments: arguments, environment: environment, timeout: timeout, cancelled: cancelled)
     }
 
-    private static func run(executable: String, arguments: [String]) throws -> ProcessResult {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-        process.environment = environment
-        process.standardInput = FileHandle.nullDevice
-        let out = Pipe(), err = Pipe()
-        process.standardOutput = out
-        process.standardError = err
-        do {
-            try process.run()
-        } catch {
-            throw ExifToolError.failed(L("无法启动 exiftool：%@", error.localizedDescription))
-        }
-        let (output, errorData) = try readPipes(output: out.fileHandleForReading, error: err.fileHandleForReading)
-        process.waitUntilExit()
-        return ProcessResult(output: output,
-            error: String(decoding: errorData, as: UTF8.self),
-            text: String(decoding: output, as: UTF8.self),
-            status: process.terminationStatus)
+    /// Explicit folder inspection requests only this fixed set of tags. One
+    /// failed item need not discard valid rows from the rest of the batch.
+    public static func inspectionData(for files: [URL], cancelled: () -> Bool) throws -> Data {
+        guard let tool = locate(), !files.isEmpty else { return Data() }
+        let options = ["-json", "-G", "-s", "-api", "largefilesupport=1",
+                       "-Model", "-LensModel", "-LensID", "-Lens", "-DateTimeOriginal",
+                       "-MakerNotes:ContentIdentifier", "-Error"]
+        return try run(executable: tool, arguments: options + files.map(\.path),
+                       timeout: 60, cancelled: cancelled).output
     }
 
-    /// A corrupt file can generate enough warnings to fill stderr before
-    /// ExifTool closes stdout. Drain both channels concurrently through EOF.
     static func readPipes(output: FileHandle, error: FileHandle) throws -> (Data, Data) {
-        final class ErrorStream {
-            var bytes: Result<Data, Error>?
-        }
-        let stream = ErrorStream()
-        let done = DispatchGroup()
-        DispatchQueue.global(qos: .userInitiated).async(group: done) {
-            stream.bytes = Result { try error.readToEnd() ?? Data() }
-        }
-        let result = Result { try output.readToEnd() ?? Data() }
-        done.wait()
-        guard let errors = stream.bytes else { throw ExifToolError.unreadableOutput }
-        return try (result.get(), errors.get())
+        try BoundedProcess.drain(output: output, error: error, limit: 8 * 1024 * 1024, checkpoint: {})
     }
 }
 
@@ -217,13 +206,24 @@ public final class MetadataStore {
 
     public static let shared = MetadataStore()
 
-    private let work = DispatchQueue(label: "PhotoBrowser.metadata", qos: .utility)
+    private let work: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "PhotoBrowser.metadata"
+        queue.qualityOfService = .utility
+        // There is one logical active request. A cancelled file stat can still
+        // be waiting in the SMB client when the user picks a new file.
+        queue.maxConcurrentOperationCount = 2
+        return queue
+    }()
+    typealias Reader = (URL, TimeInterval, () -> Bool) throws -> ExifMetadata
+    private let reader: Reader
     private let cacheLimit: Int
     private var cache: [Key: Result<ExifMetadata, Error>] = [:]
     private var order: [Key] = []
-    private var inFlight: URL?
+    private var inFlight: (url: URL, owner: UUID?, task: BlockOperation)?
     private var invalidateInFlight = false
     private struct Request {
+        let path: String
         let url: URL
         let stamp: MediaVersion?
         let owner: UUID?
@@ -236,10 +236,18 @@ public final class MetadataStore {
     }
     private var pending: [Request] = []
     private var rawCache: [Key: String] = [:]
+    private var costs = [Key: Int]()
 
-    public init(cacheLimit: Int = 64) {
-        self.cacheLimit = max(8, cacheLimit)
+    public convenience init(cacheLimit: Int = 64) {
+        self.init(cacheLimit: cacheLimit, reader: ExifTool.extract)
     }
+
+    init(cacheLimit: Int = 64, reader: @escaping Reader) {
+        self.cacheLimit = max(8, cacheLimit)
+        self.reader = reader
+    }
+
+    deinit { work.cancelAllOperations() }
 
     public var isAvailable: Bool { ExifTool.isAvailable }
 
@@ -286,7 +294,7 @@ public final class MetadataStore {
     /// Loads the neighbouring photos in the background so browsing stays ahead of EXIFTool.
     public func prefetch(_ urls: [URL]) {
         precondition(Thread.isMainThread)
-        for url in urls where !isCached(url) {
+        for url in urls.prefix(4) where !isCached(url) {
             enqueue(url: url, stamp: nil, owner: nil, wantsRaw: false, completion: nil)
         }
     }
@@ -296,15 +304,21 @@ public final class MetadataStore {
     public func cancelPending(for owner: UUID) {
         precondition(Thread.isMainThread)
         pending.removeAll { $0.owner == owner }
+        if let active = inFlight, active.owner == owner {
+            active.task.cancel()
+            inFlight = nil
+            processQueue()
+        }
     }
 
     public func invalidate(_ url: URL) {
         precondition(Thread.isMainThread)
-        let path = url.standardizedFileURL.path
-        if inFlight?.standardizedFileURL.path == path { invalidateInFlight = true }
+        let path = url.browsingPath
+        if inFlight?.url.browsingPath == path { invalidateInFlight = true }
         for key in order where key.path == path {
             cache.removeValue(forKey: key)
             rawCache.removeValue(forKey: key)
+            costs.removeValue(forKey: key)
         }
         order.removeAll { $0.path == path }
     }
@@ -315,10 +329,11 @@ public final class MetadataStore {
         cache.removeAll()
         order.removeAll()
         rawCache.removeAll()
+        costs.removeAll()
     }
 
     private func memoryKey(for url: URL, stamp: MediaVersion?) -> Key? {
-        let path = url.standardizedFileURL.path
+        let path = url.browsingPath
         if let stamp {
             return Key(path: path, stamp: stamp)
         }
@@ -332,14 +347,14 @@ public final class MetadataStore {
 
     private func enqueue(url: URL, stamp: MediaVersion?, owner: UUID?,
                          wantsRaw: Bool, completion: Completion?) {
-        let normalized = url.standardizedFileURL
+        let path = url.browsingPath
         if let position = pending.firstIndex(where: {
-            $0.owner == owner && $0.url.standardizedFileURL == normalized && $0.stamp == stamp
+            $0.owner == owner && $0.path == path && $0.stamp == stamp
         }) {
             if wantsRaw { pending[position].wantsRaw = true }
             if let completion { pending[position].completions.append(completion) }
         } else {
-            pending.append(Request(url: url, stamp: stamp, owner: owner, wantsRaw: wantsRaw,
+            pending.append(Request(path: path, url: url, stamp: stamp, owner: owner, wantsRaw: wantsRaw,
                                    completions: completion.map { [$0] } ?? []))
         }
         processQueue()
@@ -358,46 +373,62 @@ public final class MetadataStore {
     }
 
     private func start(_ next: Request) {
+        let task = BlockOperation()
         invalidateInFlight = false
-        inFlight = next.url
+        inFlight = (next.url, next.owner, task)
         let url = next.url
-        let providedStamp = next.stamp
-        let wantsRaw = next.wantsRaw
-        work.async { [weak self] in
-            let resolved = providedStamp ?? ThumbnailCache.stamp(of: url)
-            guard resolved.size >= 0 else {
-                let error = ExifToolError.failed(L("无法读取文件信息（文件可能已移动或网络已断开）"))
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.inFlight = nil
-                    next.deliver(.failure(error))
-                    self.processQueue()
+        let timeout: TimeInterval = next.owner == nil ? 30 : 12
+        let existing = memoryKey(for: url, stamp: next.stamp).flatMap { cache[$0] }
+        task.addExecutionBlock { [weak self, weak task, reader] in
+            guard let task, !task.isCancelled else { return }
+            let resolved = next.stamp ?? ThumbnailCache.stamp(of: url)
+            let key = Key(path: next.path, stamp: resolved)
+            var dump: String?
+            let result = Result<ExifMetadata, Error> {
+                guard resolved.size >= 0 else { throw CocoaError(.fileReadUnknown) }
+                let metadata: ExifMetadata
+                if case .success(let cached) = existing, next.stamp != nil {
+                    metadata = cached
+                } else {
+                    metadata = try reader(url, timeout) { task.isCancelled }
                 }
-                return
+                guard !task.isCancelled else { throw CancellationError() }
+                if next.wantsRaw {
+                    dump = try ExifTool.rawDump(url: url, timeout: timeout) { task.isCancelled }
+                }
+                guard !task.isCancelled, resolved.matches(ThumbnailCache.stamp(of: url)) else {
+                    throw ExifToolError.failed(L("读取期间文件已更改"))
+                }
+                return metadata
             }
-            let key = Key(path: url.standardizedFileURL.path, stamp: resolved)
-            let result: Result<ExifMetadata, Error>
-            do {
-                result = .success(try ExifTool.extract(url: url))
-            } catch {
-                result = .failure(error)
+            guard !task.isCancelled else { return }
+            var cost = dump?.utf8.count ?? 0
+            if case .success(let info) = result {
+                for tag in info.tags {
+                    cost += MemoryLayout<ExifTag>.stride + tag.group.utf8.count + tag.name.utf8.count + tag.raw.utf8.count
+                }
             }
-            let dump = wantsRaw ? (try? ExifTool.rawDump(url: url)) : nil
-            DispatchQueue.main.async {
-                guard let self else { return }
-                if !self.invalidateInFlight { self.store(result, dump: dump, for: key) }
+            DispatchQueue.main.async { [weak self, dump, cost] in
+                guard let self, self.inFlight?.task === task, !task.isCancelled else { return }
                 self.inFlight = nil
+                if !self.invalidateInFlight, case .success = result {
+                    self.store(result, dump: dump, cost: cost, for: key)
+                }
                 next.deliver(result)
                 self.processQueue()
             }
         }
+        work.addOperation(task)
     }
 
-    private func store(_ result: Result<ExifMetadata, Error>, dump: String?, for key: Key) {
+    private func store(_ result: Result<ExifMetadata, Error>, dump: String?, cost: Int, for key: Key) {
         cache[key] = result
+        costs[key] = cost
         touch(key)
         if let dump { rawCache[key] = dump }
-        while cache.count > cacheLimit, let oldest = order.first {
+        while cache.count > cacheLimit || costs.values.reduce(0, +) > 24 * 1024 * 1024,
+              let oldest = order.first, oldest != key {
+            costs.removeValue(forKey: oldest)
             cache.removeValue(forKey: oldest)
             rawCache.removeValue(forKey: oldest)
             order.removeFirst()

@@ -1,5 +1,4 @@
 import Foundation
-import ImageIO
 import PhotoBrowserCore
 
 /// 仅用于用户明确要求的补读。日常缩略图和筛选均不走这条读取原件的路径。
@@ -12,8 +11,8 @@ enum PhotoMetadataInspector {
         let photos = items.filter(\.isPhoto)
         guard !photos.isEmpty else { return [] }
         let properties: [String: PhotoMetadata]
-        if let tool = ExifTool.locatedPath {
-            properties = try readBatch(photos, using: tool, cancelled: cancelled)
+        if ExifTool.isAvailable {
+            properties = try readBatch(photos, cancelled: cancelled)
         } else {
             properties = [:]
         }
@@ -22,7 +21,9 @@ enum PhotoMetadataInspector {
         for item in photos {
             guard !cancelled() else { throw CancellationError() }
             // 未安装 ExifTool、个别格式无法解析时用系统解析器。有效的空记录不重复读。
-            guard let info = properties[item.url.path] ?? imageProperties(item.url) else { continue }
+            let info = properties[item.url.path] ?? ThumbnailDecoder.metadataForInspection(of: item.url) { !cancelled() }
+            guard !cancelled() else { throw CancellationError() }
+            guard let info else { continue }
             let stamp = ThumbnailCache.stamp(of: item.url)
             guard item.version.matches(stamp) else { continue }
             verified.append((item, info))
@@ -30,38 +31,9 @@ enum PhotoMetadataInspector {
         return verified
     }
 
-    private static func imageProperties(_ url: URL) -> PhotoMetadata? {
-        autoreleasepool {
-            let options = [kCGImageSourceShouldCache: false] as CFDictionary
-            guard let source = CGImageSourceCreateWithURL(url as CFURL, options),
-                  let fields = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any] else { return nil }
-            let info = PhotoMetadata(properties: fields)
-            return info.merging(PhotoMetadata(inspected: true))
-        }
-    }
-
-    private static func readBatch(_ items: [MediaItem], using tool: String,
+    private static func readBatch(_ items: [MediaItem],
                                   cancelled: @escaping () -> Bool) throws -> [String: PhotoMetadata] {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: tool)
-        process.qualityOfService = .utility
-        process.arguments = ["-json", "-G", "-s", "-api", "largefilesupport=1",
-                             "-Model", "-LensModel", "-LensID", "-Lens", "-DateTimeOriginal",
-                             "-MakerNotes:ContentIdentifier", "-Error"] + items.map(\.url.path)
-        let output = Pipe()
-        process.standardInput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        process.standardOutput = output
-        try process.run()
-        let interrupt = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-        interrupt.schedule(deadline: .now() + .milliseconds(150), repeating: .milliseconds(150))
-        interrupt.setEventHandler {
-            if cancelled(), process.isRunning { process.terminate() }
-        }
-        interrupt.resume()
-        defer { interrupt.cancel() }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
+        let data = try ExifTool.inspectionData(for: items.map(\.url), cancelled: cancelled)
         guard !cancelled() else { throw CancellationError() }
         // 一批里可能只有一个文件出错；按路径认领结果，不能根据数组顺序推测。
         guard let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [:] }

@@ -136,10 +136,10 @@ final class InspectorView: AppearanceAwareView {
     var previewImageProvider: ((MediaItem) -> CGImage?)?
     private let previewContainer = AppearanceAwareView()
     private let previewCanvas = InspectorPreviewCanvas()
-    private let previewDecodeQueue = DispatchQueue(label: "PhotoBrowser.inspectorPreview", qos: .userInitiated)
-    private final class PreviewRequest: Sendable {}
-    private var previewRequest: PreviewRequest?
+    private let preview = AuxiliaryPreview()
+    var previewVolume: () -> VolumeKind = { .unknown }
     private let metadataOwner = UUID()
+    private var metadataWork: DispatchWorkItem?
     private var loadingMetadata = false
     private let titleLabel = Theme.label(L("元数据"), size: 13, weight: .semibold, color: Theme.primaryText)
     private let subtitleLabel = Theme.label("", size: 11)
@@ -147,11 +147,11 @@ final class InspectorView: AppearanceAwareView {
     var onMetadataLoaded: ((MediaItem, ExifMetadata) -> Void)?
     var isShowingRaw: Bool { modeControl.selectedSegment == 1 }
     private let modeControl = NSSegmentedControl(labels: [L("信息"), L("原始")], trackingMode: .selectOne, target: nil, action: nil)
-    private let searchField = NSSearchField()
+    private let searchField = BrowserSearchField()
     private let header = NSStackView()
     private let table = NSTableView()
     private let scroll = NSScrollView()
-    private let rawTextView = NSTextView()
+    private let rawTextView = BrowserTextView()
     private let rawScroll = NSScrollView()
     private let spinner = NSProgressIndicator()
     private let copyButton = NSButton()
@@ -161,6 +161,7 @@ final class InspectorView: AppearanceAwareView {
     private var rowHeights: [CGFloat] = []
     private var metadata: ExifMetadata?
     private var readError: String?
+    private var retryAfter: TimeInterval = 0
     private var rawDump: String?
     private var currentURL: URL?
     private var currentItem: MediaItem?
@@ -430,7 +431,16 @@ final class InspectorView: AppearanceAwareView {
 
     /// Shows what can be shown synchronously, then asks EXIFTool in the background.
     func show(item: MediaItem?) {
+        if let item, currentItem == item, previewCanvas.currentImage == nil, item.kind.hasPoster,
+           let image = previewImageProvider?(item) {
+            preview.cancel()
+            previewCanvas.setCGImage(image)
+            previewContainer.isHidden = false
+        }
         if let item, currentItem == item, loadingMetadata { return }
+        if let item, currentItem == item, readError != nil,
+           ProcessInfo.processInfo.systemUptime < retryAfter,
+           MetadataStore.shared.cached(for: item.url, stamp: item.version) == nil { return }
         // 重开同一文件时保留详情、滚动位置和已加载的预览。
         if let item, !item.isDirectory,
            currentURL == item.url,
@@ -438,7 +448,7 @@ final class InspectorView: AppearanceAwareView {
            metadata != nil {
             currentItem = item
             if isShowingRaw && rawDump == nil { loadRawDump() }
-            if item.kind.hasPoster, previewRequest == nil, previewCanvas.currentImage == nil {
+            if item.kind.hasPoster, !preview.isPending, previewCanvas.currentImage == nil {
                 updatePreviewThumbnail(for: item, token: requestToken)
             }
             return
@@ -482,27 +492,38 @@ final class InspectorView: AppearanceAwareView {
             rawScroll.reflectScrolledClipView(rawScroll.contentView)
         }
         updatePreviewThumbnail(for: item, token: token)
-        if isShowingRaw { loadRawDump() }
         titleLabel.stringValue = item.name
         titleLabel.toolTip = item.url.path
         subtitleLabel.stringValue = Self.subtitle(for: item)
         let stamp = item.version
         if let cached = MetadataStore.shared.cached(for: item.url, stamp: stamp) {
             apply(cached, item: item)
+            if isShowingRaw { loadRawDump() }
             return
         }
+        if isShowingRaw { rawTextView.string = L("正在读取元数据…") }
         rows = [.section(title: L("正在读取元数据…"), symbol: "hourglass")]
         reloadTable()
         loadingMetadata = true
         spinner.startAnimation(nil)
-        MetadataStore.shared.request(for: item.url, stamp: stamp, owner: metadataOwner) { [weak self] result in
+        // Selection, title and cached pixels follow every key. Start an external
+        // reader only if the user actually pauses on this item.
+        let work = DispatchWorkItem { [weak self] in
             guard let self, token == self.requestToken else { return }
-            if self.isCurrentlySliding {
-                self.pendingDeferredApply = (token: token, result: result, item: item)
-                return
+            self.metadataWork = nil
+            if self.isShowingRaw { self.loadRawDump() }
+            MetadataStore.shared.request(for: item.url, stamp: stamp, owner: self.metadataOwner) { [weak self] result in
+                guard let self, token == self.requestToken else { return }
+                if self.isCurrentlySliding {
+                    self.pendingDeferredApply = (token: token, result: result, item: item)
+                    return
+                }
+                self.apply(result, item: item)
             }
-            self.apply(result, item: item)
         }
+        metadataWork = work
+        let delay: TimeInterval = item.isPhoto && item.size <= 128 * 1024 * 1024 ? 0.12 : 0.35
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     /// `MP4 视频 · 990.9 MB · 8:42`, the line under the file's name.
@@ -538,6 +559,7 @@ final class InspectorView: AppearanceAwareView {
             metadata = nil
             loadedStamp = nil
             let reason = ExifTool.describe(error)
+            retryAfter = ProcessInfo.processInfo.systemUptime + 5
             readError = reason
             rows = [.section(title: reason, symbol: "exclamationmark.triangle")]
             if isShowingRaw && rawDump?.isEmpty != false { rawTextView.string = reason }
@@ -567,31 +589,12 @@ final class InspectorView: AppearanceAwareView {
         }
         previewCanvas.setCGImage(nil)
         previewContainer.isHidden = false
-        let url = item.url
-        let kind = item.kind
-        let request = PreviewRequest()
-        previewRequest = request
-        previewDecodeQueue.async { [weak self, weak request] in
-            guard request != nil else { return }
-            let cgImage: CGImage?
-            if kind == .video {
-                cgImage = try? VideoPosterStore.shared.poster(for: url, maxPixelSize: 1024, stamp: version,
-                                                             shouldContinue: { request != nil }).image
-            } else {
-                cgImage = try? ThumbnailDecoder.decode(url: url, maxPixelSize: 1024, knownFileSize: version.size,
-                                                       shouldContinue: { request != nil }).image
-            }
-            guard request != nil else { return }
-            if let cgImage {
-                ThumbnailMemoryStore.shared.store(DecodedPreview(image: cgImage), url: url, version: version, edge: 1024)
-            }
-            DispatchQueue.main.async {
-                guard let self, self.requestToken == token, self.currentURL == url else { return }
-                self.previewRequest = nil
-                guard let cgImage else { return }
-                self.previewCanvas.setCGImage(cgImage)
-                self.previewContainer.isHidden = false
-            }
+        preview.load(item, edge: 1024, volume: previewVolume(), cached: { [weak self] in
+            self?.previewImageProvider?(item)
+        }) { [weak self] image in
+            guard let self, self.requestToken == token, self.currentItem == item, let image else { return }
+            self.previewCanvas.setCGImage(image)
+            self.previewContainer.isHidden = false
         }
     }
 
@@ -621,7 +624,9 @@ final class InspectorView: AppearanceAwareView {
 
     func cancelPendingReads() {
         requestToken &+= 1
-        previewRequest = nil
+        metadataWork?.cancel()
+        metadataWork = nil
+        preview.cancel()
         loadingMetadata = false
         pendingDeferredApply = nil
         MetadataStore.shared.cancelPending(for: metadataOwner)
@@ -735,7 +740,7 @@ extension InspectorView: NSTableViewDataSource, NSTableViewDelegate {
         case .exposure(let text):
             let id = NSUserInterfaceItemIdentifier("InspectorExposure")
             let label = tableView.makeView(withIdentifier: id, owner: self) as? NSTextField
-                ?? NSTextField(labelWithString: "")
+                ?? BrowserTextField(labelWithString: "")
             label.identifier = id
             label.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
             label.alignment = .center
@@ -886,7 +891,7 @@ private final class InspectorTagCell: NSTableCellView {
     private static var labelWidthCache: [String: CGFloat] = [:]
 
     private let label = NSTextField(labelWithString: "")
-    private let value = NSTextField(wrappingLabelWithString: "")
+    private let value = BrowserTextField(wrappingLabelWithString: "")
     private var currentLabelColumn: CGFloat = 96
 
     override var isFlipped: Bool { true }

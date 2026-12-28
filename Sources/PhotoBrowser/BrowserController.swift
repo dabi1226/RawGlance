@@ -76,6 +76,9 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     private lazy var detailToolbar = buildToolbar(detail: true)
     private let detailTitle = DetailTitleView(frame: .zero)
     private var transition: DetailTransition?
+    // A grid scroll may finish the closing animation before the wall has
+    // decoded its first tile. Lend at most one immutable frame to a reopen.
+    private var recentDetail: (item: MediaItem, revision: Int, image: CGImage, id: UUID)?
     private var detailGesture: DetailGesture?
     private var returningDetail: DetailGesture?
     private let detailReturn = GestureAnimation()
@@ -90,7 +93,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     }
     private var statusClearToken: UInt64 = 0
     private let byteFormatter = ByteCountFormatter()
-    private let searchField = NSSearchField()
+    private let searchField = BrowserSearchField()
     private let compactSearch = NSPopover()
     private let commandWindow: () -> NSWindow?
     var activeTextEditor: NSTextView? {
@@ -129,6 +132,11 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     private let filterChoices = PhotoFilterChoices()
     private var liveBadgeRevision = 0
     private let pathControl = FolderAddressBar()
+    var pathPasteboard = NSPasteboard.general
+    var openTerminalDirectory: (URL, URL, @escaping (Error?) -> Void) -> Void = { directory, terminal, done in
+        NSWorkspace.shared.open([directory], withApplicationAt: terminal,
+                                configuration: NSWorkspace.OpenConfiguration()) { _, error in done(error) }
+    }
     private var lastDisplayedDirectory: URL?
     private var backHistory: [URL] = []
     private var forwardHistory: [URL] = []
@@ -241,6 +249,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     }
 
     func stopMediaTasks() {
+        recentDetail = nil
         cancelGestures()
         AppDelegate.cancelPendingOpen()
         session.suspendBrowsing()
@@ -423,7 +432,8 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         } else if session.isLoading {
             title = L("正在读取…"); action = nil
         } else if session.loadError != nil {
-            title = L("文件夹不可用"); action = L("重试")
+            title = session.waitingForNetworkMount ? L("网络共享已断开，请在访达中重新连接。") : L("文件夹不可用")
+            action = L("重试")
         } else if noPreview && !session.items.isEmpty {
             title = L("未选择可预览的文件"); action = L("返回%@", browseMode.title)
         } else if !session.searchText.isEmpty {
@@ -446,15 +456,12 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
 
     func submitAddress(_ text: String) {
         AppDelegate.cancelPendingOpen()
-        session.cancelAddressCheck()
         let previous = session.directory
-        guard let folder = FolderAddressBar.destination(for: text, relativeTo: previous) else {
-            reportAddressError(L("请输入文件夹路径。网络卷请先挂载。"))
-            return
-        }
         pathControl.showError(nil)
         setStatus(L("正在检查路径…"), .opening)
-        openCheckedFolder(folder, previous: previous)
+        openCheckedFolder(previous: previous) {
+            FolderAddressBar.destination(for: text, relativeTo: previous)
+        }
     }
 
     /// Explicit files from Finder share one real directory and its normal
@@ -463,16 +470,18 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         guard let first = urls.first, urls.allSatisfy(\.isFileURL) else { return }
         if viewMode == .single { dismissDetail(animated: false) }
         transition?.finish()
-        let folder = first.deletingLastPathComponent().standardizedFileURL
         setStatus(L("正在打开 %@…", first.lastPathComponent), .opening)
-        openCheckedFolder(folder, previous: session.directory, files: urls)
+        openCheckedFolder(previous: session.directory, files: urls) {
+            first.deletingLastPathComponent().standardizedFileURL
+        }
     }
 
-    private func openCheckedFolder(_ folder: URL, previous: URL?, files: [URL] = []) {
-        session.loadAddress(folder, openingFiles: !files.isEmpty) { [weak self] result in
+    private func openCheckedFolder(previous: URL?, files: [URL] = [], selectingFolder: URL? = nil,
+                                   resolve: @escaping @Sendable () -> URL?) {
+        session.loadAddress(resolve: resolve, openingFiles: !files.isEmpty || selectingFolder != nil) { [weak self] result in
             guard let self else { return }
             switch result {
-            case .success:
+            case .success(let folder):
                 self.recordNavigation(from: previous, to: folder)
                 if previous?.path != folder.path || !files.isEmpty { self.searchField.stringValue = "" }
                 if !AppDelegate.isRunningTests { AppPreferences.lastOpenedDirectoryPath = folder.path }
@@ -482,6 +491,11 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
                 self.switchMode(self.browseMode)
                 self.focusContent()
                 if !files.isEmpty { self.revealExternalFiles(files) }
+                if let selectingFolder, let index = self.session.index(of: selectingFolder),
+                   self.session.item(at: index)?.isDirectory == true {
+                    self.session.select(index: index)
+                    self.revealBrowserItem(at: index)
+                }
             case .failure(let error):
                 if error is CancellationError {
                     if self.statusKind == .opening { self.setStatus("") }
@@ -511,7 +525,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
                 filters.dates = []
             }
         }
-        if filters != session.filters { session.filters = filters }
+        if filters != session.filters { session.applyFiltersForFileOpen(filters) }
         let selected = IndexSet(session.items.indices.filter { !session.items[$0].isDirectory &&
             requested.contains(session.items[$0].url) })
         session.setSelection(selected)
@@ -532,6 +546,8 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     private static func addressErrorMessage(_ error: Error) -> String {
         let error = error as NSError
         switch (error.domain, error.code) {
+        case (NSCocoaErrorDomain, NSFileReadInvalidFileNameError):
+            return L("请输入文件夹路径。网络卷请先挂载。")
         case (NSPOSIXErrorDomain, Int(ENOENT)), (NSCocoaErrorDomain, NSFileReadNoSuchFileError),
              (NSCocoaErrorDomain, NSFileNoSuchFileError):
             return L("找不到这个文件夹，请检查路径或确认所在卷已挂载。")
@@ -622,12 +638,14 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         applyMemoryBudget()
         ThumbnailCache.shared.setMemoryPressure(level)
         if !level.allowsPrefetch {
+            recentDetail = nil
             cancelGestures()
             ThumbnailMemoryStore.shared.removeAll()
             VideoPosterStore.shared.removeAll()
             DirectoryIndexCache.shared.releaseHistory(keeping: session.directory)
         }
         pipeline.setMemoryPressure(level)
+        singleController.updateDetail()
         gridController.setMemoryPressure(level)
         listController.thumbnails.setMemoryPressure(level)
         SettingsWindowController.shared.memoryPressureChanged(level)
@@ -792,6 +810,16 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         gridController.browser = self
         listController.browser = self
         singleController.browser = self
+        session.onWillChangeFiles = { [weak self] change in
+            guard let self, self.window?.isVisible == true, !self.session.browsingSuspended,
+                  self.memoryPressureLevel == .normal, !self.transitioningMode, self.transition == nil,
+                  !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+            switch self.viewMode {
+            case .grid: self.gridController.prepareFileChange(change)
+            case .list: self.listController.prepareFileChange(change)
+            case .single: break
+            }
+        }
         session.onWillFilter = { [weak self] in
             guard let self else { return }
             switch self.browseMode {
@@ -817,7 +845,9 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             guard let self, self.session.cancelAddressCheck() else { return }
             self.setStatus(L("已取消路径检查"))
         }
-        pathControl.onCopy = { [weak self] in self?.setStatus(L("已复制当前路径")) }
+        pathControl.onDirectoryAction = { [weak self] action, folder in
+            self?.performDirectoryAction(action, folder: folder)
+        }
         sidebar.onSelect = { [weak self] url in
             guard let self else { return }
             self.switchMode(self.browseMode)
@@ -834,6 +864,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
                                                              name: name, object: nil)
         }
         inspector.isHidden = false
+        inspector.previewVolume = { [weak session] in session?.volume ?? .unknown }
         inspector.previewImageProvider = { [weak self] item in
             guard let self else { return nil }
             if let index = self.session.selection.first, self.session.item(at: index)?.url == item.url {
@@ -895,6 +926,19 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             guard let self, self.viewMode == .single else { return }
             self.singleController.refreshLivePhotoAvailability()
             if self.inspectorVisible { self.inspector.show(item: item) }
+        }
+        let failedRead: (URL, Error) -> Void = { [weak session] url, error in
+            session?.networkReadFailed(url, error: error)
+        }
+        gridController.thumbnails.onNetworkReadFailure = failedRead
+        listController.thumbnails.onNetworkReadFailure = failedRead
+        pipeline.onNetworkReadFailure = failedRead
+        session.onNetworkRecovery = { [weak self] urls in
+            guard let self else { return }
+            self.directoryWatcher.watch(self.session.directory)
+            self.gridController.retryNetworkFailures(urls)
+            self.listController.thumbnails.retryNetworkFailures(urls)
+            self.pipeline.retryNetworkFailures(urls)
         }
         gridController.thumbnails.onReady = { [weak self] index in
             guard let self, self.viewMode == .grid else { return }
@@ -1089,7 +1133,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         case .single:
             control.isEnabled = true
             control.setEnabled(canvas.zoom > 1.001, forSegment: 0)
-            control.setEnabled(canvas.zoom < 7.99, forSegment: 1)
+            control.setEnabled(canvas.zoom < canvas.maximumZoom - 0.01, forSegment: 1)
         case .list:
             control.isEnabled = false
         }
@@ -1137,7 +1181,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     // MARK: - Session glue
 
     func open(_ folder: URL) {
-        let folder = folder.standardizedFileURL
+        let folder = folder.browsingDirectoryURL
         if viewMode == .single, session.directory != nil {
             dismissDetail(animated: false)
         }
@@ -1157,13 +1201,13 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         AppDelegate.cancelPendingOpen()
         pendingWatchRefresh = nil
         selectionBeforePreview = nil
-        if session.directory?.standardizedFileURL != folder.standardizedFileURL {
+        if session.directory?.path != folder.path {
             gridController.cancelPendingWorkForNavigation()
             searchField.stringValue = ""
             session.searchText = ""
         }
         if !AppDelegate.isRunningTests {
-            AppPreferences.lastOpenedDirectoryPath = folder.standardizedFileURL.path
+            AppPreferences.lastOpenedDirectoryPath = folder.path
         }
         sidebar.selectDirectory(folder)
         // 只盯这一个目录；换目录时旧的监听随之停掉。
@@ -1229,7 +1273,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
 
     @objc func reloadFolder() {
         pendingWatchRefresh = nil
-        session.refresh(trustingCache: false, forceRescan: true)
+        session.reloadFromDisk()
     }
 
     private var isRefreshingCache = false
@@ -1255,6 +1299,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     }
 
     func clearCachedPreviews() {
+        recentDetail = nil
         session.photoCatalog.cancelInspection()
         ThumbnailMemoryStore.shared.removeAll()
         VideoPosterStore.shared.removeAll()
@@ -1443,14 +1488,14 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
                 }
             }
             let childChanged = self.invalidateChangedSubfolders(result)
-            if let current = self.session.directory?.standardizedFileURL.path,
+            if let current = self.session.directory?.browsingPath,
                batch.changes.contains(where: {
-                   $0.source.deletingLastPathComponent().standardizedFileURL.path == current ||
-                   $0.destination?.deletingLastPathComponent().standardizedFileURL.path == current
+                   $0.source.deletingLastPathComponent().browsingPath == current ||
+                   $0.destination?.deletingLastPathComponent().browsingPath == current
                }) {
                 switch batch.kind {
                 case .trash, .createFolder:
-                    self.applyDeletion(result.done, restoring: result.reversals.map(\.source))
+                    self.applyDeletion(result.done)
                 case .rename:
                     if let inverse = result.reversals.first {
                         self.selectionBeforePreview?.selection.followRename(inverse)
@@ -1467,7 +1512,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     }
 
     private var canStartFileWrite: Bool {
-        !fileOperations.hasPendingWrites
+        !session.waitingForNetworkMount && !fileOperations.hasPendingWrites
     }
 
     var canAcceptFileDrop: Bool {
@@ -1518,34 +1563,59 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         paste(move: true)
     }
 
-    /// 空白处右键的「粘贴项目」；按住 ⌥ 时菜单项换成「移动粘贴项目」。
-    @objc func pasteItems() { paste(move: false) }
-    @objc func movePastedItems() { paste(move: true) }
+    /// Capture both the menu's destination and the clipboard owner. A stale folder
+    /// command must never fall back to pasting into the directory behind it.
+    struct PasteContext {
+        let parent: URL
+        let folder: MediaItem?
+        let changeCount: Int
+    }
 
-    private func paste(move: Bool) {
-        guard let directory = session.directory, canUseFileMenu, canStartFileWrite else { return }
+    func pasteContext(for folder: MediaItem?) -> PasteContext? {
+        guard let parent = session.directory, !fileClipboard.isEmpty else { return nil }
+        return PasteContext(parent: parent, folder: folder, changeCount: fileClipboard.changeCount)
+    }
+
+    private func validPasteContext(_ sender: NSMenuItem) -> PasteContext? {
+        guard let context = sender.representedObject as? PasteContext,
+              context.parent == session.directory, fileClipboard.changeCount == context.changeCount,
+              canUseFileMenu, canStartFileWrite else { return nil }
+        if let folder = context.folder {
+            guard canAcceptFileDrop, folder.isDirectory, session.selection.count == 1,
+                  session.current == folder,
+                  folder.url.deletingLastPathComponent().browsingPath == context.parent.browsingPath else { return nil }
+        }
+        return context
+    }
+
+    @objc func pasteItems(_ sender: NSMenuItem) { paste(move: false, sender: sender) }
+    @objc func movePastedItems(_ sender: NSMenuItem) { paste(move: true, sender: sender) }
+
+    private func paste(move: Bool, sender: NSMenuItem? = nil) {
+        guard let parent = session.directory, canUseFileMenu, canStartFileWrite else { return }
+        let context = sender.flatMap(validPasteContext)
+        guard sender == nil || context != nil else { return }
         let pending = fileClipboard.pending
+        if let context, context.changeCount != pending.changeCount { return }
+        let directory = context?.folder?.url ?? parent
         let moving = move || pending.move
+        let destination = directory.browsingPath
         let urls = pending.urls.filter {
-            !moving || $0.deletingLastPathComponent().standardizedFileURL != directory.standardizedFileURL
+            !moving || $0.deletingLastPathComponent().browsingPath != destination
         }
         guard !urls.isEmpty else { setStatus(L("没有可粘贴的项目")); return }
         let changeCount = pending.changeCount
-        runFileJob(.transfer(destination: directory, move: moving), urls: urls, expectedItems: pending.items, verb: moving ? L("移动") : L("拷贝")) { outcome in
+        runFileJob(.transfer(destination: directory, move: moving), urls: urls, expectedItems: pending.items,
+                   expectedDestination: context?.folder, verb: moving ? L("移动") : L("拷贝")) { outcome in
             if moving { self.fileClipboard.didMove(outcome.done, from: changeCount) }
         }
     }
 
     /// One publication point for successful deletion, Put Back and redo.
     /// The user may have advanced or changed views while the disk was busy.
-    private func applyDeletion(_ removed: [URL], restoring inserted: [URL] = []) {
-        guard !removed.isEmpty || !inserted.isEmpty else { return }
+    private func applyDeletion(_ removed: [URL]) {
+        guard !removed.isEmpty else { return }
         let replacing = viewMode == .single && session.currentURL.map(removed.contains) == true
-        switch viewMode {
-        case .grid: gridController.prepareFileChange(removing: removed, inserting: inserted)
-        case .list: listController.prepareFileChange(removing: removed, inserting: inserted)
-        case .single: break
-        }
         session.forget(removed)
         if replacing, viewMode == .single, memoryPressureLevel == .normal {
             singleController.revealAfterRemoval()
@@ -1555,7 +1625,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     /// 子文件夹内发生写入不一定改变父目录的 mtime。同步更新拼贴与目录时间，
     /// 否则紧接着对该子文件夹的操作也会因版本核对失败而被拒绝。
     private func invalidateChangedSubfolders(_ outcome: FileOperations.Outcome) -> Bool {
-        guard let current = session.directory?.standardizedFileURL.path else { return false }
+        guard let current = session.directory?.browsingPath else { return false }
         let children = outcome.affectedDirectories.filter {
             $0.path != current && $0.deletingLastPathComponent().path == current
         }
@@ -1574,8 +1644,13 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         }, completion: { [weak self] outcome in
             defer { completion?(outcome) }
             guard let self else { return }
-            let current = self.session.directory?.standardizedFileURL
-            let sourceVisible = urls.contains { $0.deletingLastPathComponent().standardizedFileURL == current }
+            let current = self.session.directory?.browsingPath
+            let sourceVisible = urls.contains { $0.deletingLastPathComponent().browsingPath == current }
+            // Capture before successful removals change the selection. Never
+            // offer to delete the file that moved into a vacated slot.
+            let offerDeletion = !outcome.withoutTrash.isEmpty && !outcome.cancelled &&
+                !outcome.partialChanges && sourceVisible && self.deletionItems == expectedItems &&
+                self.canUseFileMenu && self.window?.isVisible == true && !self.session.browsingSuspended
             let childChanged = self.invalidateChangedSubfolders(outcome)
             if !outcome.done.isEmpty || outcome.partialChanges {
                 let kind: FileBatch.Kind
@@ -1584,7 +1659,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             }
             switch job {
             case .transfer(let destination, let move):
-                if destination.standardizedFileURL == current || (move && sourceVisible) || childChanged {
+                if destination.browsingPath == current || (move && sourceVisible) || childChanged {
                     self.reloadFolder()
                 }
             case .trash, .delete:
@@ -1602,6 +1677,9 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
                 self.setStatus(L("已移到废纸篓 %@ 项，可按 ⌘Z 放回", String(outcome.done.count)))
             } else {
                 self.setStatus(outcome.summary(verb: verb), outcome.failed.isEmpty ? .notice : .error)
+            }
+            if offerDeletion {
+                self.askToDelete(outcome.withoutTrash.map(\.item), afterTrash: outcome)
             }
         })
     }
@@ -1629,17 +1707,69 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             directory, items: session.unfilteredItems, volume: session.volume, browser: self)
     }
 
+    private func performDirectoryAction(_ action: FolderAddressBar.DirectoryAction, folder: URL) {
+        switch action {
+        case .copyPath:
+            pathPasteboard.clearContents()
+            let copied = pathPasteboard.setString(folder.path, forType: .string)
+            setStatus(copied ? L("已拷贝 %@ 条路径", "1") : L("无法写入剪贴板"))
+        case .info:
+            if session.directory == folder { showCurrentFolderInfo() }
+            else {
+                // An ancestor may be on a different mount. Use the cached mount table, not a stat.
+                let network = session.containsNetworkFolder([folder])
+                FileInfoWindowController.shared.showCurrentDirectory(
+                    folder, items: nil, volume: network ? .network : .local, browser: self)
+            }
+        case .revealInParent:
+            guard folder.path != "/" else { return }
+            AppDelegate.cancelPendingOpen()
+            setStatus(L("正在检查路径…"), .opening)
+            openCheckedFolder(previous: session.directory, selectingFolder: folder) {
+                folder.deletingLastPathComponent()
+            }
+        case .finder:
+            FinderReveal.show { [folder] }
+        case .terminal:
+            // Hand Terminal a directory URL. Never turn the user's path into a shell command.
+            let original = session.directory
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let result = Result {
+                    try MediaEnumerator.verifyReadableDirectory(folder)
+                    guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal")
+                    else { throw CocoaError(.fileNoSuchFile) }
+                    return app
+                }
+                DispatchQueue.main.async {
+                    guard let self, self.session.directory == original, self.window?.isVisible == true else { return }
+                    switch result {
+                    case .failure(let error):
+                        self.setStatus(L("无法在终端中打开：%@", error.localizedDescription), .error)
+                    case .success(let app):
+                        self.openTerminalDirectory(folder, app) { [weak self] error in
+                            guard let error else { return }
+                            DispatchQueue.main.async {
+                                guard self?.session.directory == original else { return }
+                                self?.setStatus(L("无法在终端中打开：%@", error.localizedDescription), .error)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     func reportStatusFromAuxiliaryWindow(_ text: String) {
         setStatus(text)
     }
 
     @objc func revealInFinder() {
-        let urls = session.selectedItems.map(\.url)
-        guard !urls.isEmpty else { return }
-        NSWorkspace.shared.activateFileViewerSelecting(urls)
+        let items = session.items, rows = session.selection
+        guard !rows.isEmpty else { return }
+        FinderReveal.show { rows.compactMap { items.indices.contains($0) ? items[$0].url : nil } }
     }
 
-    /// 仅尝试移到同卷废纸篓。不可用时原件留在原处，不能从删除快捷键升级为永久删除。
+    /// 先尝试移入同卷废纸篓。仅明确无可用废纸篓的项目可以另行请求确认。
     @objc func moveToTrash() {
         guard canUseFileMenu, canStartFileWrite else { return }
         let targets = deletionItems
@@ -1661,9 +1791,10 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         askToDelete(deletionItems)
     }
 
-    private func askToDelete(_ targets: [MediaItem]) {
+    private func askToDelete(_ targets: [MediaItem], afterTrash: FileOperations.Outcome? = nil) {
         let urls = targets.map(\.url)
-        guard let window, !urls.isEmpty else { return }
+        guard let window, window.attachedSheet == nil, !urls.isEmpty else { return }
+        let directory = session.directory
         let alert = NSAlert()
         if targets.count == 1, targets[0].isDirectory {
             alert.messageText = L("永久删除文件夹「%@」？", targets[0].name)
@@ -1671,15 +1802,31 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             let target = urls.count == 1 ? L("「%@」", urls[0].lastPathComponent) : L("这 %@ 项", String(urls.count))
             alert.messageText = L("永久删除%@？", target)
         }
-        var warning = L("不会移到废纸篓。删除后无法恢复。")
+        var warning = afterTrash == nil ? L("不会移到废纸篓。删除后无法恢复。") :
+            L("此位置没有可用的废纸篓。删除后无法恢复。")
         if targets.contains(where: \.isDirectory) {
             warning = L("所选文件夹中的所有内容都会一并删除，包括子文件夹和隐藏文件。") + "\n" + warning
+        }
+        if let afterTrash {
+            if !afterTrash.done.isEmpty {
+                warning += "\n" + L("已移到废纸篓 %@ 项，可按 ⌘Z 放回", String(afterTrash.done.count))
+            }
+            let otherFailures = afterTrash.failed.count - targets.count
+            if otherFailures > 0 {
+                warning += "\n" + L("另有 %@ 项操作失败，不会永久删除。", String(otherFailures))
+            }
+            if targets.count > 1 {
+                warning += "\n\n" + targets.prefix(5).map(\.name).joined(separator: "\n")
+                if targets.count > 5 { warning += "\n…" }
+            }
         }
         alert.informativeText = warning
         alert.alertStyle = .warning
         alert.beginConfirmation(for: window, action: L("永久删除"), destructive: true) { [weak self] confirmed in
-            guard confirmed else { return }
-            self?.runFileJob(.delete, urls: urls, expectedItems: targets, verb: L("删除"))
+            guard confirmed, let self, self.session.directory == directory,
+                  self.window?.isVisible == true, !self.session.browsingSuspended else { return }
+            self.runFileJob(.delete(afterTrashFailure: afterTrash?.withoutTrash), urls: urls,
+                            expectedItems: targets, verb: L("删除"))
         }
     }
 
@@ -1706,7 +1853,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         if item != nil { alert.informativeText = name }
         alert.addButton(withTitle: item == nil ? L("创建") : L("重命名"))
         alert.addButton(withTitle: L("取消"))
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+        let field = BrowserTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
         field.stringValue = name
         field.usesSingleLineMode = true
         alert.accessoryView = field
@@ -1737,16 +1884,33 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         (field.currentEditor() as? NSTextView)?.setSelectedRange(NSRange(location: 0, length: (stem as NSString).length))
     }
 
+    private var copyPathsID = 0
+
     @objc func copyFilePaths() {
-        let paths = session.selectedItems.map(\.url.path)
-        guard !paths.isEmpty else { return }
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        guard pasteboard.setString(paths.joined(separator: "\n"), forType: .string) else {
-            setStatus(L("无法写入剪贴板"), .error)
-            return
+        copyPaths(session.selectedItems.map(\.url))
+    }
+
+    func copyPaths(_ urls: [URL], fromInfo: Bool = false) {
+        guard !urls.isEmpty else { return }
+        copyPathsID &+= 1
+        let id = copyPathsID, count = urls.count
+        let pasteboard = pathPasteboard
+        let version = pasteboard.changeCount
+        let finish: (String) -> Void = { [weak self] text in
+            guard let self, self.copyPathsID == id else { return }
+            guard pasteboard.changeCount == version else { self.setStatus(L("剪贴板已更改，未复制")); return }
+            pasteboard.clearContents()
+            guard pasteboard.setString(text, forType: .string) else {
+                self.setStatus(L("无法写入剪贴板"), .error)
+                return
+            }
+            self.setStatus(fromInfo ? L("已复制路径") : L("已拷贝 %@ 条路径", String(count)))
         }
-        setStatus(L("已拷贝 %@ 条路径", String(paths.count)))
+        if count <= 1024 { finish(urls.map(\.path).joined(separator: "\n")); return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let text = urls.map(\.path).joined(separator: "\n")
+            DispatchQueue.main.async { finish(text) }
+        }
     }
 
     /// 目标是当前目录里的子文件夹时，后台也要核对用户所见的目录版本。
@@ -1800,7 +1964,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     @objc func fitToWindow() { zoomWall(by: 0) }
 
     @objc func showActualPixels() {
-        guard viewMode == .single, let target = canvas.pixelZoom, (1...8).contains(target) else { return }
+        guard viewMode == .single, let target = canvas.pixelZoom, (1...canvas.maximumZoom).contains(target) else { return }
         cancelDetailGesture()
         transition?.finish()
         canvas.setZoom(target)
@@ -1902,7 +2066,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         }
         let popup = NSViewController()
         popup.view = NSView(frame: NSRect(x: 0, y: 0, width: 264, height: 48))
-        let field = NSSearchField(frame: NSRect(x: 12, y: 11, width: 240, height: 26))
+        let field = BrowserSearchField(frame: NSRect(x: 12, y: 11, width: 240, height: 26))
         configureSearchField(field)
         popup.view.addSubview(field)
         compactSearch.contentViewController = popup
@@ -1975,10 +2139,17 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         if transition?.isInteractive != true || transition?.item != item || transition?.opening != true {
             transition?.finish()
         }
-        let from = reversal?.source ?? index.flatMap { browseSource(at: $0) }
+        let borrowed = recentDetail.flatMap {
+            $0.item == item && $0.revision == session.listingRevision ? $0.image : nil
+        }
+        recentDetail = nil
+        let from = reversal?.source ?? index.flatMap { browseSource(at: $0, fallback: borrowed) }
         let original = group ?? session.selection
         if original.count > 1, let index, original.contains(index) {
-            selectionBeforePreview = (session.directory, .init(original.compactMap(session.item(at:))))
+            let snapshot: BrowserSession.SelectionSnapshot = original.count > 4096
+                ? .init(items: session.items, rows: original, revision: session.listingRevision)
+                : .init(original.compactMap(session.item(at:)))
+            selectionBeforePreview = (session.directory, snapshot)
         } else {
             selectionBeforePreview = nil
         }
@@ -1989,7 +2160,9 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         }
         // Opening again before the wall loaded its first thumbnail should
         // immediately accept zoom, using the matching transition's pixels.
-        if let item, let reversal { singleController.openingBackdrop = (item, reversal.source.image) }
+        if let item, let pixels = reversal?.source.image ?? borrowed {
+            singleController.openingBackdrop = (item, pixels)
+        }
         setPresentation(.single)
         if let index, session.selection != IndexSet(integer: index) {
             session.select(index: index)
@@ -2009,6 +2182,13 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         let index = session.selection.first
         let reversal = transition?.item == item ? transition?.current : nil
         let from = reversal?.source ?? item.flatMap { detailSource($0) }
+        if let item, item.isPhoto, let image = from?.image, memoryPressureLevel == .normal {
+            let id = UUID()
+            recentDetail = (item, session.listingRevision, image, id)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                if self?.recentDetail?.id == id { self?.recentDetail = nil }
+            }
+        }
         if !animated || transition?.isInteractive != true || transition?.item != item || transition?.opening != false {
             transition?.finish()
         }
@@ -2016,7 +2196,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         defer { transitioningMode = false }
         var restored = session.selection
         if let saved = selectionBeforePreview, saved.directory == session.directory {
-            restored = saved.selection.matches(in: session.items)
+            restored = saved.selection.matches(in: session.items, revision: session.listingRevision)
         }
         selectionBeforePreview = nil
         setPresentation(browseMode)
@@ -2039,9 +2219,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         let showing = mode == .single
         window?.titleVisibility = showing ? .hidden : .visible
         window?.toolbar = showing ? detailToolbar : browsingToolbar
-        if showing {
-            window?.representedURL = nil
-        } else {
+        if !showing {
             window?.title = session.directory?.lastPathComponent ?? "RawGlance"
         }
         updateStatusVisibility()
@@ -2169,11 +2347,6 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
 
     // MARK: - UI refresh
 
-    static func titlebarURL(_ folder: URL?, volume: VolumeKind, failed: Bool) -> URL? {
-        guard !failed, volume == .local || volume == .removable else { return nil }
-        return folder
-    }
-
     func refreshUI(force: Bool = false) {
         guard !session.browsingSuspended else { return }
         if gestureListing != session.listingRevision || lastDisplayedDirectory != session.directory {
@@ -2195,15 +2368,8 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         if lastDisplayedDirectory != session.directory {
             lastDisplayedDirectory = session.directory
             pathControl.showDirectory(session.directory)
+            // 只设置标题文字。绑定 representedURL 会让 AppKit 在悬停前就同步读取目录图标。
             window?.title = session.directory?.lastPathComponent ?? "RawGlance"
-            window?.representedURL = nil
-        }
-        // Supplying a represented URL makes AppKit synchronously read Finder tags
-        // (getxattr) for the titlebar icon. Only opt in after the background scan
-        // identifies a local folder. The title and breadcrumbs work on every volume.
-        if viewMode != .single, !session.isLoading {
-            let iconURL = Self.titlebarURL(session.directory, volume: session.volume, failed: session.loadError != nil)
-            if window?.representedURL != iconURL { window?.representedURL = iconURL }
         }
         // Navigation enablement is AppKit's: `validateToolbarItem` answers for these items.
         window?.toolbar?.validateVisibleItems()
@@ -2435,11 +2601,11 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             return canUseFileMenu && canStartFileWrite && session.selection.count == 1
         case #selector(newFolder):
             return canUseFileMenu && canStartFileWrite && session.directory != nil
-        case #selector(pasteSelection), #selector(moveFocusedPastedItems), #selector(pasteItems), #selector(movePastedItems):
+        case #selector(pasteItems(_:)), #selector(movePastedItems(_:)):
+            return validPasteContext(menuItem) != nil
+        case #selector(pasteSelection), #selector(moveFocusedPastedItems):
             if menuItem.action == #selector(pasteSelection), let editor = activeTextEditor { return editor.isEditable }
-            let fromMenu = menuItem.action == #selector(pasteSelection) || menuItem.action == #selector(moveFocusedPastedItems)
-            return (fromMenu ? hasFileFocus : canUseFileMenu) && canStartFileWrite &&
-                session.directory != nil && !fileClipboard.isEmpty
+            return hasFileFocus && canStartFileWrite && session.directory != nil && !fileClipboard.isEmpty
         case #selector(goBack):
             menuItem.title = viewMode == .single ? L("返回%@", browseMode.title) : L("返回")
             return canGoBack
@@ -2478,7 +2644,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             return true
         case #selector(showActualPixels):
             guard viewMode == .single, let target = canvas.pixelZoom else { return false }
-            return (1...8).contains(target)
+            return (1...canvas.maximumZoom).contains(target)
         case #selector(zoomIn), #selector(zoomOut), #selector(fitToWindow):
             if menuItem.action == #selector(fitToWindow) {
                 menuItem.title = viewMode == .single ? L("适应窗口") : L("复位缩略图大小")
@@ -2734,7 +2900,7 @@ extension BrowserController: NSToolbarDelegate {
     /// 由 AppKit 同时布局放大镜、字段编辑器、清除按钮和焦点环。
     /// 自定义面板的示例项不能复用窗口中正在编辑的搜索框。
     private func makeSearchItem(inserting: Bool) -> NSToolbarItem {
-        let field = inserting ? searchField : NSSearchField()
+        let field = inserting ? searchField : BrowserSearchField()
         configureSearchField(field)
         let item = GlassSearchToolbarItem(.photoSearch, searchField: field)
         item.visibilityPriority = .low

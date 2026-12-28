@@ -95,6 +95,27 @@ final class LivePhotoPlaybackTests: WallTestCase {
         XCTAssertEqual(lookups, 3)
     }
 
+    func testLiveVerificationProbesNamesFirstAndBoundsTheFirstBatchWithoutAssumingUniqueness() async {
+        let still = entry("camera.heic"), named = entry("Camera.MOV")
+        let others = (0..<4000).map { entry("clip\($0).mov") }
+        let catalog = LivePhotoCatalog(others + [named])
+        let id = UUID().uuidString
+        var counts = PhotoCatalog.Counts()
+        var reads = 0
+        XCTAssertEqual(catalog.firstChecks(for: still, counts: counts, id: id) { _ in reads += 1; return nil }, [named])
+        XCTAssertEqual(reads, 1)
+        let matched = PhotoMetadata(liveID: id, inspected: true)
+        counts.add(matched, item: named, by: 1)
+        let pending = await catalog.checks(for: still, id: id, checkAll: false, counts: counts, values: [named.url: matched])
+        XCTAssertTrue(pending.isEmpty)
+        XCTAssertEqual(catalog.choice(for: still, counts: counts) { _ in matched }, .choose)
+        let explicit = await catalog.checks(for: still, id: id, checkAll: true, counts: counts, values: [named.url: matched])
+        XCTAssertEqual(explicit, others)
+        let noName = LivePhotoCatalog(others)
+        let first = await noName.checks(for: still, id: id, checkAll: false, counts: .init(), values: [:])
+        XCTAssertEqual(first, Array(others.prefix(16)))
+    }
+
     func testSameNameAndTimestampNeverAuthorizePlayback() {
         let photo = entry("IMG_01.HEIC")
         let movie = entry("img_01.MOV")

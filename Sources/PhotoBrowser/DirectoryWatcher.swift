@@ -1,5 +1,6 @@
 import CoreServices
 import Foundation
+import PhotoBrowserCore
 import QuartzCore
 
 extension URL {
@@ -106,7 +107,7 @@ final class DirectoryWatcher {
 
     /// 换目录：主线程只更新目标并抓取当前事件游标，`realpath` 与流启停全部放到后台队列。
     func watch(_ url: URL?) {
-        let target = url?.standardizedFileURL
+        let target = url?.browsingDirectoryURL
         stateLock.lock()
         if target == watchedURL, target != nil {
             stateLock.unlock()
@@ -212,19 +213,32 @@ final class DirectoryWatcher {
     /// 两条都要看路径和事件标志：子目录里写东西时，那个**子目录自己**也会报一条“被修改”
     /// （它的 mtime 动了），但这一层的清单并没有变，不该因此重读；反过来，直接子项被新建、
     /// 删除、改名，或者**文件**被改写（缩略图要重做）都算数。
+    static func needsRefresh(base: String, path raw: String, flags: FSEventStreamEventFlags) -> Bool {
+        let rescan = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs
+            | kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped
+            | kFSEventStreamEventFlagEventIdsWrapped | kFSEventStreamEventFlagRootChanged)
+        if flags & rescan != 0 { return true }
+        // This sentinel carries the watched directory's path even on an idle
+        // drive. Treating it as a write caused a second full scan on every open.
+        guard flags & FSEventStreamEventFlags(kFSEventStreamEventFlagHistoryDone) == 0 else { return false }
+        let path = raw.count > 1 && raw.hasSuffix("/") ? String(raw.dropLast()) : raw
+        if path == base { return true }
+        guard (path as NSString).deletingLastPathComponent == base else { return false }
+        if flags & FSEventStreamEventFlags(kFSEventStreamEventFlagItemRenamed) != 0 { return true }
+        guard !(path as NSString).lastPathComponent.hasPrefix(".") else { return false }
+        let entry = FSEventStreamEventFlags(kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRemoved
+            | kFSEventStreamEventFlagItemCloned | kFSEventStreamEventFlagItemFinderInfoMod
+            | kFSEventStreamEventFlagItemInodeMetaMod)
+        if flags & entry != 0 { return true } // Includes Finder visibility changes.
+        if flags & FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsDir) != 0 { return false }
+        if flags & FSEventStreamEventFlags(kFSEventStreamEventFlagItemModified) != 0 { return true }
+        return flags & FSEventStreamEventFlags(kFSEventStreamEventFlagItemChangeOwner
+            | kFSEventStreamEventFlagItemXattrMod) == 0
+    }
+
     private func receive(_ events: [(path: String, flags: FSEventStreamEventFlags)], generation: UInt64) {
-        guard let base = canonicalPath else { return }
-        let relevant = events.contains { event in
-            let path = event.path.hasSuffix("/") ? String(event.path.dropLast()) : event.path
-            if path == base { return true }
-            guard (path as NSString).deletingLastPathComponent == base else { return false }
-            let isDirectory = event.flags & FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsDir) != 0
-            let entryChanged = event.flags & FSEventStreamEventFlags(kFSEventStreamEventFlagItemCreated
-                | kFSEventStreamEventFlagItemRemoved
-                | kFSEventStreamEventFlagItemRenamed) != 0
-            return !isDirectory || entryChanged
-        }
-        guard relevant else { return }
+        guard let base = canonicalPath,
+              events.contains(where: { Self.needsRefresh(base: base, path: $0.path, flags: $0.flags) }) else { return }
         let now = CACurrentMediaTime()
         let quiet = minimumInterval - (now - lastDelivery)
         // 还在上一波里：把这一波挂到安静之后再报一次，别每个事件都重读。

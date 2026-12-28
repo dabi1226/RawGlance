@@ -1,11 +1,7 @@
-" · 双击打开文件夹" = " · Double-click to open the folder";
-" · 双击用默认应用打开" = " · Double-click to open in the default app";
-" · 系统无法直接播放，双击用默认应用打开" = " · macOS can’t play this file. Double-click to open it in the default app.";
 "%@ / %@ 项" = "%@ / %@ items";
 "%@ mm（等效）" = "%@ mm equiv.";
 "%@ · 释放 %@" = "%@ · %@ freed";
 "%@ 个其他文件" = "%@ other files";
-"%@ 个子文件夹" = "%@ subfolders";
 "%@ 个文件" = "%@ files";
 "%@ 个文件夹" = "%@ folders";
 "%@ 个文件未能读取" = "Files that couldn’t be read: %@";
@@ -17,6 +13,7 @@
 "%@ 位" = "%@ bits";
 "%@ 位/通道" = "%@ bits/channel";
 "%@ 声道" = "%@ channels";
+"%@ 字节" = "%@ bytes";
 "%@ 张" = "%@";
 "%@ 张 RAW" = "%@ RAW files";
 "%@ 张图片" = "%@ images";
@@ -33,18 +30,16 @@
 "%@说明" = "About %@";
 "%@（%@ 字节）" = "%@ (%@ bytes)";
 "%@（.%@）" = "%@ (.%@)";
-"%@（1 字节）" = "%@ (1 byte)";
-"%@（不含所选子文件夹内部大小）" = "%@ (excluding folder contents)";
-"%@（当前层 %@）" = "%@ (%@ in this folder)";
+"%@（统计不完整）" = "%@ (partial total)";
 "%@（默认）" = "%@ (Default)";
 "%@，清理未完成" = "%@ · Cleanup incomplete";
 "1 个其他文件" = "1 other file";
-"1 个子文件夹" = "1 subfolder";
 "1 个文件" = "1 file";
 "1 个文件夹" = "1 folder";
 "1 个视频" = "1 video";
 "1 个音频" = "1 audio file";
 "1 声道" = "1 channel";
+"1 字节" = "1 byte";
 "1 张 RAW" = "1 RAW file";
 "1 张图片" = "1 image";
 "3 张" = "3";
@@ -98,6 +93,7 @@
 "修改" = "Modified";
 "修改日期" = "Date Modified";
 "修改时间" = "Modified";
+"停止" = "Stop";
 "停止实况" = "Stop Live Photo";
 "像素" = "Megapixels";
 "元数据" = "Metadata";
@@ -148,6 +144,7 @@
 "原始" = "Raw";
 "双芯片彩色区域传感器" = "Two-chip color area sensor";
 "取消" = "Cancel";
+"另有 %@ 项操作失败，不会永久删除。" = "%@ other items failed and will not be permanently deleted.";
 "取消加载" = "Cancel Loading";
 "取消检查" = "Cancel Check";
 "只能在原文件夹内改名" = "Rename the item in its original folder.";
@@ -163,6 +160,8 @@
 "图像描述" = "Image Description";
 "图片" = "Pictures";
 "图片损坏或无法解码" = "The image is damaged or can’t be decoded";
+"在上层文件夹中显示" = "Show in Enclosing Folder";
+"在终端中打开" = "Open in Terminal";
 "在访达中显示" = "Show in Finder";
 "场景类型" = "Scene Type";
 "坐标" = "Coordinates";
@@ -203,6 +202,7 @@
 "对焦点" = "AF Point";
 "对焦距离" = "Focus Distance";
 "将 %@ 项移到废纸篓" = "Move %@ Items to Trash";
+"将“%@”拷贝为路径名称" = "Copy “%@” as Pathname";
 "将清除此文件夹及其子文件夹的缩略图与拍摄信息缓存%@和目录清单，再重新读取。原文件不受影响。" = "Cached thumbnails and metadata%@ and folder listings for this folder and its subfolders will be cleared and reloaded. Original files are unaffected.";
 "将清除此范围内的缩略图、拍摄信息缓存和目录清单。原图不受影响。" = "Cached thumbnails, photo details and folder listings for these folders will be removed. Original files won’t be affected.";
 "将磁盘缓存上限降至 %@ GiB？" = "Lower the disk cache limit to %@ GiB?";
@@ -222,7 +222,6 @@
 "已取消路径检查" = "Path check canceled";
 "已复制" = "Copied";
 "已复制 EXIF" = "EXIF copied";
-"已复制当前路径" = "Current path copied";
 "已复制路径" = "Path copied";
 "已应用" = "Applied";
 "已拷贝 %@ 条路径" = "Paths copied · %@";
@@ -257,6 +256,7 @@
 "感光度" = "ISO Speed";
 "感光方式" = "Sensing Method";
 "所在文件夹" = "Folder";
+"所选项目" = "Selection";
 "手动" = "Manual";
 "手动曝光" = "Manual exposure";
 "打开" = "Open";
@@ -289,6 +289,14 @@
 "撤销" = "Undo";
 "撤销%@" = "Undo %@";
 "播放/暂停" = "Play/Pause";
+"文件夹 · 当前层 %@ 项" = "Folder · %@ top-level items";
+"文件夹 · 当前层 1 项" = "Folder · 1 top-level item";
+"无法在终端中打开：%@" = "Can’t open in Terminal: %@";
+"正在计算…" = "Calculating…";
+"解除静音" = "Unmute";
+"计算总大小" = "Calculate Total Size";
+"静音" = "Mute";
+"无音轨" = "No audio track";
 "播放实况" = "Play Live Photo";
 "操作失败：%@" = "Operation failed: %@";
 "收起" = "Collapse";
@@ -304,8 +312,6 @@
 "文件大小" = "File Size";
 "文件大小已改变，拷贝未完成" = "The file size changed. The copy is incomplete.";
 "文件夹" = "Folder";
-"文件夹 · %@ 项" = "Folder · %@ items";
-"文件夹 · 1 项" = "Folder · 1 item";
 "文件夹不可用" = "Folder unavailable";
 "文件夹为空" = "Empty folder";
 "文件夹已变化，无法撤销或重做" = "The folder has changed. Undo and redo are unavailable.";
@@ -424,7 +430,6 @@
 "正在清理缓存…" = "Clearing cache…";
 "正在校验副本 %@：%@" = "Verifying copy %@: %@";
 "正在移到废纸篓 %@：%@" = "Moving to Trash %@ — %@";
-"正在统计直属项目…" = "Counting items in this folder…";
 "正在补读拍摄信息" = "Reading missing metadata";
 "正在补读拍摄信息…" = "Reading missing metadata…";
 "正在读取…" = "Loading…";
@@ -485,7 +490,6 @@
 "清除缓存" = "Clear Cache";
 "源文件" = "Source File";
 "源文件已经变化" = "The source file has changed.";
-"点上级目录跳转，点当前目录或空白处输入路径，右键复制" = "Click a parent folder to open it. Click the current folder or empty space to enter a path. Right-click to copy.";
 "点测光" = "Spot";
 "焦距" = "Focal Length";
 "照片预览，方向键翻页，滚轮或双指捏合缩放" = "Photo preview. Use the arrow keys to browse, and the scroll wheel or a pinch gesture to zoom.";
@@ -544,6 +548,7 @@
 "缩略图" = "Thumbnails";
 "缩略图 %@ 张 · 读取 %@" = "Thumbnails · %@ · Read %@";
 "缩略图缓存索引损坏。" = "The thumbnail cache index is damaged.";
+"网络共享已断开，请在访达中重新连接。" = "Network share disconnected. Reconnect in Finder.";
 "网络共享卷" = "Network volume";
 "网络共享（%@）" = "Network share (%@)";
 "自动" = "Auto";
@@ -657,3 +662,16 @@
 "默认用「%@」打开 %@ 文件？" = "Use “%@” as the default app for %@ files?";
 "，%@ 项失败" = ", %@ failed";
 "，部分内容已处理" = ", partial changes made";
+"图片超出预览上限" = "Image exceeds the preview limit";
+"图片过大，未找到可用的内嵌预览" = "Image too large. No usable embedded preview found.";
+"视频尺寸超出 8K 预览上限" = "Video exceeds the 8K preview limit";
+"读取超时，已停止本次预览" = "Read timed out. Preview stopped.";
+"原图 %@（%@） · 局部原始像素 %@ px" = "Original %@ (%@) · Full-resolution region %@ px";
+"读取超时，请稍后重试" = "Read timed out. Try again later.";
+"读取结果过大，已停止处理" = "Read stopped because the result was too large.";
+"读取期间文件已更改" = "The file changed while it was being read.";
+"继续检查实况（%@）" = "Check Remaining Movies (%@)";
+"解码所需内存超出预览预算" = "Decoding exceeds the preview memory budget";
+"已达到本次预览的读取上限" = "The read limit for this preview was reached";
+"原图 %@（%@） · 网络取样 %@ px" = "Original %@ (%@) · Network sample %@ px";
+"无法计算总大小" = "Unable to calculate total size";

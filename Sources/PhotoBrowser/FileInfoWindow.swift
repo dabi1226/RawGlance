@@ -3,23 +3,37 @@ import ImageIO
 import PhotoBrowserCore
 import UniformTypeIdentifiers
 
-/// LaunchServices「打开方式」查询与默认关联辅助器。
-///
-/// 优先按扩展名对应的 `UTType` 在本机内存查询默认应用与候选应用列表，避免在右键点击或打开简介窗口时
-/// 对 SMB 网络卷上的文件发起同步 `stat` / `getxattr` 探测；修改默认打开方式统一走系统级 `UTType`
-/// 关联（`NSWorkspace.setDefaultApplication(at:toOpen:)`），绝不向照片原文件或 NAS 目录写入 `._` 扩展属性。
+/// LaunchServices 可能读取无扩展名文件的属性，应用包名称和图标也可能在慢盘上。
+/// 右键菜单和简介共用有并发上限的后台队列，只把准备好的选项交回主线程。
 enum OpenWithResolver {
-    struct Candidate: Equatable {
+    struct Candidate {
         let url: URL
         let name: String
-        let isDefault: Bool
+        let icon: NSImage?
+        var isDefault: Bool
     }
 
-    struct Resolution {
-        let contentType: UTType?
-        let fileExtension: String
-        let defaultAppURL: URL?
-        let candidates: [Candidate]
+    private static let queue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "PhotoBrowser.openWith"
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = 2
+        return queue
+    }()
+
+    static func load(for file: URL, isDirectory: Bool = false,
+                     completion: @escaping @MainActor ([Candidate]) -> Void) -> Operation {
+        let request = BlockOperation()
+        request.addExecutionBlock { [weak request] in
+            guard let request, !request.isCancelled else { return }
+            let result = resolve(for: file, isDirectory: isDirectory, request: request)
+            DispatchQueue.main.async {
+                guard !request.isCancelled else { return }
+                completion(result)
+            }
+        }
+        queue.addOperation(request)
+        return request
     }
 
     static func contentType(forExtension ext: String) -> UTType? {
@@ -28,7 +42,7 @@ enum OpenWithResolver {
         return UTType(filenameExtension: cleaned)
     }
 
-    static func applicationName(for appURL: URL) -> String {
+    private static func applicationName(for appURL: URL) -> String {
         if let bundle = Bundle(url: appURL) {
             if let display = bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String,
                !display.isEmpty {
@@ -43,58 +57,46 @@ enum OpenWithResolver {
         return raw.hasSuffix(".app") ? String(raw.dropLast(4)) : appURL.deletingPathExtension().lastPathComponent
     }
 
-    static func applicationIcon(for appURL: URL, size: CGFloat = 16) -> NSImage {
-        let icon = NSWorkspace.shared.icon(forFile: appURL.path)
-        icon.size = NSSize(width: size, height: size)
-        return icon
+    private static func candidate(for url: URL, isDefault: Bool) -> Candidate {
+        let icon = NSWorkspace.shared.icon(forFile: url.path).copy() as? NSImage
+        icon?.size = NSSize(width: 16, height: 16)
+        return Candidate(url: url, name: applicationName(for: url), icon: icon, isDefault: isDefault)
     }
 
-    static func resolve(for fileURL: URL, overrideDefaultApp: URL? = nil) -> Resolution {
-        let ext = fileURL.pathExtension
-        let utType = contentType(forExtension: ext)
-        let defaultURL: URL?
-        if let overrideDefaultApp {
-            defaultURL = overrideDefaultApp.standardizedFileURL
-        } else if let utType, let byType = NSWorkspace.shared.urlForApplication(toOpen: utType) {
-            defaultURL = byType.standardizedFileURL
-        } else if ext.isEmpty {
-            defaultURL = NSWorkspace.shared.urlForApplication(toOpen: fileURL)?.standardizedFileURL
+    static func describe(_ application: URL, completion: @escaping @MainActor (Candidate) -> Void) {
+        queue.addOperation {
+            let result = candidate(for: application, isDefault: false)
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    private static func resolve(for file: URL, isDirectory: Bool, request: Operation) -> [Candidate] {
+        let workspace = NSWorkspace.shared
+        let preferred: URL?
+        var applications: [URL]
+        if let type = isDirectory ? UTType.folder : contentType(forExtension: file.pathExtension) {
+            preferred = workspace.urlForApplication(toOpen: type)
+            applications = workspace.urlsForApplications(toOpen: type)
+        } else if file.pathExtension.isEmpty {
+            preferred = workspace.urlForApplication(toOpen: file)
+            guard !request.isCancelled else { return [] }
+            applications = workspace.urlsForApplications(toOpen: file)
         } else {
-            defaultURL = nil
+            return []
         }
-
-        var rawApps: [URL] = []
-        if let utType {
-            rawApps = NSWorkspace.shared.urlsForApplications(toOpen: utType)
-        }
-        if rawApps.isEmpty, ext.isEmpty {
-            rawApps = NSWorkspace.shared.urlsForApplications(toOpen: fileURL)
-        }
-        if let defaultURL, !rawApps.contains(where: { $0.standardizedFileURL == defaultURL }) {
-            rawApps.insert(defaultURL, at: 0)
-        }
-
+        if let preferred { applications.insert(preferred, at: 0) }
         var seen = Set<String>()
-        var others: [Candidate] = []
-        var defaultCandidate: Candidate?
-
-        for app in rawApps {
-            let std = app.standardizedFileURL
-            guard seen.insert(std.path).inserted else { continue }
-            let name = applicationName(for: std)
-            if let defaultURL, std == defaultURL {
-                defaultCandidate = Candidate(url: std, name: name, isDefault: true)
-            } else {
-                others.append(Candidate(url: std, name: name, isDefault: false))
-            }
+        var result: [Candidate] = []
+        for url in applications {
+            guard !request.isCancelled else { return [] }
+            let app = url.browsingDirectoryURL
+            guard seen.insert(app.path).inserted else { continue }
+            result.append(candidate(for: app, isDefault: preferred != nil && result.isEmpty))
         }
-        others.sort {
-            $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        return result.sorted {
+            if $0.isDefault != $1.isDefault { return $0.isDefault }
+            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
         }
-        var all: [Candidate] = []
-        if let defaultCandidate { all.append(defaultCandidate) }
-        all.append(contentsOf: others)
-        return Resolution(contentType: utType, fileExtension: ext, defaultAppURL: defaultURL, candidates: all)
     }
 
     static func localizedKindDescription(for item: MediaItem) -> String {
@@ -121,10 +123,52 @@ private final class FileInfoPanelWindow: NSWindow {
     }
 }
 
+/// Snapshot of the rows selected at invocation, with no filesystem lookups.
+/// Large groups are processed on a cancellable worker in one pass.
+private struct SelectionSummary {
+    var urls = [URL]()
+    var folders = [URL]()
+    var kinds: [MediaKind: Int] = [:]
+    var total: Int64? = 0
+    var earliest: Date
+    var latest: Date
+    var sameExtension = true
+
+    init?(_ items: [MediaItem], cancelled: () -> Bool = { false }) {
+        guard let first = items.first else { return nil }
+        earliest = first.created
+        latest = first.modified
+        let suffix = first.url.pathExtension.lowercased()
+        sameExtension = !suffix.isEmpty
+        urls.reserveCapacity(items.count)
+        for (index, item) in items.enumerated() {
+            if index.isMultiple(of: 256), cancelled() { return nil }
+            urls.append(item.url)
+            earliest = min(earliest, item.created)
+            latest = max(latest, item.modified)
+            if item.isDirectory {
+                folders.append(item.url)
+                sameExtension = false
+                continue
+            }
+            if sameExtension, item.url.pathExtension.lowercased() != suffix { sameExtension = false }
+            kinds[item.kind, default: 0] += 1
+            if let bytes = total {
+                total = item.size >= 0 && item.size <= Int64.max - bytes ? bytes + item.size : nil
+            }
+        }
+    }
+}
+
 /// 原生「简介」面板：支持单文件、文件夹、当前目录及多选项目汇总，并可修改某种文件格式的 macOS 默认打开方式。
 @MainActor
 final class FileInfoWindowController: NSObject, NSWindowDelegate {
     static let shared = FileInfoWindowController()
+
+    typealias ApplicationCompletion = @MainActor ([OpenWithResolver.Candidate]) -> Void
+    var applicationLookup: (URL, @escaping ApplicationCompletion) -> Operation = {
+        OpenWithResolver.load(for: $0, completion: $1)
+    }
 
     /// 可在测试中替换，避免单元测试篡改用户本机真实的 LaunchServices 默认应用设置。
     var defaultAppSetter: (URL, UTType, @escaping @Sendable (Error?) -> Void) -> Void = { appURL, utType, completion in
@@ -134,10 +178,13 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
     private var window: FileInfoPanelWindow?
     private weak var browser: BrowserController?
     private var generation = 0
+    private let metadataOwner = UUID()
+    private let preview = AuxiliaryPreview()
+    private var videoInfoToken: VideoPosterStore.InfoToken?
 
     // Header views
     private let previewImageView = NSImageView()
-    private let titleLabel = NSTextField(wrappingLabelWithString: "")
+    private let titleLabel = BrowserTextField(wrappingLabelWithString: "")
     private let subtitleLabel = NSTextField(labelWithString: "")
 
     // Sections
@@ -159,15 +206,44 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
 
     // State for current target
     private var targetFileURLs: [URL] = []
-    private var primaryPathForCopy: String = ""
+    private var summaryLookup: BlockOperation?
+    private static let summaries = lookupQueue("selection-info")
     private var revealURLs: [URL] = []
     private var currentUTType: UTType?
     private var currentExtension: String = ""
     private var currentDefaultAppURL: URL?
-    private var popupAppURLs: [URL] = []
+    private var openWithLookup: Operation?
+    private var applications: [OpenWithResolver.Candidate] = []
     private var selectedAppIndex: Int = 0
     private var recordedSummaryFields: [(label: String, value: String)] = []
     private var dynamicValueFields: [String: NSTextField] = [:]
+
+    private struct SizeRequest {
+        let roots: [URL]
+        let initial: FolderSize
+        let queue: OperationQueue
+        let label: String
+        let button: NSButton
+        let countsRow: NSView
+    }
+    private var sizeRequest: SizeRequest?
+    private var sizeOperation: BlockOperation?
+    private var volumeLookup: BlockOperation?
+    // Each walk is serial. A cancelled syscall can drain alongside its successor.
+    // Even two stalled SMB calls must not block a new local target.
+    private static let networkSizes = lookupQueue("network-size")
+    private static let localSizes = lookupQueue("local-size")
+    private static let volumeQueries = lookupQueue("volume-info")
+    private static func lookupQueue(_ name: String) -> OperationQueue {
+        let queue = OperationQueue()
+        queue.name = "PhotoBrowser." + name
+        queue.qualityOfService = .utility
+        queue.maxConcurrentOperationCount = 2
+        return queue
+    }
+    var measureFolders: (FolderSize, [URL], () -> Bool, (FolderSize) -> Void) throws -> FolderSize = {
+        try $0.measuring($1, shouldContinue: $2, progress: $3)
+    }
 
     private static let otherMenuTag = 999_001
     private static let byteFormatter: ByteCountFormatter = {
@@ -188,39 +264,45 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
 
     // MARK: - Public entry points
 
-    func show(items: [MediaItem], directory: URL?, browser: BrowserController) {
+    private func beginPresentation(in browser: BrowserController) -> Bool {
         self.browser = browser
         ensureWindow()
+        let wasMeasuring = sizeOperation != nil
         generation &+= 1
-        let token = generation
+        cancelLookups()
+        resetCommonState()
+        return wasMeasuring
+    }
 
+    func show(items: [MediaItem], directory: URL?, browser: BrowserController) {
         if items.isEmpty {
             if let directory {
-                configureForDirectory(url: directory, knownListing: browser.session.items,
-                                      volume: browser.session.volume, token: token)
+                showCurrentDirectory(directory, items: browser.session.unfilteredItems,
+                                     volume: browser.session.volume, browser: browser)
             }
             return
         }
+        let continuing = beginPresentation(in: browser)
+        let token = generation
+
         if items.count == 1, let only = items.first {
             if only.isDirectory {
-                let listing = (browser.session.directory?.standardizedFileURL == only.url.standardizedFileURL)
-                    ? browser.session.items : nil
-                configureForDirectory(url: only.url, item: only, knownListing: listing,
+                configureForDirectory(url: only.url, item: only, continuing: continuing,
                                       volume: browser.session.volume, token: token)
             } else {
                 configureForSingleFile(only, volume: browser.session.volume, token: token)
             }
         } else {
-            configureForMultipleItems(items, directory: directory, volume: browser.session.volume, token: token)
+            configureForMultipleItems(items, directory: directory, continuing: continuing,
+                                      volume: browser.session.volume, token: token)
         }
         presentWindow()
     }
 
-    func showCurrentDirectory(_ directory: URL, items: [MediaItem], volume: VolumeKind, browser: BrowserController) {
-        self.browser = browser
-        ensureWindow()
-        generation &+= 1
-        configureForDirectory(url: directory, knownListing: items, volume: volume, token: generation)
+    func showCurrentDirectory(_ directory: URL, items: [MediaItem]?, volume: VolumeKind, browser: BrowserController) {
+        let continuing = beginPresentation(in: browser)
+        configureForDirectory(url: directory, knownCount: browser.session.isLoading ? nil : items?.count,
+                              continuing: continuing, volume: volume, token: generation)
         presentWindow()
     }
 
@@ -453,14 +535,15 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
     private static let keyColumnWidth: CGFloat = {
         let font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
         let labels = [L("种类"), L("大小"), L("位置"), L("创建时间"), L("修改时间"), L("存储卷"),
-                      L("包含"), L("总大小"), L("时间范围"), L("媒体信息"), L("规格"), L("帧尺寸"),
+                      L("包含"), L("所选项目"), L("总大小"), L("时间范围"), L("媒体信息"), L("规格"), L("帧尺寸"),
                       L("时长"), L("尺寸"), L("相机"), L("镜头"), L("曝光"), L("色彩空间"), L("拍摄时间")]
         let width = labels.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
         return min(116, max(66, ceil(width) + 5))
     }()
 
     @discardableResult
-    private func addKeyValueRow(to stack: NSStackView, label: String, value: String, record: Bool = true) -> NSTextField {
+    private func addKeyValueRow(to stack: NSStackView, label: String, value: String,
+                                record: Bool = true, button: NSButton? = nil) -> NSTextField {
         if record {
             recordedSummaryFields.append((label: label, value: value))
         }
@@ -471,7 +554,7 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
         keyField.translatesAutoresizingMaskIntoConstraints = false
         keyField.widthAnchor.constraint(equalToConstant: Self.keyColumnWidth).isActive = true
 
-        let valueField = NSTextField(wrappingLabelWithString: value)
+        let valueField = BrowserTextField(wrappingLabelWithString: value)
         valueField.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
         valueField.textColor = Theme.primaryText
         valueField.isSelectable = true
@@ -480,6 +563,10 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
         valueField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let row = NSStackView(views: [keyField, valueField])
+        if let button {
+            row.detachesHiddenViews = true
+            row.addArrangedSubview(button)
+        }
         row.orientation = .horizontal
         row.alignment = .firstBaseline
         row.spacing = 10
@@ -499,27 +586,139 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
         }
     }
 
-    private static func formattedByteSize(_ bytes: Int64) -> String {
-        let human = byteFormatter.string(fromByteCount: bytes)
+    private static func formattedByteSize(_ bytes: Int64, complete: Bool = true) -> String {
         let exact = exactNumberFormatter.string(from: NSNumber(value: bytes)) ?? "\(bytes)"
-        return bytes == 1 ? L("%@（1 字节）", human) : L("%@（%@ 字节）", human, exact)
+        if bytes < 1_000 { return bytes == 1 ? L("1 字节") : L("%@ 字节", exact) }
+        let human = byteFormatter.string(fromByteCount: bytes)
+        return complete ? L("%@（%@ 字节）", human, exact) : human
     }
 
-    /// 已知清单和后台读取的目录采用相同的统计范围与单复数规则。
-    private static func folderSummary(_ entries: [MediaItem]) -> (subtitle: String, size: String) {
-        let files = entries.filter { !$0.isDirectory }
-        let folders = entries.count - files.count
-        let total = files.reduce(Int64(0)) { $0 + $1.size }
-        let fileText = files.count == 1 ? L("1 个文件") : L("%@ 个文件", String(files.count))
-        let folderText = folders == 1 ? L("1 个子文件夹") : L("%@ 个子文件夹", String(folders))
-        let breakdown = folders > 0 ? L("%@、%@", fileText, folderText) : fileText
-        let subtitle = entries.count == 1 ? L("文件夹 · 1 项") : L("文件夹 · %@ 项", String(entries.count))
-        return (subtitle, L("%@（当前层 %@）", formattedByteSize(total), breakdown))
+    // MARK: - Folder size
+
+    private func cancelLookups() {
+        preview.cancel()
+        summaryLookup?.cancel()
+        summaryLookup = nil
+        MetadataStore.shared.cancelPending(for: metadataOwner)
+        videoInfoToken = nil
+        sizeOperation?.cancel()
+        sizeOperation = nil
+        sizeRequest = nil
+        volumeLookup?.cancel()
+        volumeLookup = nil
+        openWithLookup?.cancel()
+        openWithLookup = nil
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        generation &+= 1
+        cancelLookups()
+    }
+
+    private func addFolderSize(roots: [URL], initial: FolderSize, label: String,
+                               volume: VolumeKind, continuing: Bool) {
+        let button = NSButton(title: L("计算总大小"), target: self, action: #selector(sizeButtonPressed))
+        button.controlSize = .small
+        button.bezelStyle = .rounded
+        let size = addKeyValueRow(to: generalRowsStack, label: label, value: "", button: button)
+        size.isHidden = true
+        addKeyValueRow(to: generalRowsStack, label: L("包含"), value: "")
+        guard let countsRow = generalRowsStack.arrangedSubviews.last else { return }
+        countsRow.isHidden = true
+        let automatic = (volume == .local || volume == .removable)
+            && browser?.session.containsNetworkFolder(roots) == false
+        sizeRequest = SizeRequest(roots: roots, initial: initial,
+                                  queue: automatic ? Self.localSizes : Self.networkSizes,
+                                  label: label, button: button, countsRow: countsRow)
+        // A fresh network inquiry is opt-in. Switching during a calculation transfers
+        // that intent to the new target only; closing the panel always clears it.
+        if continuing || automatic { startMeasuring() }
+    }
+
+    @objc private func sizeButtonPressed() {
+        guard let request = sizeRequest else { return }
+        if let sizeOperation {
+            sizeOperation.cancel()
+            self.sizeOperation = nil
+            request.countsRow.isHidden = true
+            updateRecordedField(label: request.label, value: "")
+            updateRecordedField(label: L("包含"), value: "")
+            dynamicValueFields[request.label]?.isHidden = true
+            request.button.title = L("计算总大小")
+        } else {
+            startMeasuring()
+        }
+    }
+
+    private func startMeasuring() {
+        guard let request = sizeRequest, sizeOperation == nil else { return }
+        let operation = BlockOperation()
+        sizeOperation = operation
+        let measure = measureFolders, roots = request.roots, initial = request.initial
+        dynamicValueFields[request.label]?.isHidden = false
+        updateRecordedField(label: request.label, value: L("正在计算…"))
+        request.countsRow.isHidden = true
+        request.button.title = L("停止")
+        operation.addExecutionBlock { [weak self, weak operation] in
+            guard let operation, !operation.isCancelled else { return }
+            let publish: (FolderSize, Bool) -> Void = { [weak self] result, finished in
+                DispatchQueue.main.async {
+                    guard let self, self.sizeOperation === operation, !operation.isCancelled else { return }
+                    self.displaySize(result, finished: finished)
+                }
+            }
+            do {
+                let result = try measure(initial, roots, { !operation.isCancelled }) { publish($0, false) }
+                if !operation.isCancelled { publish(result, true) }
+            } catch {
+                guard !operation.isCancelled else { return }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.sizeOperation === operation, let request = self.sizeRequest else { return }
+                    self.sizeOperation = nil
+                    self.updateRecordedField(label: request.label, value: L("无法读取目录内容"))
+                    request.button.title = L("重试")
+                }
+            }
+        }
+        request.queue.addOperation(operation)
+    }
+
+    private func displaySize(_ total: FolderSize, finished: Bool) {
+        guard let request = sizeRequest else { return }
+        let files = total.files == 1 ? L("1 个文件") : L("%@ 个文件", String(total.files))
+        let folders = total.folders == 1 ? L("1 个文件夹") : L("%@ 个文件夹", String(total.folders))
+        let count = total.folders == 0 ? files : L("%@、%@", files, folders)
+        request.countsRow.isHidden = total.files == 0 && (total.isIncomplete || !finished) && total.folders == 0
+        updateRecordedField(label: L("包含"), value: count)
+        guard finished else { return }
+        sizeOperation = nil
+        let size = Self.formattedByteSize(total.bytes, complete: !total.isIncomplete)
+        if total.isIncomplete {
+            updateRecordedField(label: request.label, value: total.files == 0
+                                ? L("无法读取目录内容") : L("%@（统计不完整）", size))
+            request.button.title = L("重试")
+        } else {
+            updateRecordedField(label: request.label, value: size)
+            request.button.isHidden = true
+            if request.initial.folders > 0 {
+                subtitleLabel.stringValue = L("共 %@", Self.byteFormatter.string(fromByteCount: total.bytes))
+            }
+        }
     }
 
     // MARK: - Configurations
 
     private func resetCommonState() {
+        targetFileURLs = []
+        revealURLs = []
+        copyPathButton.isEnabled = true
+        revealFinderButton.isEnabled = true
+        applications.removeAll()
+        appPopup.removeAllItems()
+        currentDefaultAppURL = nil
+        currentUTType = nil
+        selectedAppIndex = -1
+        syncOpenWithButtons()
         recordedSummaryFields.removeAll()
         dynamicValueFields.removeAll()
         clearStack(generalRowsStack)
@@ -529,16 +728,14 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
     }
 
     private func configureForSingleFile(_ item: MediaItem, volume: VolumeKind, token: Int) {
-        resetCommonState()
         window?.title = L("%@ 简介", item.name)
         targetFileURLs = [item.url]
-        primaryPathForCopy = item.url.path
         revealURLs = [item.url]
 
         let kindText = OpenWithResolver.localizedKindDescription(for: item)
         titleLabel.stringValue = item.name
         subtitleLabel.stringValue = "\(item.kind.localizedName) · \(Self.byteFormatter.string(fromByteCount: item.size))"
-        applyPreviewIcon(for: item, token: token)
+        applyPreviewIcon(for: item, token: token, volume: volume)
 
         addKeyValueRow(to: generalRowsStack, label: L("种类"), value: kindText)
         addKeyValueRow(to: generalRowsStack, label: L("大小"), value: Self.formattedByteSize(item.size))
@@ -556,17 +753,15 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
         }
 
         openWithCard.isHidden = false
-        configureOpenWith(representativeURL: item.url, overrideDefault: nil)
+        configureOpenWith(for: item.url)
     }
 
-    private func configureForDirectory(url: URL, item: MediaItem? = nil,
-                                       knownListing: [MediaItem]?, volume: VolumeKind, token: Int) {
-        resetCommonState()
-        let folderURL = url.standardizedFileURL
+    private func configureForDirectory(url: URL, item: MediaItem? = nil, knownCount: Int? = nil,
+                                       continuing: Bool, volume: VolumeKind, token: Int) {
+        let folderURL = url.browsingDirectoryURL
         let name = item?.name ?? (folderURL.lastPathComponent.isEmpty ? folderURL.path : folderURL.lastPathComponent)
         window?.title = L("%@ 简介", name)
         targetFileURLs = []
-        primaryPathForCopy = folderURL.path
         revealURLs = [folderURL]
 
         previewImageView.image = NSImage(systemSymbolName: "folder.fill", accessibilityDescription: L("文件夹"))?
@@ -574,18 +769,12 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
         previewImageView.contentTintColor = Theme.accent
         titleLabel.stringValue = name
 
-        let sizePlaceholder: String
-        if let knownListing {
-            let summary = Self.folderSummary(knownListing)
-            sizePlaceholder = summary.size
-            subtitleLabel.stringValue = summary.subtitle
-        } else {
-            sizePlaceholder = L("正在统计直属项目…")
-            subtitleLabel.stringValue = L("文件夹")
-        }
+        subtitleLabel.stringValue = knownCount.map { $0 == 1 ? L("文件夹 · 当前层 1 项")
+            : L("文件夹 · 当前层 %@ 项", String($0)) } ?? L("文件夹")
 
         addKeyValueRow(to: generalRowsStack, label: L("种类"), value: L("文件夹"))
-        addKeyValueRow(to: generalRowsStack, label: L("大小"), value: sizePlaceholder)
+        addFolderSize(roots: [folderURL], initial: FolderSize(), label: L("大小"),
+                      volume: volume, continuing: continuing)
         addKeyValueRow(to: generalRowsStack, label: L("位置"), value: folderURL.deletingLastPathComponent().path)
         if let item {
             addKeyValueRow(to: generalRowsStack, label: L("创建时间"), value: Self.dateFormatter.string(from: item.created))
@@ -597,49 +786,57 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
         openWithCard.isHidden = true
 
         probeVolumeDetailsAsync(for: folderURL, fallbackVolume: volume, token: token)
-        if knownListing == nil {
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                let scanned = try? MediaEnumerator.scan(folderURL)
-                DispatchQueue.main.async {
-                    guard let self, self.generation == token else { return }
-                    guard let entries = scanned else {
-                        self.updateRecordedField(label: L("大小"), value: L("无法读取目录内容"))
-                        return
-                    }
-                    let summary = Self.folderSummary(entries)
-                    self.subtitleLabel.stringValue = summary.subtitle
-                    self.updateRecordedField(label: L("大小"), value: summary.size)
-                }
-            }
-        }
     }
 
-    private func configureForMultipleItems(_ items: [MediaItem], directory: URL?,
+    private func configureForMultipleItems(_ items: [MediaItem], directory: URL?, continuing: Bool,
                                            volume: VolumeKind, token: Int) {
-        resetCommonState()
         window?.title = L("%@ 个项目 简介", String(items.count))
-        let files = items.filter { !$0.isDirectory }
-        let folders = items.count - files.count
-        targetFileURLs = files.map(\.url)
-        revealURLs = items.map(\.url)
-        let parentPath = (directory ?? items.first?.url.deletingLastPathComponent())?.standardizedFileURL.path ?? ""
-        primaryPathForCopy = items.map(\.url.path).joined(separator: "\n")
-
+        titleLabel.stringValue = L("已选 %@ 个项目", String(items.count))
         previewImageView.image = NSImage(systemSymbolName: "square.stack.3d.up.fill",
                                          accessibilityDescription: L("多个项目"))?
             .withSymbolConfiguration(.init(pointSize: 38, weight: .regular))
         previewImageView.contentTintColor = Theme.accent
+        mediaSpecsCard.isHidden = true
+        openWithCard.isHidden = true
+        guard items.count > 1024 else {
+            if let summary = SelectionSummary(items) {
+                render(summary, in: directory, continuing: continuing, volume: volume, token: token)
+            }
+            return
+        }
+        copyPathButton.isEnabled = false
+        revealFinderButton.isEnabled = false
+        subtitleLabel.stringValue = L("正在读取…")
+        let job = BlockOperation()
+        summaryLookup = job
+        job.addExecutionBlock { [weak job, weak self] in
+            guard let job, let summary = SelectionSummary(items, cancelled: { job.isCancelled }) else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == token, self.summaryLookup === job, !job.isCancelled else { return }
+                self.summaryLookup = nil
+                self.render(summary, in: directory, continuing: continuing, volume: volume, token: token)
+            }
+        }
+        Self.summaries.addOperation(job)
+    }
 
-        let totalBytes = files.reduce(Int64(0)) { $0 + $1.size }
-        titleLabel.stringValue = L("已选 %@ 个项目", String(items.count))
-        subtitleLabel.stringValue = L("共 %@", Self.byteFormatter.string(fromByteCount: totalBytes))
-
+    private func render(_ summary: SelectionSummary, in directory: URL?, continuing: Bool,
+                        volume: VolumeKind, token: Int) {
+        let folders = summary.folders.count
+        let parentPath = (directory ?? summary.urls.first?.deletingLastPathComponent())?.browsingPath ?? ""
+        revealURLs = summary.urls
+        copyPathButton.isEnabled = true
+        revealFinderButton.isEnabled = true
+        subtitleLabel.stringValue = ""
+        if folders == 0, let total = summary.total {
+            subtitleLabel.stringValue = L("共 %@", Self.byteFormatter.string(fromByteCount: total))
+        }
         var parts: [String] = []
-        let imageCount = files.filter { $0.kind == .image }.count
-        let rawCount = files.filter { $0.kind == .raw }.count
-        let videoCount = files.filter { $0.kind == .video }.count
-        let audioCount = files.filter { $0.kind == .audio }.count
-        let otherCount = files.filter { $0.kind == .other }.count
+        let imageCount = summary.kinds[.image, default: 0]
+        let rawCount = summary.kinds[.raw, default: 0]
+        let videoCount = summary.kinds[.video, default: 0]
+        let audioCount = summary.kinds[.audio, default: 0]
+        let otherCount = summary.kinds[.other, default: 0]
         if imageCount > 0 { parts.append(imageCount == 1 ? L("1 张图片") : L("%@ 张图片", String(imageCount))) }
         if rawCount > 0 { parts.append(rawCount == 1 ? L("1 张 RAW") : L("%@ 张 RAW", String(rawCount))) }
         if videoCount > 0 { parts.append(videoCount == 1 ? L("1 个视频") : L("%@ 个视频", String(videoCount))) }
@@ -647,37 +844,39 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
         if otherCount > 0 { parts.append(otherCount == 1 ? L("1 个其他文件") : L("%@ 个其他文件", String(otherCount))) }
         if folders > 0 { parts.append(folders == 1 ? L("1 个文件夹") : L("%@ 个文件夹", String(folders))) }
 
-        addKeyValueRow(to: generalRowsStack, label: L("包含"), value: parts.joined(separator: " · "))
-        let size = Self.formattedByteSize(totalBytes)
-        addKeyValueRow(to: generalRowsStack, label: L("总大小"),
-                       value: folders > 0 ? L("%@（不含所选子文件夹内部大小）", size) : size)
+        addKeyValueRow(to: generalRowsStack, label: folders > 0 ? L("所选项目") : L("包含"),
+                       value: parts.joined(separator: " · "))
+        if let total = summary.total {
+            if folders > 0 {
+                addFolderSize(roots: summary.folders,
+                              initial: FolderSize(files: summary.urls.count - folders, folders: folders, bytes: total),
+                              label: L("总大小"), volume: volume, continuing: continuing)
+            } else {
+                addKeyValueRow(to: generalRowsStack, label: L("总大小"), value: Self.formattedByteSize(total))
+            }
+        } else {
+            addKeyValueRow(to: generalRowsStack, label: L("总大小"), value: L("无法计算总大小"))
+        }
         if !parentPath.isEmpty {
             addKeyValueRow(to: generalRowsStack, label: L("位置"), value: parentPath)
         }
-        if let earliest = items.map(\.created).min(), let latest = items.map(\.modified).max() {
-            addKeyValueRow(to: generalRowsStack, label: L("时间范围"),
-                           value: L("%@ 至\n%@", Self.dateFormatter.string(from: earliest), Self.dateFormatter.string(from: latest)))
-        }
+        addKeyValueRow(to: generalRowsStack, label: L("时间范围"),
+                       value: L("%@ 至\n%@", Self.dateFormatter.string(from: summary.earliest),
+                                Self.dateFormatter.string(from: summary.latest)))
         addKeyValueRow(to: generalRowsStack, label: L("存储卷"), value: volume == .network ? L("网络共享卷") : L("本地磁盘"))
-        if let firstURL = items.first?.url {
-            probeVolumeDetailsAsync(for: firstURL, fallbackVolume: volume, token: token)
-        }
-
-        mediaSpecsCard.isHidden = true
-
-        // 如果多选项全部是同一种扩展名的非目录文件（例如框选了一批 .CR3 或 .ARW），照常开放默认打开方式设置。
-        let distinctExts = Set(files.map { $0.url.pathExtension.lowercased() }.filter { !$0.isEmpty })
-        if folders == 0, !files.isEmpty, distinctExts.count == 1, let sample = files.first {
-            openWithCard.isHidden = false
-            configureOpenWith(representativeURL: sample.url, overrideDefault: nil)
-        } else {
-            openWithCard.isHidden = true
+        if let first = summary.urls.first {
+            probeVolumeDetailsAsync(for: first, fallbackVolume: volume, token: token)
+            if folders == 0, summary.sameExtension {
+                targetFileURLs = summary.urls
+                openWithCard.isHidden = false
+                configureOpenWith(for: first)
+            }
         }
     }
 
     // MARK: - Preview, Volume & Media Specs (Zero Main-Thread I/O)
 
-    private func applyPreviewIcon(for item: MediaItem, token: Int) {
+    private func applyPreviewIcon(for item: MediaItem, token: Int, volume: VolumeKind) {
         previewImageView.contentTintColor = nil
         let version = item.version
         if let cached = ThumbnailMemoryStore.shared.preview(url: item.url, version: version, edge: 128)?.image {
@@ -693,33 +892,24 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
             previewImageView.contentTintColor = Theme.secondaryText
         }
         guard item.kind.hasPoster else { return }
-        let url = item.url
-        let isVideo = (item.kind == .video)
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let cgImage: CGImage?
-            if isVideo {
-                cgImage = try? VideoPosterStore.shared.poster(for: url, maxPixelSize: 256, stamp: version).image
-            } else {
-                cgImage = (try? ThumbnailDecoder.decodeQuickly(url: url, maxPixelSize: 256, knownFileSize: version.size)?.image)
-                    ?? (try? ThumbnailDecoder.decode(url: url, maxPixelSize: 256, knownFileSize: version.size).image)
-            }
-            guard let cgImage else { return }
-            DispatchQueue.main.async {
-                guard let self, self.generation == token else { return }
-                self.previewImageView.contentTintColor = nil
-                self.previewImageView.image = NSImage(cgImage: cgImage, size: NSSize(width: 56, height: 56))
-            }
+        preview.load(item, edge: 256, volume: volume) { [weak self] image in
+            guard let self, self.generation == token, let image else { return }
+            self.previewImageView.contentTintColor = nil
+            self.previewImageView.image = NSImage(cgImage: image, size: NSSize(width: 56, height: 56))
         }
     }
 
     private func probeVolumeDetailsAsync(for url: URL, fallbackVolume: VolumeKind, token: Int) {
         let fallbackIsLocal = (fallbackVolume == .local)
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        let operation = BlockOperation()
+        volumeLookup = operation
+        operation.addExecutionBlock { [weak self, weak operation] in
+            guard let operation, !operation.isCancelled else { return }
             let keys: Set<URLResourceKey> = [
                 .volumeNameKey, .volumeLocalizedFormatDescriptionKey,
                 .volumeIsLocalKey, .volumeIsReadOnlyKey, .isWritableKey
             ]
-            guard let values = try? url.resourceValues(forKeys: keys) else { return }
+            guard let values = try? url.resourceValues(forKeys: keys), !operation.isCancelled else { return }
             var segments: [String] = []
             if let volName = values.volumeName, !volName.isEmpty {
                 segments.append(volName)
@@ -741,6 +931,7 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
                 self.updateRecordedField(label: L("存储卷"), value: text)
             }
         }
+        Self.volumeQueries.addOperation(operation)
     }
 
     private func populateMediaSpecsAsync(for item: MediaItem, token: Int) {
@@ -750,8 +941,11 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
                 renderVideoSpecs(info)
             } else {
                 addKeyValueRow(to: mediaSpecsRowsStack, label: L("媒体信息"), value: L("正在读取…"), record: false)
-                VideoPosterStore.shared.info(for: item.url, stamp: stamp) { [weak self] info in
+                let request = VideoPosterStore.InfoToken()
+                videoInfoToken = request
+                VideoPosterStore.shared.info(for: item.url, stamp: stamp, token: request) { [weak self] info in
                     guard let self, self.generation == token else { return }
+                    self.videoInfoToken = nil
                     self.clearStack(self.mediaSpecsRowsStack)
                     if let info {
                         self.renderVideoSpecs(info)
@@ -771,7 +965,7 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
 
         addKeyValueRow(to: mediaSpecsRowsStack, label: L("规格"), value: L("正在读取头部信息…"), record: false)
         if MetadataStore.shared.isAvailable {
-            MetadataStore.shared.request(for: item.url, stamp: stamp) { [weak self] result in
+            MetadataStore.shared.request(for: item.url, stamp: stamp, owner: metadataOwner) { [weak self] result in
                 guard let self, self.generation == token else { return }
                 if case .success(let meta) = result {
                     self.clearStack(self.mediaSpecsRowsStack)
@@ -886,27 +1080,32 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
 
     // MARK: - Open With & Default App Switching
 
-    private func configureOpenWith(representativeURL: URL, overrideDefault: URL?) {
-        let resolution = OpenWithResolver.resolve(for: representativeURL, overrideDefaultApp: overrideDefault)
-        currentUTType = resolution.contentType
-        currentExtension = resolution.fileExtension
-        currentDefaultAppURL = resolution.defaultAppURL
-
-        rebuildOpenWithMenu(candidates: resolution.candidates, selecting: resolution.defaultAppURL)
+    private func configureOpenWith(for url: URL) {
+        currentExtension = url.pathExtension
+        currentUTType = OpenWithResolver.contentType(forExtension: currentExtension)
+        appPopup.isEnabled = false
+        appPopup.addItem(withTitle: L("正在读取…"))
+        let token = generation
+        openWithLookup = applicationLookup(url) { [weak self] candidates in
+            // 已完成的 Operation 可能还在等主队列交付，cancel() 不再生效。
+            // 同一文件已手动指定应用时也必须丢弃这批旧候选。
+            guard let self, self.generation == token, self.openWithLookup != nil else { return }
+            self.openWithLookup = nil
+            self.currentDefaultAppURL = candidates.first(where: \.isDefault)?.url
+            self.rebuildOpenWithMenu(candidates: candidates, selecting: self.currentDefaultAppURL)
+        }
     }
 
     private func rebuildOpenWithMenu(candidates: [OpenWithResolver.Candidate], selecting preferredURL: URL?) {
-        appPopup.removeAllItems()
-        popupAppURLs.removeAll()
-
+        applications = candidates
+        appPopup.isEnabled = true
         let menu = NSMenu()
         for (index, candidate) in candidates.enumerated() {
             let title = candidate.isDefault ? L("%@（默认）", candidate.name) : candidate.name
             let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-            item.image = OpenWithResolver.applicationIcon(for: candidate.url)
+            item.image = candidate.icon
             item.tag = index
             menu.addItem(item)
-            popupAppURLs.append(candidate.url)
             if index == 0, candidate.isDefault, candidates.count > 1 {
                 menu.addItem(.separator())
             }
@@ -921,10 +1120,10 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
         appPopup.menu = menu
 
         if let preferredURL,
-           let idx = popupAppURLs.firstIndex(where: { $0.standardizedFileURL == preferredURL.standardizedFileURL }) {
+           let idx = applications.firstIndex(where: { $0.url == preferredURL }) {
             selectedAppIndex = idx
             appPopup.selectItem(withTag: idx)
-        } else if !popupAppURLs.isEmpty {
+        } else if !applications.isEmpty {
             selectedAppIndex = 0
             appPopup.selectItem(withTag: 0)
         } else {
@@ -934,15 +1133,15 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
     }
 
     private var currentlySelectedAppURL: URL? {
-        guard popupAppURLs.indices.contains(selectedAppIndex) else { return nil }
-        return popupAppURLs[selectedAppIndex]
+        guard applications.indices.contains(selectedAppIndex) else { return nil }
+        return applications[selectedAppIndex].url
     }
 
     private func syncOpenWithButtons() {
-        let selected = currentlySelectedAppURL?.standardizedFileURL
+        let selected = currentlySelectedAppURL
         openNowButton.isEnabled = (selected != nil && !targetFileURLs.isEmpty)
         if let selected, let currentUTType, !currentUTType.isDynamic {
-            changeAllButton.isEnabled = (selected != currentDefaultAppURL?.standardizedFileURL)
+            changeAllButton.isEnabled = (selected != currentDefaultAppURL)
         } else {
             changeAllButton.isEnabled = false
         }
@@ -958,7 +1157,7 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
             chooseOtherApplication()
             return
         }
-        guard popupAppURLs.indices.contains(item.tag) else { return }
+        guard applications.indices.contains(item.tag) else { return }
         selectedAppIndex = item.tag
         openWithFeedbackLabel.isHidden = true
         syncOpenWithButtons()
@@ -972,8 +1171,9 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
         panel.canChooseDirectories = false
         panel.message = L("选择用于打开此类文件的应用程序")
         panel.prompt = L("选择")
+        let token = generation
         let handleSelection: (NSApplication.ModalResponse) -> Void = { [weak self] response in
-            guard let self, response == .OK, let picked = panel.url?.standardizedFileURL else { return }
+            guard let self, self.generation == token, response == .OK, let picked = panel.url else { return }
             self.selectOrInsertCustomApplication(picked)
         }
         if let window {
@@ -984,32 +1184,41 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
     }
 
     func selectOrInsertCustomApplication(_ appURL: URL) {
-        let std = appURL.standardizedFileURL
-        if let existing = popupAppURLs.firstIndex(where: { $0.standardizedFileURL == std }) {
+        let app = appURL.browsingDirectoryURL
+        openWithLookup?.cancel()
+        openWithLookup = nil
+        if let existing = applications.firstIndex(where: { $0.url == app }) {
             selectedAppIndex = existing
             appPopup.selectItem(withTag: existing)
             syncOpenWithButtons()
             return
         }
-        var rebuilt: [OpenWithResolver.Candidate] = popupAppURLs.map { url in
-            OpenWithResolver.Candidate(
-                url: url,
-                name: OpenWithResolver.applicationName(for: url),
-                isDefault: url.standardizedFileURL == currentDefaultAppURL?.standardizedFileURL
-            )
+        let entry = OpenWithResolver.Candidate(url: app, name: app.deletingPathExtension().lastPathComponent,
+                                               icon: nil, isDefault: app == currentDefaultAppURL)
+        rebuildOpenWithMenu(candidates: applications + [entry], selecting: app)
+        // 选中的应用立即可用。名称和图标晚到时不能抢回选区或改变默认关联。
+        let token = generation
+        OpenWithResolver.describe(app) { [weak self] result in
+            guard let self, self.generation == token,
+                  let index = self.applications.firstIndex(where: { $0.url == app }) else { return }
+            var updated = result
+            updated.isDefault = self.applications[index].isDefault
+            self.applications[index] = updated
+            let item = self.appPopup.menu?.item(withTag: index)
+            item?.title = updated.isDefault ? L("%@（默认）", updated.name) : updated.name
+            item?.image = updated.icon
         }
-        rebuilt.append(OpenWithResolver.Candidate(
-            url: std,
-            name: OpenWithResolver.applicationName(for: std),
-            isDefault: std == currentDefaultAppURL?.standardizedFileURL
-        ))
-        rebuildOpenWithMenu(candidates: rebuilt, selecting: std)
+    }
+
+    private func name(of app: URL) -> String {
+        applications.first { $0.url == app }?.name ?? app.deletingPathExtension().lastPathComponent
     }
 
     @objc private func changeAllPressed() {
         guard let window, window.isVisible, window.attachedSheet == nil,
               let appURL = currentlySelectedAppURL, let utType = currentUTType else { return }
-        let appName = OpenWithResolver.applicationName(for: appURL)
+        let appName = name(of: appURL)
+        let token = generation
         let extLabel = currentExtension.isEmpty
             ? (utType.localizedDescription ?? utType.identifier)
             : ".\(currentExtension.uppercased())"
@@ -1017,18 +1226,19 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
         alert.messageText = L("默认用「%@」打开 %@ 文件？", appName, extLabel)
         alert.informativeText = L("此更改将应用到这台 Mac 上的所有 %@ 文件。", extLabel)
         alert.beginConfirmation(for: window, action: L("全部更改")) { [weak self] confirmed in
-            guard confirmed, self?.currentlySelectedAppURL == appURL, self?.currentUTType == utType else { return }
+            guard confirmed, self?.generation == token, self?.currentlySelectedAppURL == appURL, self?.currentUTType == utType else { return }
             self?.applyDefaultApplication(appURL, for: utType)
         }
     }
 
     func applyDefaultApplication(_ appURL: URL, for utType: UTType, completion: ((Error?) -> Void)? = nil) {
-        let std = appURL.standardizedFileURL
-        let appName = OpenWithResolver.applicationName(for: std)
+        let std = appURL.browsingDirectoryURL
+        let appName = name(of: std)
+        let token = generation
         changeAllButton.isEnabled = false
         defaultAppSetter(std, utType) { [weak self] error in
             DispatchQueue.main.async {
-                guard let self else { completion?(error); return }
+                guard let self, self.generation == token else { completion?(error); return }
                 if let error {
                     self.openWithFeedbackLabel.textColor = .systemRed
                     self.openWithFeedbackLabel.stringValue = L("更改默认打开方式失败：%@", error.localizedDescription)
@@ -1036,9 +1246,13 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
                     self.syncOpenWithButtons()
                 } else {
                     self.currentDefaultAppURL = std
-                    if let sample = self.targetFileURLs.first {
-                        self.configureOpenWith(representativeURL: sample, overrideDefault: std)
+                    var options = self.applications
+                    for index in options.indices { options[index].isDefault = options[index].url == std }
+                    if let index = options.firstIndex(where: \.isDefault) {
+                        let chosen = options.remove(at: index)
+                        options.insert(chosen, at: 0)
                     }
+                    self.rebuildOpenWithMenu(candidates: options, selecting: self.currentlySelectedAppURL)
                     let extText = self.currentExtension.isEmpty ? L("此类文件") : ".\(self.currentExtension.uppercased())"
                     self.openWithFeedbackLabel.textColor = Theme.secondaryText
                     let result = L("%@ 默认使用「%@」打开", extText, appName)
@@ -1057,28 +1271,26 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
 
     @objc private func openWithSelectedPressed() {
         guard let appURL = currentlySelectedAppURL, !targetFileURLs.isEmpty else { return }
+        let token = generation
         NSWorkspace.shared.open(targetFileURLs, withApplicationAt: appURL,
                                 configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, error in
             guard let error else { return }
             DispatchQueue.main.async {
-                self?.openWithFeedbackLabel.textColor = .systemRed
-                self?.openWithFeedbackLabel.stringValue = L("无法打开：%@", error.localizedDescription)
-                self?.openWithFeedbackLabel.isHidden = false
+                guard let self, self.generation == token else { return }
+                self.openWithFeedbackLabel.textColor = .systemRed
+                self.openWithFeedbackLabel.stringValue = L("无法打开：%@", error.localizedDescription)
+                self.openWithFeedbackLabel.isHidden = false
             }
         }
     }
 
     @objc private func copyPathPressed() {
-        guard !primaryPathForCopy.isEmpty else { return }
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(primaryPathForCopy, forType: .string)
-        browser?.reportStatusFromAuxiliaryWindow(L("已复制路径"))
+        browser?.copyPaths(revealURLs, fromInfo: true)
     }
 
     @objc private func revealPressed() {
         guard !revealURLs.isEmpty else { return }
-        NSWorkspace.shared.activateFileViewerSelecting(revealURLs)
+        FinderReveal.show { [revealURLs] in revealURLs }
     }
 
     // MARK: - Test Hooks
@@ -1087,7 +1299,7 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
     var windowTitleForTesting: String { window?.title ?? "" }
     var summaryFieldsForTesting: [(label: String, value: String)] { recordedSummaryFields }
     var openWithTitlesForTesting: [String] { appPopup.itemTitles }
-    var openWithAppURLsForTesting: [URL] { popupAppURLs }
+    var openWithAppURLsForTesting: [URL] { applications.map(\.url) }
     var canChangeAllDefaultAppForTesting: Bool { !openWithCard.isHidden && changeAllButton.isEnabled }
     var openWithSectionHiddenForTesting: Bool { openWithCard.isHidden }
     var targetUTTypeForTesting: UTType? { currentUTType }
@@ -1096,5 +1308,7 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
         changeAllButton.performClick(nil)
         return window?.attachedSheet
     }
-    func closeForTesting() { window?.orderOut(nil) }
+    var sizeButtonForTesting: NSButton? { sizeRequest?.button }
+    var measuringForTesting: Bool { sizeOperation != nil }
+    func closeForTesting() { window?.close() }
 }

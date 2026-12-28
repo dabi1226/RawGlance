@@ -2,7 +2,7 @@ import AppKit
 import AVFoundation
 
 /// One drag of a video timeline. The thumb always belongs to the user's
-/// latest target. The decoder gets at most one exact seek at a time, never
+/// latest target. The decoder gets at most one seek at a time, never
 /// a queue of all the positions the thumb passed (Apple QA1820).
 @MainActor
 final class VideoScrubber {
@@ -20,9 +20,13 @@ final class VideoScrubber {
     private let interval: TimeInterval
     private let availability: (CMTime) -> Availability
     private let seek: Seek
+    private let previewSeek: Seek?
     private let interrupt: () -> Void
-    private var lastFrame: CMTime?
-    private var request: (id: UUID, time: CMTime)?
+    private var lastFrame: (time: CMTime, exact: Bool)?
+    private var request: (id: UUID, time: CMTime, exact: Bool)?
+    private var settleAt: CFTimeInterval = 0
+    private var retryAt: CFTimeInterval?
+    private var retried = false
     private var submitted: CFTimeInterval = -.infinity
     private var pendingSince: CFTimeInterval?
     private var timer: Timer?
@@ -30,13 +34,14 @@ final class VideoScrubber {
     private var waitForLift = false
 
     init(origin: Double, rate: Float, network: Bool, availability: @escaping (CMTime) -> Availability,
-         seek: @escaping Seek, interrupt: @escaping () -> Void) {
+         seek: @escaping Seek, previewSeek: Seek? = nil, interrupt: @escaping () -> Void) {
         self.origin = origin
         target = origin
         resumeRate = rate
         interval = network ? 1.0 / 15 : 1.0 / 30
         self.availability = availability
         self.seek = seek
+        self.previewSeek = previewSeek
         self.interrupt = interrupt
     }
 
@@ -54,6 +59,7 @@ final class VideoScrubber {
     func move(to seconds: Double) {
         guard !ending, !stopped, seconds.isFinite, target != seconds else { return }
         target = seconds
+        settleAt = CACurrentMediaTime() + 0.16
         if request == nil && !waitForLift { advance() }
     }
 
@@ -94,32 +100,45 @@ final class VideoScrubber {
         onFinish?(success)
     }
 
+    private func backOff() {
+        setWaiting(true)
+        guard !retried else { waitForLift = true; return }
+        retried = true
+        let next = CACurrentMediaTime() + 0.45
+        retryAt = next
+        wake(at: next)
+    }
+
     private func advance() {
         guard !stopped else { return }
         let time = CMTime(seconds: target, preferredTimescale: 600)
-        if request == nil, lastFrame == time {
+        let now = CACurrentMediaTime()
+        // A held thumb and a released thumb both deserve the exact target,
+        // even when the most recent tolerant seek asked for the same time.
+        let exact = ending || previewSeek == nil || now >= settleAt
+        if request == nil, let lastFrame, lastFrame.time == time, lastFrame.exact || !exact {
             pendingSince = nil
             setWaiting(false)
             timer?.invalidate()
             timer = nil
+            if !lastFrame.exact { wake(at: settleAt) }
             if ending { finishRequest(true) }
             return
         }
 
-        let now = CACurrentMediaTime()
         let since = pendingSince ?? now
         pendingSince = since
         if now - since >= 0.25 { setWaiting(true) }
         if let request {
             // After lift a stalled intermediate frame must not block the
             // final target. A seek *already* going to it gets to finish.
-            let superseded = ending && request.time != time
+            let superseded = ending && (!request.exact || request.time != time)
             let limit: TimeInterval = superseded ? 0.25 : (ending ? 8 : 2)
             guard now - submitted < limit else {
                 interruptRequest()
                 if superseded { advance() }
                 else if ending { finishRequest(false) }
-                else { waitForLift = true; setWaiting(true) }
+                else { backOff() }
                 return
             }
             wake(at: isWaiting ? submitted + limit : min(since + 0.25, submitted + limit))
@@ -127,6 +146,8 @@ final class VideoScrubber {
         }
         if !ending {
             guard !waitForLift else { return }
+            if let retryAt, now < retryAt { wake(at: retryAt); return }
+            retryAt = nil
             if now < submitted + interval {
                 wake(at: submitted + interval)
                 return
@@ -145,23 +166,23 @@ final class VideoScrubber {
         }
 
         let id = UUID()
-        request = (id, time)
+        request = (id, time, exact)
         lastFrame = nil
         submitted = now
         wake(at: isWaiting ? submitted + (ending ? 8 : 2) : since + 0.25)
-        seek(time) { [weak self] finished in
+        let send = exact ? seek : (previewSeek ?? seek)
+        send(time) { [weak self] finished in
             guard let self, self.request?.id == id, !self.stopped else { return }
             self.request = nil
             if finished {
-                self.lastFrame = time
+                self.lastFrame = (time, exact)
                 self.pendingSince = nil
                 self.setWaiting(false)
-            } else if self.ending && time == CMTime(seconds: self.target, preferredTimescale: 600) {
+            } else if self.ending && exact && time == CMTime(seconds: self.target, preferredTimescale: 600) {
                 self.finishRequest(false)
                 return
             } else if !self.ending {
-                self.waitForLift = true
-                self.setWaiting(true)
+                self.backOff()
                 return
             }
             self.advance()

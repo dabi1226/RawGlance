@@ -36,19 +36,206 @@ class NavigationTestCase: WallTestCase {
 }
 
 final class AddressBarTests: WallTestCase {
-    func testWindowDefersIconUntilLocalFolderHasLoaded() throws {
+    @MainActor
+    func testEachBreadcrumbMenuUsesItsOwnDirectoryWithoutEditingOrChangingSelection() throws {
         let browser = BrowserController()
         let window = try XCTUnwrap(browser.window)
+        let board = NSPasteboard.withUniqueName()
+        browser.pathPasteboard = board
+        let branch = library.appendingPathComponent("旅拍 $A & '2024'", isDirectory: true)
+        let leaf = branch.appendingPathComponent("最终", isDirectory: true)
+        try fm.createDirectory(at: leaf, withIntermediateDirectories: true)
+        try Data("note".utf8).write(to: leaf.appendingPathComponent("notes.txt"))
+        defer { board.releaseGlobally(); FileInfoWindowController.shared.closeForTesting(); window.orderOut(nil) }
+        window.setContentSize(NSSize(width: 1550, height: 796))
+        browser.showWindow(nil)
+        browser.open(leaf)
+        XCTAssertTrue(spin { !browser.scanning && browser.session.items.count == 1 })
+        browser.session.select(index: 0)
+        let selected = browser.session.currentURL
+        window.layoutIfNeeded()
+        let address = browser.addressBarForTesting
+        let cell = try XCTUnwrap(address.cell as? NSPathCell)
+        func menu(_ component: String?) throws -> NSMenu {
+            let x: CGFloat
+            if let component {
+                let piece = try XCTUnwrap(cell.pathComponentCells.first { $0.title == component })
+                x = cell.rect(of: piece, withFrame: address.bounds, in: address).midX
+            } else { x = address.bounds.maxX - 2 }
+            let point = address.convert(NSPoint(x: x, y: address.bounds.midY), to: nil)
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: .rightMouseDown, location: point,
+                modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 1, clickCount: 1, pressure: 1))
+            return try XCTUnwrap(address.menu(for: event))
+        }
+        let parentMenu = try menu(branch.lastPathComponent)
+        let currentMenu = try menu(leaf.lastPathComponent)
+        XCTAssertNil(browser.activeTextEditor)
+        XCTAssertFalse(parentMenu.allowsContextMenuPlugIns)
+        func run(_ menu: NSMenu, _ title: String) throws {
+            let index = try XCTUnwrap(menu.items.firstIndex { $0.title == title })
+            menu.performActionForItem(at: index)
+        }
+        try run(currentMenu, L("将“%@”拷贝为路径名称", leaf.lastPathComponent))
+        XCTAssertEqual(board.string(forType: .string), leaf.path)
+        try run(parentMenu, L("将“%@”拷贝为路径名称", branch.lastPathComponent))
+        XCTAssertEqual(board.string(forType: .string), branch.path)
+        var terminalTarget: URL?
+        browser.openTerminalDirectory = { url, app, done in
+            terminalTarget = url
+            XCTAssertEqual(Bundle(url: app)?.bundleIdentifier, "com.apple.Terminal")
+            done(nil)
+        }
+        try run(parentMenu, L("在终端中打开"))
+        XCTAssertTrue(spin { terminalTarget != nil })
+        XCTAssertEqual(terminalTarget?.path, branch.path)
+        try run(parentMenu, L("显示简介"))
+        XCTAssertEqual(FileInfoWindowController.shared.windowTitleForTesting, L("%@ 简介", branch.lastPathComponent))
+        FileInfoWindowController.shared.closeForTesting()
+        XCTAssertEqual(browser.session.currentURL, selected)
+        XCTAssertEqual(browser.session.directory?.path, leaf.path)
+        try run(parentMenu, L("在上层文件夹中显示"))
+        XCTAssertTrue(spin { browser.session.directory?.path == self.library.path && browser.session.currentURL?.path == branch.path })
+        try run(currentMenu, L("将“%@”拷贝为路径名称", leaf.lastPathComponent))
+        XCTAssertEqual(board.string(forType: .string), branch.path, "过期菜单不能复制另一个目录的路径")
+        browser.goBack()
+        XCTAssertEqual(browser.session.directory?.path, leaf.path)
+        // A long temp path may take the entire width. Verify the blank area with a short path.
+        address.showDirectory(URL(fileURLWithPath: "/", isDirectory: true))
+        window.layoutIfNeeded()
+        let last = try XCTUnwrap(cell.pathComponentCells.last)
+        XCTAssertLessThan(cell.rect(of: last, withFrame: address.bounds, in: address).maxX, address.bounds.maxX - 2)
+        XCTAssertNotNil(try menu(nil).item(withTitle: L("编辑路径")))
+        XCTAssertNil(try menu("/").item(withTitle: L("在上层文件夹中显示")))
+    }
+
+    @MainActor
+    func testTextFieldAndSearchMenusTargetNativeEditorOnly() throws {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 180),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.makeKeyAndOrderFront(nil)
         defer { window.orderOut(nil) }
-        let remote = URL(fileURLWithPath: "/Volumes/TestShare/Photos", isDirectory: true)
-        XCTAssertNil(BrowserController.titlebarURL(remote, volume: .network, failed: false))
-        XCTAssertNil(BrowserController.titlebarURL(remote, volume: .unknown, failed: false))
-        XCTAssertNil(BrowserController.titlebarURL(library, volume: .local, failed: true))
+        let expected = ["撤销", "重做", "剪切", "拷贝", "粘贴", "全选"]
+        for field in [BrowserTextField(frame: NSRect(x: 10, y: 30, width: 320, height: 24)),
+                      BrowserSearchField(frame: NSRect(x: 10, y: 70, width: 320, height: 26))] {
+            window.contentView?.addSubview(field)
+            field.stringValue = "旅行 2025"
+            field.selectText(nil)
+            let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+            let point = field.convert(NSPoint(x: 40, y: 12), to: nil)
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: .rightMouseDown, location: point,
+                modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 2, clickCount: 1, pressure: 1))
+            let menu = try XCTUnwrap(editor.menu(for: event))
+            XCTAssertEqual(menu.items.filter { !$0.isSeparatorItem }.map(\.title), expected)
+            XCTAssertFalse(menu.allowsContextMenuPlugIns)
+            for title in ["剪切", "拷贝", "粘贴", "全选"] {
+                XCTAssertTrue(menu.item(withTitle: title)?.target === editor)
+            }
+            editor.insertText("作品", replacementRange: editor.selectedRange())
+            editor.breakUndoCoalescing()
+            let undo = try XCTUnwrap(editor.menu(for: event))
+            let undoIndex = try XCTUnwrap(undo.items.firstIndex { $0.title == "撤销" })
+            XCTAssertTrue(undo.items[undoIndex].isEnabled)
+            undo.performActionForItem(at: undoIndex)
+            XCTAssertEqual(editor.string, "旅行 2025")
+            let redo = try XCTUnwrap(editor.menu(for: event))
+            redo.performActionForItem(at: try XCTUnwrap(redo.items.firstIndex { $0.title == "重做" }))
+            XCTAssertEqual(editor.string, "作品")
+            let select = try XCTUnwrap(editor.menu(for: event))
+            select.performActionForItem(at: try XCTUnwrap(select.items.firstIndex { $0.title == "全选" }))
+            XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: 2))
+            window.makeFirstResponder(nil)
+        }
+    }
+
+    func testSlowPathResolutionCannotDelayOrReplaceANewerDestination() throws {
+        let session = BrowserSession()
+        let slow = try XCTUnwrap(library)
+        let target = try XCTUnwrap(root)
+        let entered = expectation(description: "第一条路径开始解析")
+        let returned = expectation(description: "已取消的路径结束解析")
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        session.loadAddress(resolve: {
+            XCTAssertFalse(Thread.isMainThread)
+            entered.fulfill()
+            if gate.wait(timeout: .now() + 5) != .success { XCTFail("不应等第一条慢路径才能继续导航") }
+            returned.fulfill()
+            return slow
+        }) { _ in XCTFail("旧路径不应再提交") }
+        wait(for: [entered], timeout: 2)
+        session.loadAddress(target) { result in
+            if case .failure(let error) = result { XCTFail(String(describing: error)) }
+        }
+        XCTAssertTrue(spin(seconds: 3) { session.directory?.path == target.path })
+        gate.signal()
+        wait(for: [returned], timeout: 2)
+        XCTAssertEqual(session.directory?.path, target.path)
+    }
+
+    func testRelativeAddressAndInvalidInputKeepTheResolvedHistory() throws {
+        let browser = BrowserController()
+        browser.open(library)
+        XCTAssertTrue(spin { !browser.scanning })
+        browser.submitAddress("..")
+        XCTAssertTrue(spin { browser.session.directory?.path == root.standardizedFileURL.path })
+        browser.submitAddress("file://example.invalid/share")
+        XCTAssertTrue(spin { browser.statusTextForTesting.contains("请输入文件夹路径") })
+        XCTAssertEqual(browser.session.directory?.path, root.standardizedFileURL.path)
+        browser.goBack()
+        XCTAssertEqual(browser.session.directory?.path, library.path)
+    }
+
+    func testWindowKeepsPlainTitleDuringLoadingAndAfterReturningFromDetail() throws {
+        let browser = BrowserController()
+        let window = try XCTUnwrap(browser.window)
+        window.orderBack(nil)
+        defer { window.orderOut(nil) }
         browser.open(library)
         XCTAssertEqual(window.title, library.lastPathComponent)
-        XCTAssertNil(window.representedURL, "扫描完成前不能让标题栏同步读取文件夹标签")
+        XCTAssertNil(window.representedURL)
         XCTAssertTrue(spin { !browser.session.isLoading })
-        XCTAssertEqual(window.representedURL?.standardizedFileURL.path, library.standardizedFileURL.path)
+        XCTAssertNil(browser.session.loadError)
+        XCTAssertNil(window.representedURL, "本地目录扫描完成后也不应启用代理图标")
+        let photo = try XCTUnwrap(browser.session.items.first(where: { $0.isPhoto }))
+        browser.session.select(photo.url)
+        browser.openSelection()
+        XCTAssertTrue(browser.singleControllerIsVisible)
+        XCTAssertNil(window.representedURL)
+        browser.switchMode(.list)
+        window.layoutIfNeeded()
+        XCTAssertEqual(window.title, library.lastPathComponent)
+        XCTAssertEqual(window.titleVisibility, .visible)
+        XCTAssertNil(window.representedURL)
+        browser.open(root.appendingPathComponent("不存在", isDirectory: true))
+        XCTAssertTrue(spin { !browser.session.isLoading && browser.session.loadError != nil })
+        XCTAssertNil(window.representedURL)
+    }
+
+    func testCachedDirectoryHasNoProxyIconOnAnyVolume() throws {
+        let cache = DirectoryIndexCache.shared
+        let key = DirectoryIndexCache.freshnessKey
+        let saved = UserDefaults.standard.object(forKey: key)
+        UserDefaults.standard.set(60, forKey: key)
+        defer {
+            UserDefaults.standard.set(saved, forKey: key)
+            cache.invalidateDirectory(library)
+        }
+        let browser = BrowserController()
+        let window = try XCTUnwrap(browser.window)
+        let files = try MediaEnumerator.scan(library)
+        for volume in [VolumeKind.local, .removable, .network, .unknown] {
+            cache.store(DirectoryIndexCache.prepareEntry(files, for: library, volume: volume))
+            browser.session.load(library)
+            XCTAssertEqual(browser.session.volume, volume)
+            for mode in [ViewMode.list, .grid] {
+                browser.switchMode(mode)
+                window.layoutIfNeeded()
+                XCTAssertEqual(window.title, library.lastPathComponent)
+                XCTAssertNil(window.representedURL, "\(volume) / \(mode)")
+            }
+        }
     }
 
     func testTypedAddressKeepsCurrentFolderOnFailureAndRecordsSuccessfulNavigation() throws {
@@ -71,6 +258,7 @@ final class AddressBarTests: WallTestCase {
                        "顶部工具栏只保留返回/前进，不再放上一级按钮")
         let address = browser.addressBarForTesting
         XCTAssertTrue(address.window === window, "底部路径栏必须装进实际窗口")
+        XCTAssertNil(address.toolTip, "路径栏悬停时不显示操作教程")
         XCTAssertTrue(address.isDescendant(of: try XCTUnwrap(window.contentView)),
                       "底部路径栏必须位于窗口内容区的底栏内")
 
@@ -432,6 +620,54 @@ final class ViewModeTests: NavigationTestCase {
 
 /// Filtering, sorting and search.
 final class ListingRulesTests: NavigationTestCase {
+    func testLargeFolderUsesLatestOrderQueryAndLiveSelectionAcrossNavigation() throws {
+        let dir = root.appendingPathComponent("large", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        for n in 0..<3200 {
+            let suffix = n.isMultiple(of: 2) ? "jpg" : "dng"
+            try Data([0]).write(to: dir.appendingPathComponent("Photo\(n).\(suffix)", isDirectory: false))
+        }
+        let session = BrowserSession()
+        session.load(dir)
+        session.setSort(key: .name, ascending: false)
+        session.searchText = "Photo31"
+        session.selectedExtensions = ["jpg"]
+        XCTAssertTrue(spin { !session.isLoading && !session.isArranging })
+        XCTAssertEqual(session.items.count, 55)
+        XCTAssertEqual(session.items.first?.name, "Photo3198.jpg")
+        XCTAssertEqual(session.totalUnfilteredCount, 3200)
+        session.searchText = ""
+        session.selectedExtensions = []
+        XCTAssertTrue(spin { !session.isArranging && session.items.count == 3200 })
+        session.select(index: 1)
+        session.setSort(key: .size, ascending: true)
+        session.setSort(key: .name, ascending: true)
+        session.searchText = "Photo0"
+        session.searchText = "photo3"
+        session.select(index: 11)
+        let selected = try XCTUnwrap(session.current)
+        XCTAssertTrue(session.isArranging)
+        XCTAssertEqual(selected.name, "Photo3188.jpg")
+        XCTAssertTrue(spin { !session.isArranging })
+        XCTAssertEqual(session.current, selected)
+        XCTAssertEqual(session.items.first?.name, "Photo3.dng")
+        XCTAssertEqual(session.index(of: selected.url), session.selection.first)
+        XCTAssertEqual(session.stillIndices, IndexSet(session.items.indices))
+        session.searchText = "Photo31"
+        session.forget([selected.url])
+        XCTAssertTrue(spin { !session.isArranging })
+        XCTAssertEqual(session.items.count, 110)
+        XCTAssertNil(session.index(of: selected.url))
+        session.searchText = ""
+        session.setSort(key: .name, ascending: false)
+        session.load(library)
+        XCTAssertTrue(spin { !session.isLoading && !session.isArranging })
+        RunLoop.main.run(until: Date().addingTimeInterval(0.18))
+        XCTAssertEqual(session.directory, library)
+        XCTAssertEqual(session.items.filter(\.isPhoto).count, 12)
+        XCTAssertNil(session.current)
+    }
+
     func testChangingFiltersDuringScanAndAfterSortingPreservesCompleteOrder() throws {
         let session = BrowserSession()
         session.load(library)

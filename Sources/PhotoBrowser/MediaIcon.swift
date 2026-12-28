@@ -75,15 +75,54 @@ enum MediaIcon {
         if !upper.isEmpty { return upper }
         return kind == .other ? L("文件") : kind.localizedName
     }
+}
 
-    /// Tooltip for a tile: the name, plus what a double click does and anything the user cannot
-    /// see from the tile itself.
-    static func toolTip(for item: MediaItem) -> String {
-        if item.isDirectory { return item.name + L(" · 双击打开文件夹") }
-        if item.kind == .video, !item.isNativelyPlayableVideo {
-            return item.name + L(" · 系统无法直接播放，双击用默认应用打开")
+/// 缩放图层和系统拖动预览都脱离了原来的 NSImageView，必须把模板图标的颜色画进像素。
+@MainActor
+enum GridArtwork {
+    static func dragPreview(for item: MediaItem, thumbnail: CGImage?, scale: CGFloat) -> NSImage? {
+        if let thumbnail {
+            let ratio = 96 / CGFloat(max(thumbnail.width, thumbnail.height))
+            let size = NSSize(width: CGFloat(thumbnail.width) * ratio, height: CGFloat(thumbnail.height) * ratio)
+            let image = NSImage(cgImage: thumbnail, size: size)
+            guard item.isDirectory else { return image }
+            // 拼贴保留圆角。只渲染手中这张，不借用选区、文件名或拖动源视图。
+            guard let cover = bitmap(size: size, scale: scale, draw: { rect in
+                NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5).addClip()
+                image.draw(in: rect)
+            }) else { return image }
+            return NSImage(cgImage: cover, size: size)
         }
-        if item.kind == .other { return item.name + L(" · 双击用默认应用打开") }
-        return item.name
+        let icon = MediaIcon.gridIcon(for: item)
+        let edge: CGFloat = MediaIcon.prefersDocumentIcon(for: item) ? 72 : 64
+        guard let image = icon.image,
+              let result = pixels(image, tint: icon.tint, edge: edge * scale) else { return nil }
+        let size = NSSize(width: CGFloat(result.width) / scale, height: CGFloat(result.height) / scale)
+        return NSImage(cgImage: result, size: size)
+    }
+
+    static func pixels(_ image: NSImage, tint: NSColor?, edge: CGFloat) -> CGImage? {
+        let size = image.size
+        let factor = edge / max(1, size.width, size.height)
+        let target = CGSize(width: ceil(size.width * factor), height: ceil(size.height * factor))
+        return bitmap(size: target, scale: 1) { rect in
+            image.draw(in: rect)
+            if let tint {
+                tint.setFill()
+                rect.fill(using: .sourceIn)
+            }
+        }
+    }
+
+    static func bitmap(size: CGSize, scale: CGFloat, draw: (CGRect) -> Void) -> CGImage? {
+        guard let context = CGContext(data: nil, width: Int(ceil(size.width * scale)), height: Int(ceil(size.height * scale)),
+            bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        context.scaleBy(x: scale, y: scale)
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+        draw(CGRect(origin: .zero, size: size))
+        return context.makeImage()
     }
 }

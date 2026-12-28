@@ -9,6 +9,76 @@ import AVFoundation
 /// transparent toolbar used to cover.
 final class MediaDisplayTests: WallTestCase {
 
+    @MainActor
+    func testGridDragCarriesOneAccentFolderOrItsDisplayedCover() throws {
+        let browser = BrowserController()
+        let window = try XCTUnwrap(browser.window)
+        window.orderBack(nil)
+        defer { window.orderOut(nil) }
+        browser.open(library)
+        XCTAssertTrue(spin { !browser.scanning })
+        window.layoutIfNeeded()
+        let cv = browser.gridController.collection
+        let index = try XCTUnwrap(browser.session.items.firstIndex(where: \.isDirectory))
+        let cell = try XCTUnwrap(cv.item(at: IndexPath(item: index, section: 0)) as? MediaGridItem)
+        let point = NSPoint(x: 120, y: 85)
+        let file = try XCTUnwrap(browser.session.items.firstIndex(where: { $0.isPhoto }))
+        browser.session.setSelection(IndexSet([index, file]))
+        func preview() throws -> NSImage {
+            let drag = try XCTUnwrap(cv.dragItems?(index, point))
+            XCTAssertEqual(drag.originals, browser.session.selectedItems)
+            XCTAssertEqual(drag.items.count, 2)
+            let images = drag.items.compactMap { $0.imageComponents?.first?.contents as? NSImage }
+            XCTAssertEqual(images.count, 1)
+            let image = try XCTUnwrap(images.first)
+            let frame = try XCTUnwrap(drag.items.first?.draggingFrame)
+            XCTAssertEqual(frame.size, image.size)
+            XCTAssertEqual(frame.midX, point.x, accuracy: 0.01)
+            XCTAssertEqual(frame.midY, point.y, accuracy: 0.01)
+            return image
+        }
+
+        let folder = try preview()
+        XCTAssertFalse(folder.isTemplate)
+        XCTAssertGreaterThanOrEqual(folder.size.width, 48)
+        let pixels = try XCTUnwrap(folder.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let bitmap = NSBitmapImageRep(cgImage: pixels)
+        let color = try XCTUnwrap(bitmap.colorAt(x: pixels.width / 2, y: pixels.height / 2)?.usingColorSpace(.sRGB))
+        let accent = try XCTUnwrap(NSColor.controlAccentColor.usingColorSpace(.sRGB))
+        XCTAssertEqual(color.redComponent, accent.redComponent, accuracy: 0.03)
+        XCTAssertEqual(color.greenComponent, accent.greenComponent, accuracy: 0.03)
+        XCTAssertEqual(color.blueComponent, accent.blueComponent, accuracy: 0.03)
+        XCTAssertGreaterThan(color.alphaComponent, 0.95)
+
+        let photo = try PreviewDecoder.decode(url: browser.session.items[file].url, maxPixelSize: 160)
+        let cover = try XCTUnwrap(FolderPreviewProvider.compose(images: [photo.image], pixelSize: 60))
+        cell.applyFolderPreview(cover)
+        let artwork = try preview()
+        XCTAssertEqual(artwork.size, NSSize(width: 96, height: 96))
+        let drawn = try XCTUnwrap(artwork.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        XCTAssertEqual(NSBitmapImageRep(cgImage: drawn).colorAt(x: 0, y: 0)?.alphaComponent, 0)
+        XCTAssertTrue(cell.folderPreviewImage === cover)
+    }
+
+    @MainActor
+    func testDocumentAndAudioDragUseTheTypeIconAtBothScales() throws {
+        for name in ["Note.md", "Audio.wav"] {
+            let url = library.appendingPathComponent(name, isDirectory: false)
+            let item = MediaItem(url: url, name: name, kind: MediaKind(extension: url.pathExtension),
+                                 isDirectory: false, size: 0, modified: .distantPast, created: .distantPast, fileID: 0)
+            let source = try XCTUnwrap(MediaIcon.documentIcon(for: item))
+            let originalSize = source.size
+            for scale: CGFloat in [1, 2] {
+                let preview = try XCTUnwrap(GridArtwork.dragPreview(for: item, thumbnail: nil, scale: scale))
+                let actual = try XCTUnwrap(preview.cgImage(forProposedRect: nil, context: nil, hints: nil))
+                let expected = try XCTUnwrap(GridArtwork.pixels(source, tint: nil, edge: 72 * scale))
+                XCTAssertEqual(actual.width, Int(72 * scale))
+                XCTAssertEqual(actual.dataProvider?.data as Data?, expected.dataProvider?.data as Data?)
+                XCTAssertEqual(source.size, originalSize)
+            }
+        }
+    }
+
     func testSelectedFolderIconKeepsReadableBackgroundStyle() throws {
         let browser = BrowserController()
         let window = try XCTUnwrap(browser.window)
@@ -156,13 +226,13 @@ final class MediaDisplayTests: WallTestCase {
 
     // MARK: - Icons and badges
 
+    @MainActor
     func testTilesSayWhatAnUnknownFileIs() {
         let script = MediaItem(url: URL(fileURLWithPath: "/tmp/clean.py"), name: "clean.py", kind: .other,
                                isDirectory: false, size: 1, modified: Date(), created: Date(), fileID: 0)
         XCTAssertEqual(MediaIcon.badgeText(for: script), "PY", "没有画面可画的格子必须说出它是什么")
         XCTAssertNotNil(MediaIcon.documentIcon(for: script), "其他类型用系统图标，不用一个通用照片符号")
         XCTAssertTrue(MediaIcon.prefersDocumentIcon(for: script))
-        XCTAssertTrue(MediaIcon.toolTip(for: script).contains("默认应用"))
 
         let noExtension = MediaItem(url: URL(fileURLWithPath: "/tmp/网络"), name: "网络", kind: .other,
                                     isDirectory: false, size: 1, modified: Date(), created: Date(), fileID: 0)
@@ -172,20 +242,25 @@ final class MediaDisplayTests: WallTestCase {
                               isDirectory: false, size: 1, modified: Date(), created: Date(), fileID: 0)
         XCTAssertNil(MediaIcon.badgeText(for: photo), "照片画它自己，不挂标签")
         XCTAssertNil(MediaIcon.documentIcon(for: photo))
-        XCTAssertEqual(MediaIcon.toolTip(for: photo), photo.name, "应用内打开照片时不提示外部应用")
-        let folder = MediaItem(url: URL(fileURLWithPath: "/tmp/shoot", isDirectory: true), name: "shoot",
+        let folder = MediaItem(url: library.appendingPathComponent("2023-12-16", isDirectory: true), name: "2023-12-16",
                                kind: .other, isDirectory: true, size: 0, modified: Date(), created: Date(), fileID: 0)
-        XCTAssertTrue(MediaIcon.toolTip(for: folder).contains("打开文件夹"))
 
         let foreignVideo = MediaItem(url: URL(fileURLWithPath: "/tmp/a.mkv"), name: "a.mkv", kind: .video,
                                      isDirectory: false, size: 1, modified: Date(), created: Date(), fileID: 0)
         XCTAssertEqual(MediaIcon.badgeText(for: foreignVideo), "MKV", "播不了的视频要标出容器类型")
-        XCTAssertTrue(MediaIcon.toolTip(for: foreignVideo).contains("无法直接播放"))
 
-        let playableVideo = MediaItem(url: URL(fileURLWithPath: "/tmp/a.mp4"), name: "a.mp4", kind: .video,
+        let playableVideo = MediaItem(url: library.appendingPathComponent("a.mp4"), name: "a.mp4", kind: .video,
                                       isDirectory: false, size: 1, modified: Date(), created: Date(), fileID: 0)
         XCTAssertNil(MediaIcon.badgeText(for: playableVideo), "能播的视频画画面和时长")
-        XCTAssertEqual(MediaIcon.toolTip(for: playableVideo), playableVideo.name)
+
+        let cell = MediaGridItem()
+        cell.loadView()
+        cell.view.frame = CGRect(x: 0, y: 0, width: 76, height: 95)
+        cell.applyMetrics(.nine, style: .fit, photoArea: 76, showsFilenames: false)
+        for item in [folder, script, noExtension, photo, foreignVideo, playableVideo, folder] {
+            cell.configure(item: item, thumbnail: nil)
+            XCTAssertEqual(cell.view.toolTip, item.name, "格子复用后也应只提示当前项目的完整名称")
+        }
     }
 
     // MARK: - Video posters
@@ -252,6 +327,8 @@ final class MediaDisplayTests: WallTestCase {
         let poster = try VideoPosterStore.shared.poster(for: url, maxPixelSize: 256)
         XCTAssertGreaterThan(poster.image.width, 0)
         XCTAssertGreaterThan(poster.image.height, 0)
+        XCTAssertEqual(poster.info.pixelSize, CGSize(width: 320, height: 180), "海报缩小后仍显示视频原始尺寸")
+        XCTAssertEqual(VideoPosterStore.shared.cachedInfo(for: url)?.pixelSize, poster.info.pixelSize)
         XCTAssertEqual(poster.info.duration, 2, accuracy: 0.5, "时长要来自文件本身")
         XCTAssertEqual(poster.info.durationText, "0:02")
         // The length is what a tile shows before the frame arrives, so it must be answerable on its own.
@@ -260,6 +337,16 @@ final class MediaDisplayTests: WallTestCase {
         VideoPosterStore.shared.info(for: url) { info = $0; known.fulfill() }
         wait(for: [known], timeout: 15)
         XCTAssertEqual(info?.hasDuration, true)
+    }
+
+    func testMovieSizeLimitHandlesRotationAndInvalidGeometry() {
+        XCTAssertTrue(MediaLimits.acceptsVideo(CGSize(width: 8192, height: 4320)))
+        XCTAssertTrue(MediaLimits.acceptsVideo(CGSize(width: 4320, height: 7680)))
+        XCTAssertFalse(MediaLimits.acceptsVideo(CGSize(width: 8193, height: 100)))
+        XCTAssertFalse(MediaLimits.acceptsVideo(CGSize(width: 4800, height: 4800)))
+        for value: CGFloat in [0, .nan, .infinity, -.infinity, .greatestFiniteMagnitude] {
+            XCTAssertFalse(MediaLimits.acceptsVideo(CGSize(width: value, height: 100)))
+        }
     }
 
     func testForeignContainerIsRefusedInsteadOfDecoded() throws {
@@ -663,10 +750,10 @@ extension MediaDisplayTests {
         cell.applyMetrics(.seven, style: .fit, photoArea: 150)
         let image = try PreviewDecoder.decode(url: url, maxPixelSize: 160).image
         cell.configure(item: item(1), thumbnail: image)
-        XCTAssertTrue(cell.pinchContent(for: item(1))?.image === image)
-        XCTAssertNil(cell.pinchContent(for: item(2)), "路径相同的替换文件不能借旧图")
+        XCTAssertTrue(cell.displayedContent(for: item(1))?.image === image)
+        XCTAssertNil(cell.displayedContent(for: item(2)), "路径相同的替换文件不能借旧图")
         cell.configure(item: item(2), thumbnail: nil)
-        XCTAssertNil(cell.pinchContent(for: item(1)))
-        XCTAssertNil(cell.pinchContent(for: item(2))?.image)
+        XCTAssertNil(cell.displayedContent(for: item(1)))
+        XCTAssertNil(cell.displayedContent(for: item(2))?.image)
     }
 }

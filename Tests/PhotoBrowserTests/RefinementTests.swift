@@ -40,11 +40,15 @@ final class RefinementTests: WallTestCase {
             try handle.seekToEnd(); try handle.write(contentsOf: Data(repeating: 0, count: 300_000)); try handle.close()
             let decoded = try PreviewDecoder.decode(url: url, maxPixelSize: 256)
             let original = decoded.image
+            let network = try PreviewDecoder.decodeNetwork(url: url, maxPixelSize: 256, shouldContinue: { true })
+            XCTAssertEqual(network.sourcePixelSize, decoded.sourcePixelSize)
+            XCTAssertEqual(fingerprint(network.image), fingerprint(original))
             XCTAssertEqual(decoded.sourcePixelSize, orientation <= 4
                 ? CGSize(width: 900, height: 600) : CGSize(width: 600, height: 900))
             let thumbnail = try ThumbnailDecoder.decode(url: url, maxPixelSize: 256).image
             XCTAssertEqual(original.width > original.height, orientation <= 4)
-            for candidate in [thumbnail, try ThumbnailDecoder.decodeQuickly(url: url, maxPixelSize: 256)?.image].compactMap({ $0 }) {
+            let embedded = try XCTUnwrap(ThumbnailDecoder.decodeQuickly(url: url, maxPixelSize: 256)?.image)
+            for candidate in [thumbnail, embedded] {
                 let difference = zip(fingerprint(original), fingerprint(candidate)).map { abs(Int($0) - Int($1)) }.reduce(0, +) / 256
                 XCTAssertLessThan(difference, 12, "Orientation \(orientation): rotated/mirrored pixels must agree")
             }
@@ -104,6 +108,71 @@ final class RefinementTests: WallTestCase {
         XCTAssertTrue(spin(seconds: 2) { pipeline.preview(at: 4) != nil },
                       "视口就绪后逐张预热到末尾，不需要再滚一次")
         XCTAssertNil(pipeline.preview(at: 1), "旧视口被替换时，过时的预热任务不能发布")
+    }
+
+    func testNetworkPreviewStopsReadingInsideTheProvider() throws {
+        let url = try writeJPEG(root.appendingPathComponent("slow.jpg"))
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(repeating: 0, count: 2 * 1024 * 1024))
+        try handle.close()
+        let lock = NSLock()
+        var count = 0
+        XCTAssertThrowsError(try PreviewDecoder.decodeNetwork(url: url, maxPixelSize: 128) {
+            lock.withLock { count += 1; return count <= 3 }
+        }) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertGreaterThanOrEqual(count, 4)
+    }
+
+    func testNetworkDetailYieldsToExitAndDoesNotSpeculateBeforeFirstFrame() throws {
+        let items = try MediaEnumerator.scan(library).filter(\.isPhoto)
+        let pipeline = PreviewPipeline()
+        let gate = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var reads: [URL: () -> Bool] = [:]
+        let frame = try PreviewDecoder.decode(url: items[0].url, maxPixelSize: 128)
+        pipeline.decodeNetwork = { url, _, needed in
+            lock.withLock { reads[url] = needed }
+            _ = gate.wait(timeout: .now() + 5)
+            return frame
+        }
+        defer { pipeline.suspend(); gate.signal(); gate.signal() }
+        pipeline.reset(items: items, displayable: IndexSet(items.indices), volume: .network)
+        _ = pipeline.select(index: 0, pixels: 128, direction: 1)
+        XCTAssertTrue(spin { lock.withLock { reads[items[0].url] != nil } })
+        XCTAssertEqual(lock.withLock { reads.count }, 1)
+        _ = pipeline.select(index: 3, pixels: 128, direction: 1)
+        XCTAssertTrue(spin { lock.withLock { reads[items[3].url] != nil } })
+        XCTAssertEqual(lock.withLock { reads[items[0].url]?() }, false)
+        pipeline.reset(files: [])
+        XCTAssertTrue(lock.withLock { reads.values.allSatisfy { !$0() } })
+        // Two calls are still waiting inside the simulated share.
+        pipeline.reset(items: items, displayable: IndexSet(items.indices), volume: .local)
+        _ = pipeline.select(index: 5, pixels: 128, direction: 1, prefetchNeighbors: false)
+        XCTAssertTrue(spin(seconds: 2) { pipeline.cachedPreview(index: 5) != nil })
+    }
+
+    func testFastNetworkStillWarmsOneNeighbourAndSuspensionCancelsIt() throws {
+        let items = try MediaEnumerator.scan(library).filter(\.isPhoto)
+        let frame = try PreviewDecoder.decode(url: items[0].url, maxPixelSize: 128)
+        let pipeline = PreviewPipeline()
+        let lock = NSLock()
+        let gate = DispatchSemaphore(value: 0)
+        var neighbour: (() -> Bool)?
+        pipeline.decodeNetwork = { url, _, needed in
+            if url != items[0].url {
+                lock.withLock { neighbour = needed }
+                _ = gate.wait(timeout: .now() + 3)
+            }
+            return frame
+        }
+        defer { gate.signal() }
+        pipeline.reset(items: items, displayable: IndexSet(items.indices), volume: .network)
+        _ = pipeline.select(index: 0, pixels: 128, direction: 1)
+        XCTAssertTrue(spin { lock.withLock { neighbour?() == true } })
+        XCTAssertTrue(pipeline.cachedPreview(index: 0) === frame)
+        pipeline.suspend()
+        XCTAssertEqual(lock.withLock { neighbour?() }, false)
     }
 
     func testNewOriginalDoesNotWaitForObsoleteForegroundDecode() throws {
@@ -273,6 +342,83 @@ final class RefinementTests: WallTestCase {
         XCTAssertTrue(background.contains("显示简介"), "空白处右键应当能查看当前文件夹简介")
     }
 
+    @MainActor
+    func testOpenWithPopulatesAsynchronouslyWithoutMovingTheTrackedCommand() throws {
+        let browser = BrowserController()
+        browser.session.load(library)
+        XCTAssertTrue(spin { !browser.session.isLoading })
+        let photo = try XCTUnwrap(browser.session.items.first(where: { $0.isPhoto }))
+        browser.session.select(photo.url)
+        func submenu() throws -> NSMenu {
+            let menu = MediaContextMenu.make(browser: browser, clickedItem: photo)
+            return try XCTUnwrap(menu.item(withTitle: L("打开方式"))?.submenu)
+        }
+        let tracking = try submenu()
+        let ordinary = try submenu()
+        let other = try XCTUnwrap(tracking.item(at: 0))
+        XCTAssertEqual(other.action, #selector(BrowserController.openWithOtherApplication))
+        XCTAssertEqual(tracking.numberOfItems, 1)
+        tracking.delegate?.menuWillOpen?(tracking)
+        XCTAssertTrue(spin { tracking.numberOfItems > 1 && ordinary.numberOfItems > 1 })
+        XCTAssertTrue(tracking.item(at: 0) === other)
+        XCTAssertEqual(ordinary.items.last?.action, other.action)
+        XCTAssertEqual(ordinary.items.first?.action, #selector(BrowserController.openWithApplication(_:)))
+        XCTAssertEqual(tracking.items.compactMap { $0.representedObject as? URL },
+                       ordinary.items.compactMap { $0.representedObject as? URL })
+        tracking.delegate?.menuDidClose?(tracking)
+    }
+
+    @MainActor
+    func testCompletedLookupCannotReplaceAnApplicationPickedBeforeDelivery() throws {
+        let browser = BrowserController()
+        browser.session.load(library)
+        XCTAssertTrue(spin { !browser.session.isLoading })
+        let photo = try XCTUnwrap(browser.session.items.first(where: { $0.isPhoto }))
+        let info = FileInfoWindowController()
+        defer { info.closeForTesting() }
+        var deliver: FileInfoWindowController.ApplicationCompletion?
+        info.applicationLookup = { _, completion in
+            deliver = completion
+            let completed = BlockOperation {}
+            completed.start() // 结果已排入主队列，此时 cancel() 不会改变 isCancelled。
+            return completed
+        }
+        info.show(items: [photo], directory: library, browser: browser)
+        let chosen = URL(fileURLWithPath: "/System/Applications/Preview.app", isDirectory: true)
+        info.selectOrInsertCustomApplication(chosen)
+        let finish = try XCTUnwrap(deliver)
+        finish([.init(url: library, name: "Late", icon: nil, isDefault: true)])
+        XCTAssertEqual(info.openWithAppURLsForTesting, [chosen])
+        XCTAssertTrue(info.canChangeAllDefaultAppForTesting)
+    }
+
+    @MainActor
+    func testOpenWithCannotPublishIntoAnotherFileInfoPanel() throws {
+        let browser = BrowserController()
+        browser.session.load(library)
+        XCTAssertTrue(spin { !browser.session.isLoading })
+        let photo = try XCTUnwrap(browser.session.items.first(where: { $0.isPhoto }))
+        let info = FileInfoWindowController()
+        let pending = BlockOperation()
+        var deliver: FileInfoWindowController.ApplicationCompletion?
+        info.applicationLookup = { _, completion in
+            deliver = completion
+            return pending
+        }
+        defer { info.closeForTesting() }
+        info.show(items: [photo], directory: library, browser: browser)
+        XCTAssertTrue(info.openWithAppURLsForTesting.isEmpty)
+        info.showCurrentDirectory(library, items: browser.session.items, volume: .local, browser: browser)
+        XCTAssertTrue(pending.isCancelled)
+        // 即使不可中断的系统查询在取消后仍返回，也不能给文件夹套上旧照片的默认应用。
+        let finish = try XCTUnwrap(deliver)
+        finish([.init(url: library, name: "Late", icon: nil, isDefault: true)])
+        XCTAssertTrue(info.openWithSectionHiddenForTesting)
+        XCTAssertTrue(info.openWithAppURLsForTesting.isEmpty)
+        XCTAssertNil(info.targetUTTypeForTesting)
+        XCTAssertFalse(info.canChangeAllDefaultAppForTesting)
+    }
+
     func testCopyOverridesPendingCutWritesThreePasteboardFormatsAndRespectsExternalClipboard() throws {
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }
@@ -335,10 +481,7 @@ final class RefinementTests: WallTestCase {
         return url
     }
 
-    @MainActor
-    func testVideoFollowsTouchBeforeReleaseButAudioWaitsAndCancelledPageKeepsPlayer() throws {
-        let movie = try makeVideo()
-        let next = try writeJPEG(root.appendingPathComponent("z-still.jpg"))
+    private func makeSilentAudio() throws -> URL {
         let sound = root.appendingPathComponent("silence.wav")
         try autoreleasepool {
             let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1))
@@ -349,6 +492,14 @@ final class RefinementTests: WallTestCase {
             let file = try AVAudioFile(forWriting: sound, settings: format.settings)
             try file.write(from: buffer)
         }
+        return sound
+    }
+
+    @MainActor
+    func testVideoFollowsTouchBeforeReleaseButAudioWaitsAndCancelledPageKeepsPlayer() throws {
+        let movie = try makeVideo()
+        let next = try writeJPEG(root.appendingPathComponent("z-still.jpg"))
+        let sound = try makeSilentAudio()
         let b = BrowserController()
         let window = try XCTUnwrap(b.window)
         window.setFrame(NSRect(x: 70, y: 30, width: 1180, height: 760), display: false)
@@ -368,7 +519,18 @@ final class RefinementTests: WallTestCase {
             window.layoutIfNeeded()
             let player = try XCTUnwrap(detail.playerForTesting)
             let output = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
-            if url == movie { player.currentItem?.add(output) }
+            if url == movie {
+                XCTAssertTrue(player.isMuted)
+                XCTAssertGreaterThan(player.rate, 0)
+                XCTAssertTrue(detail.togglePlayback())
+                player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+                XCTAssertTrue(spin { player.currentTime().seconds < 0.01 })
+                player.currentItem?.add(output)
+            } else {
+                XCTAssertFalse(player.isMuted)
+                XCTAssertTrue(ui.mute.isHidden)
+                XCTAssertEqual(player.rate, 0)
+            }
             let e = SampleGesture()
             let bar = ui.slider
             let start = bar.convert(CGPoint(x: bar.bounds.midX, y: bar.bounds.midY), to: nil)
@@ -477,6 +639,11 @@ final class RefinementTests: WallTestCase {
         let player = try XCTUnwrap(controller.playerForTesting)
         let ui = controller.playbackControlsForTesting
         XCTAssertFalse(ui.bar.isHidden)
+        XCTAssertTrue(player.isMuted)
+        XCTAssertTrue(controller.togglePlayback())
+        XCTAssertEqual(player.rate, 0)
+        XCTAssertTrue(spin { !ui.mute.isEnabled })
+        XCTAssertEqual(ui.mute.toolTip, L("无音轨"))
         XCTAssertEqual(ui.elapsed.stringValue, "0:00")
         XCTAssertEqual(ui.total.stringValue, "0:02")
         for width in [1100, 780, 430, 320, 1100, 1500] {
@@ -492,8 +659,12 @@ final class RefinementTests: WallTestCase {
             XCTAssertGreaterThanOrEqual(ui.button.bounds.width, 40)
             XCTAssertGreaterThanOrEqual(ui.button.bounds.height, 40)
             XCTAssertGreaterThan(ui.slider.bounds.width, canvas.width > 1000 ? 550 : 96)
-            let frames = [ui.button, ui.elapsed, ui.slider, ui.total].map { $0.convert($0.bounds, to: ui.bar) }
-            for frame in frames { XCTAssertTrue(ui.bar.bounds.contains(frame)) }
+            XCTAssertFalse(ui.mute.isHidden)
+            XCTAssertGreaterThanOrEqual(ui.mute.bounds.width, 40)
+            let frames = [ui.button, ui.elapsed, ui.slider, ui.total, ui.mute].map { $0.convert($0.bounds, to: ui.bar) }
+            for (i, frame) in frames.enumerated() {
+                XCTAssertTrue(ui.bar.bounds.contains(frame), "控件 \(i) 的位置 \(frame) 超出播放条 \(ui.bar.bounds)")
+            }
             for (left, right) in zip(frames, frames.dropFirst()) {
                 XCTAssertLessThanOrEqual(left.maxX, right.minX)
             }
@@ -525,7 +696,7 @@ final class RefinementTests: WallTestCase {
         let detail = b.singleControllerForTesting
         XCTAssertTrue(spin { detail.playerForTesting?.currentItem?.status == .readyToPlay })
         let player = try XCTUnwrap(detail.playerForTesting)
-        XCTAssertTrue(detail.togglePlayback())
+        XCTAssertTrue(player.isMuted)
         XCTAssertTrue(spin { player.currentTime().seconds > 0.2 })
         b.stopMediaTasks()
         b.window?.orderOut(nil)
@@ -540,7 +711,7 @@ final class RefinementTests: WallTestCase {
         XCTAssertNil(detail.playerForTesting)
     }
 
-    func testVideoStartsPausedAndPlaybackSeekingAndEndKeepTheView() throws {
+    func testVideoAutoplaysMutedAndPlaybackSeekingAndEndKeepTheView() throws {
         let url = try makeVideo()
         let session = BrowserSession()
         let controller = SinglePhotoViewController(session: session)
@@ -557,12 +728,13 @@ final class RefinementTests: WallTestCase {
         XCTAssertTrue(try XCTUnwrap(controller.transitionContent(for: video)).image === poster)
         XCTAssertTrue(spin { controller.playerForTesting?.currentItem?.status == .readyToPlay })
         let player = try XCTUnwrap(controller.playerForTesting)
-        XCTAssertEqual(player.rate, 0, "Opening a video must not autoplay")
+        XCTAssertTrue(player.isMuted, "打开视频必须先静音")
+        XCTAssertGreaterThan(player.rate, 0, "进入视频后应自动播放")
         controller.canvas.setZoom(2); controller.canvas.moveImage(dx: 110, dy: 60)
         let frame = controller.canvas.imageFrame
-        XCTAssertTrue(controller.togglePlayback())
         XCTAssertTrue(spin { player.currentTime().seconds > 0.1 })
         XCTAssertTrue(controller.togglePlayback())
+        XCTAssertEqual(player.rate, 0)
         player.seek(to: CMTime(seconds: 1, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         XCTAssertTrue(spin { player.currentTime().seconds > 0.8 })
         XCTAssertEqual(controller.canvas.imageFrame, frame)
@@ -809,6 +981,42 @@ final class RefinementTests: WallTestCase {
         try blob.write(to: url)
     }
 
+    func testHeadDNGWithExifAtEOFSkipsUnusedFieldsAndReadsTailOnlyOnce() throws {
+        let jpeg = root.appendingPathComponent("frame.jpg")
+        try writeJPEG(jpeg, width: 900, height: 600, number: 8)
+        let pixels = try Data(contentsOf: jpeg)
+        let tail = 1024 * 1024
+        var file = Data(repeating: 0, count: tail + 58)
+        func put<T: FixedWidthInteger>(_ n: T, _ offset: Int) {
+            withUnsafeBytes(of: n.littleEndian) { file.replaceSubrange(offset..<(offset + $0.count), with: $0) }
+        }
+        func directory(_ offset: Int, _ fields: [(UInt16, UInt16, UInt32, UInt32)]) {
+            put(UInt16(fields.count), offset)
+            for (i, field) in fields.enumerated() {
+                let p = offset + 2 + i * 12
+                put(field.0, p); put(field.1, p+2); put(field.2, p+4); put(field.3, p+8)
+            }
+        }
+        put(UInt32(0x002a4949), 0); put(UInt32(8), 4)
+        directory(8, [(0x0100,4,1,6000), (0x0101,4,1,4000), (0x0112,3,1,8),
+                      (0x0131,2,15,700_000), (0x0201,4,1,4096), (0x0202,4,1,UInt32(pixels.count)),
+                      (0x8769,4,1,UInt32(tail)), (0xC777,4,12,800_000)])
+        directory(tail, [(0x9003,2,20,UInt32(tail+30)), (0xA434,2,8,UInt32(tail+50))])
+        file.replaceSubrange((tail+30)..., with: "2026:07:19 17:30:00\0Lens 35\0".utf8)
+        file.replaceSubrange(4096..<(4096+pixels.count), with: pixels)
+        let url = root.appendingPathComponent("tail-exif.dng")
+        try file.write(to: url)
+        let budget = 512 * 1024 + 58
+        let result = try XCTUnwrap(ThumbnailDecoder.decodeQuickly(
+            url: url, maxPixelSize: 512, network: true, maximumRawBytes: budget))
+        XCTAssertEqual(result.bytesRead, budget)
+        XCTAssertEqual(result.metadata?.captureTimestamp, "2026-07-19 17:30:00")
+        XCTAssertEqual(result.metadata?.lens, "Lens 35")
+        XCTAssertEqual(result.sourceDimensions?.width, 4000)
+        XCTAssertEqual(result.sourceDimensions?.height, 6000)
+        XCTAssertGreaterThan(result.image.height, result.image.width)
+    }
+
     func testOrientedRawPreviewExtractionChunkCancellationAndDualFormatCollageSample() throws {
         // 1. 验证头部 IFD0 与尾部 IFD0 两种 RAW 布局都能只读几百 KiB 提取旋转后的竖构图预览。
         let previewURL = root.appendingPathComponent("raw-embedded-preview.jpg")
@@ -822,6 +1030,14 @@ final class RefinementTests: WallTestCase {
             XCTAssertGreaterThan(fileSize, 3 * 1024 * 1024)
 
             let decoded = try ThumbnailDecoder.decode(url: dng, maxPixelSize: 512)
+            let remote = try ThumbnailDecoder.decode(url: dng, maxPixelSize: 512,
+                readBudget: ThumbnailDecoder.networkReadBudget, network: true)
+            let quick = try XCTUnwrap(ThumbnailDecoder.decodeQuickly(url: dng, maxPixelSize: 512,
+                readBudget: ThumbnailDecoder.networkReadBudget, network: true))
+            XCTAssertEqual(remote.bytesRead, decoded.bytesRead)
+            XCTAssertEqual(quick.bytesRead, decoded.bytesRead)
+            XCTAssertEqual(fingerprint(remote.image), fingerprint(decoded.image))
+            XCTAssertEqual(fingerprint(quick.image), fingerprint(decoded.image))
             XCTAssertLessThan(decoded.bytesRead, 700 * 1024,
                               "\(name) 应只读取头部与 IFD 窗口，不得读完 3 MiB+ 传感器区（实读 \(decoded.bytesRead) 字节）")
             XCTAssertGreaterThan(decoded.image.height, decoded.image.width,
@@ -1195,19 +1411,24 @@ final class RefinementTests: WallTestCase {
         XCTAssertTrue(infoController.openWithTitlesForTesting.first?.contains("（默认）") == true)
         XCTAssertTrue(infoController.feedbackTextForTesting.contains("默认"))
 
-        // 4. 多选同格式文件：0ms 汇总总字节数并保留该格式的打开方式设置；混选文件夹时隐藏打开方式。
+        // 4. 混选文件夹时，在后台计算所有子目录，隐藏打开方式。
         browser.session.setSelection(IndexSet([0, 1, 2]))
         browser.showFileInfo()
         XCTAssertEqual(infoController.windowTitleForTesting, "3 个项目 简介")
+        XCTAssertTrue(spin { !infoController.measuringForTesting })
         let multiFields = Dictionary(uniqueKeysWithValues: infoController.summaryFieldsForTesting)
         XCTAssertTrue(multiFields["总大小"]?.contains("字节") == true)
+        XCTAssertTrue(infoController.openWithSectionHiddenForTesting)
 
-        // 5. 当前文件夹简介：隐藏打开方式，0ms 统计当前层清单大小。
+        // 5. 当前文件夹简介：初始状态不能把直属项目大小展示为总大小。
         browser.showCurrentFolderInfo()
         XCTAssertTrue(infoController.openWithSectionHiddenForTesting)
+        XCTAssertTrue(infoController.measuringForTesting)
+        XCTAssertTrue(spin { !infoController.measuringForTesting })
         let folderFields = Dictionary(uniqueKeysWithValues: infoController.summaryFieldsForTesting)
         XCTAssertEqual(folderFields["种类"], "文件夹")
-        XCTAssertTrue(folderFields["大小"]?.contains("当前层") == true)
+        XCTAssertEqual(folderFields["包含"], "14 个文件、1 个文件夹")
+        XCTAssertTrue(folderFields["大小"]?.contains("字节") == true)
     }
 
     @MainActor
@@ -1385,6 +1606,57 @@ final class RefinementTests: WallTestCase {
 
 extension RefinementTests {
     @MainActor
+    func testApproximateSeekAlwaysFinishesExactlyWhenTheThumbStopsOrLifts() throws {
+        for lift in [true, false] {
+            var precise = [Bool]()
+            var targets = [Double]()
+            var callbacks = [(Bool) -> Void]()
+            var result: Bool?
+            func record(exact: Bool) -> VideoScrubber.Seek {
+                { time, callback in
+                    precise.append(exact)
+                    targets.append(time.seconds)
+                    callbacks.append(callback)
+                }
+            }
+            let scrub = VideoScrubber(origin: 0, rate: 1, network: true, availability: { _ in .ready },
+                seek: record(exact: true), previewSeek: record(exact: false), interrupt: { XCTFail("unexpected interrupt") })
+            scrub.onFinish = { result = $0 }
+            scrub.move(to: 20)
+            XCTAssertEqual(precise, [false])
+            if lift { scrub.finish(at: 20) }
+            callbacks[0](true)
+            guard spin(seconds: 1, until: { callbacks.count == 2 }) else { return XCTFail("少了精确定位") }
+            XCTAssertEqual(precise, [false, true])
+            XCTAssertEqual(targets, [20, 20])
+            XCTAssertNil(result)
+            callbacks[1](true)
+            if !lift { scrub.finish(at: 20) }
+            XCTAssertEqual(result, true)
+            XCTAssertEqual(callbacks.count, 2)
+        }
+    }
+
+    @MainActor
+    func testOneFailedPreviewCanRecoverWithoutLiftingAndOnlySeeksLatestPosition() {
+        var targets = [Double]()
+        var callbacks = [(Bool) -> Void]()
+        let scrub = VideoScrubber(origin: 1, rate: 0, network: true, availability: { _ in .ready },
+            seek: { time, callback in targets.append(time.seconds); callbacks.append(callback) },
+            interrupt: {})
+        scrub.move(to: 2)
+        callbacks[0](false)
+        for i in 3...50 { scrub.move(to: Double(i)) }
+        XCTAssertEqual(targets, [2])
+        guard spin(seconds: 1, until: { callbacks.count == 2 }) else { return XCTFail("缓冲后没有重试最新位置") }
+        XCTAssertEqual(targets, [2, 50])
+        callbacks[1](true)
+        XCTAssertFalse(scrub.isWaiting)
+        scrub.finish(at: 50)
+        XCTAssertEqual(targets.count, 2)
+    }
+
+    @MainActor
     func testSlowSeekSkipsObsoleteTargetsAndNeverQueuesBehindTheThumb() throws {
         var submitted: [Double] = []
         var callbacks: [(Bool) -> Void] = []
@@ -1496,7 +1768,7 @@ extension RefinementTests {
             e.time += 0.02
             window.sendEvent(e)
         }
-        player.play()
+        XCTAssertTrue(player.isMuted)
         XCTAssertTrue(spin { player.currentTime().seconds > 0.12 })
         slide(.began, 0.34)
         slide(.changed, 0.13)
@@ -1581,5 +1853,79 @@ extension RefinementTests {
         XCTAssertTrue(detail.playbackControlsForTesting.bar.isHidden)
         XCTAssertFalse(detail.videoScrubActiveForTesting)
         XCTAssertEqual(b.session.currentURL, url)
+    }
+}
+
+extension RefinementTests {
+    @MainActor
+    func testSoundButtonOnlyAffectsCurrentMovieAndNeverStartsPausedPlayback() async throws {
+        let movie = AVURLAsset(url: try makeVideo())
+        let audio = AVURLAsset(url: try makeSilentAudio())
+        let composition = AVMutableComposition()
+        for (asset, type) in [(movie, AVMediaType.video), (audio, .audio)] {
+            let tracks = try await asset.loadTracks(withMediaType: type)
+            let source = try XCTUnwrap(tracks.first)
+            let target = try XCTUnwrap(composition.addMutableTrack(withMediaType: type, preferredTrackID: kCMPersistentTrackID_Invalid))
+            try target.insertTimeRange(CMTimeRange(start: .zero, duration: CMTime(seconds: 2, preferredTimescale: 600)),
+                                       of: source, at: .zero)
+        }
+        let first = root.appendingPathComponent("A.mov")
+        let second = root.appendingPathComponent("B.mov")
+        let export = try XCTUnwrap(AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough))
+        try await export.export(to: first, as: .mov)
+        try fm.copyItem(at: first, to: second)
+        let browser = BrowserController()
+        browser.showWindow(nil)
+        defer { browser.stopMediaTasks(); browser.window?.orderOut(nil) }
+        let detail = browser.singleControllerForTesting
+        let ui = detail.playbackControlsForTesting
+        func waitFor(_ condition: () -> Bool) async throws {
+            let deadline = Date().addingTimeInterval(5)
+            while !condition() && Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
+            XCTAssertTrue(condition())
+        }
+        browser.open(root)
+        try await waitFor { !browser.scanning }
+        browser.session.select(first)
+        browser.openSelection()
+        try await waitFor { detail.playerForTesting?.currentTime().seconds ?? 0 > 0.1 }
+        let player = try XCTUnwrap(detail.playerForTesting)
+        XCTAssertTrue(player.isMuted)
+        XCTAssertFalse(ui.mute.isHidden)
+        XCTAssertTrue(ui.mute.isEnabled)
+        XCTAssertEqual(ui.mute.accessibilityLabel(), L("解除静音"))
+        browser.window?.layoutIfNeeded()
+        let mutedFrame = ui.mute.convert(ui.mute.bounds, to: ui.bar)
+        XCTAssertTrue(ui.bar.bounds.contains(mutedFrame))
+        XCTAssertEqual(mutedFrame.width, 40, accuracy: 0.5)
+        XCTAssertEqual(mutedFrame.height, 40, accuracy: 0.5)
+        XCTAssertTrue(detail.togglePlayback())
+        let position = player.currentTime().seconds
+        ui.mute.performClick(nil)
+        XCTAssertFalse(player.isMuted)
+        XCTAssertEqual(ui.mute.accessibilityLabel(), L("静音"))
+        browser.window?.layoutIfNeeded()
+        XCTAssertEqual(ui.mute.convert(ui.mute.bounds, to: ui.bar), mutedFrame)
+        XCTAssertEqual(player.rate, 0)
+        XCTAssertEqual(player.currentTime().seconds, position, accuracy: 0.05)
+        detail.showSelection()
+        XCTAssertTrue(detail.playerForTesting === player)
+        XCTAssertFalse(player.isMuted)
+        XCTAssertEqual(player.rate, 0)
+        ui.mute.performClick(nil)
+        XCTAssertTrue(player.isMuted)
+        XCTAssertTrue(detail.togglePlayback())
+        ui.mute.performClick(nil)
+        XCTAssertFalse(player.isMuted)
+        XCTAssertGreaterThan(player.rate, 0)
+        browser.session.select(second)
+        try await waitFor { detail.playerForTesting !== player && (detail.playerForTesting?.currentTime().seconds ?? 0) > 0.1 }
+        XCTAssertEqual(player.rate, 0)
+        XCTAssertTrue(try XCTUnwrap(detail.playerForTesting).isMuted)
+        XCTAssertEqual(ui.mute.toolTip, L("解除静音"))
+        XCTAssertGreaterThan(try XCTUnwrap(detail.playerForTesting).rate, 0)
+        browser.goBack()
+        XCTAssertNil(detail.playerForTesting)
+        XCTAssertTrue(ui.mute.isHidden)
     }
 }

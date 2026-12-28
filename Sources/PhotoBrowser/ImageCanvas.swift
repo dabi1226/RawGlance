@@ -11,10 +11,15 @@ final class ImageCanvas: AppearanceAwareView, NSDraggingSource {
     var onExit: (() -> Void)?
     var onZoomChanged: (() -> Void)?
     var onMagnificationChanged: (() -> Void)?
+    var onDetailChanged: (() -> Void)?
     private let imageLayer = CALayer()
+    private let detailLayer = CALayer()
+    private(set) var detailSource: DNGDetail?
+    private(set) var detailPixels: CGRect?
     private static let arrivalKey = "RawGlance.removalArrival"
     private static let focusKey = "RawGlance.focusZoom"
     private let videoLayer = AVPlayerLayer()
+    private var firstFrame: NSKeyValueObservation?
     private var videoSize: CGSize?
     private var previousBounds = CGRect.zero
     private var contentSize: CGSize? {
@@ -94,16 +99,17 @@ final class ImageCanvas: AppearanceAwareView, NSDraggingSource {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     func display(_ image: CGImage?, name: String? = nil, resetTransform: Bool = true, url: URL? = nil,
-                 sourcePixelSize: CGSize? = nil) {
+                 sourcePixelSize: CGSize? = nil, detail: DNGDetail? = nil) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if image == nil || displayedURL != url { imageLayer.removeAnimation(forKey: Self.arrivalKey) }
         let center = resetTransform || displayedImage == nil ? nil : normalizedCenter
         if resetTransform { resetZoomState() }
-        videoLayer.player = nil; videoLayer.isHidden = true; videoSize = nil
+        detachVideo()
         displayedImage = image
         self.sourcePixelSize = sourcePixelSize
         displayedURL = image == nil ? nil : url ?? displayedURL
+        setDetailSource(image == nil ? nil : detail)
         imageLayer.contents = image
         positionImage(keeping: center)
         CATransaction.commit()
@@ -120,10 +126,33 @@ final class ImageCanvas: AppearanceAwareView, NSDraggingSource {
         let center = changed ? nil : normalizedCenter
         if changed { resetZoomState() }
         sourcePixelSize = nil
-        displayedImage = nil; imageLayer.contents = nil
+        setDetailSource(nil)
+        displayedImage = nil
+        // Keep the same file's poster under the layer until AVFoundation has
+        // an actual video frame. A ready AVPlayerItem alone is too early.
+        if changed { imageLayer.contents = nil }
         videoSize = size; displayedURL = url
         videoLayer.player = player; videoLayer.isHidden = false
+        if imageLayer.contents != nil {
+            firstFrame = videoLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self, weak player] layer, _ in
+                guard layer.isReadyForDisplay else { return }
+                DispatchQueue.main.async {
+                    guard let self, let player, self.videoLayer.player === player,
+                          self.videoLayer.isReadyForDisplay else { return }
+                    self.firstFrame = nil
+                    withoutLayerActions { self.imageLayer.contents = nil }
+                }
+            }
+        }
         positionImage(keeping: center)
+    }
+
+    func detachVideo() {
+        guard videoSize != nil else { return }
+        firstFrame = nil
+        videoLayer.isHidden = true
+        videoLayer.player = nil
+        videoSize = nil
     }
 
     /// Never keep the deleted photograph under a new title, even for a frame.
@@ -196,6 +225,50 @@ final class ImageCanvas: AppearanceAwareView, NSDraggingSource {
         return max(sourcePixelSize.width, sourcePixelSize.height) / pixels
     }
 
+    var maximumZoom: CGFloat {
+        guard let pixelZoom, detailSource != nil || MediaLimits.previewSide(for: sourcePixelSize) > MediaLimits.previewSide
+        else { return 8 }
+        return min(128, max(8, pixelZoom))
+    }
+
+    // The bitmap uses a top-left origin. This layer uses the window's bottom-left origin.
+    var visibleDetailPixels: CGRect? {
+        guard let size = detailSource?.size, zoom > 1, let pixelZoom, zoom >= pixelZoom * 0.45,
+              !imageFrame.isEmpty, !isMagnifying else { return nil }
+        let rect = bounds.intersection(imageFrame)
+        guard !rect.isEmpty else { return nil }
+        let x = size.width / imageFrame.width, y = size.height / imageFrame.height
+        return CGRect(x: (rect.minX - imageFrame.minX) * x, y: (imageFrame.maxY - rect.maxY) * y,
+                      width: rect.width * x, height: rect.height * y)
+    }
+
+    private func setDetailSource(_ source: DNGDetail?) {
+        guard source !== detailSource else { return }
+        detailSource = nil
+        showDetail(nil)
+        onDetailChanged?()
+        detailSource = source
+    }
+
+    func showDetail(_ patch: DNGDetail.Patch?) {
+        withoutLayerActions {
+            detailPixels = patch?.pixels
+            detailLayer.contents = patch?.image
+            if patch != nil {
+                if detailLayer.superlayer == nil { imageLayer.addSublayer(detailLayer) }
+                positionDetail()
+            } else { detailLayer.removeFromSuperlayer() }
+        }
+    }
+
+    private func positionDetail() {
+        guard let rect = detailPixels, let size = detailSource?.size else { return }
+        let x = imageLayer.bounds.width / size.width, y = imageLayer.bounds.height / size.height
+        detailLayer.contentsScale = imageLayer.contentsScale
+        detailLayer.frame = CGRect(x: rect.minX * x, y: (size.height - rect.maxY) * y,
+                                   width: rect.width * x, height: rect.height * y)
+    }
+
     private func positionImage(keeping center: CGPoint? = nil) {
         imageLayer.contentsScale = window?.backingScaleFactor ?? 2
         let fit = fitSize
@@ -214,14 +287,22 @@ final class ImageCanvas: AppearanceAwareView, NSDraggingSource {
         var frame = CGRect(x: bounds.midX - size.width / 2 + pan.x + overscroll.x,
             y: bounds.midY - size.height / 2 + pan.y + overscroll.y, width: size.width, height: size.height)
         let scale = imageLayer.contentsScale
-        if let image = displayedImage, abs(size.width * scale - CGFloat(image.width)) < 0.001,
-           abs(size.height * scale - CGFloat(image.height)) < 0.001 {
+        // A 10,000 x 1 image still needs one physical scanline at fit.
+        if frame.width * scale < 1 { frame.size.width = 1 / scale; frame.origin.x = bounds.midX - 0.5 / scale }
+        if frame.height * scale < 1 { frame.size.height = 1 / scale; frame.origin.y = bounds.midY - 0.5 / scale }
+        imageLayer.contentsGravity = detailSource != nil || min(size.width, size.height) * scale <= 1 ? .resize : .resizeAspect
+        if let image = displayedImage, abs(size.width * scale - (detailSource?.size.width ?? CGFloat(image.width))) < 0.001,
+           abs(size.height * scale - (detailSource?.size.height ?? CGFloat(image.height))) < 0.001 {
             // A half-pixel origin softens a perfectly focused edge at 1:1.
             frame.origin.x = (frame.minX * scale).rounded() / scale
             frame.origin.y = (frame.minY * scale).rounded() / scale
         }
         imageLayer.frame = frame
         videoLayer.frame = imageLayer.frame
+        if detailSource != nil {
+            positionDetail()
+            onDetailChanged?()
+        }
         if center != nil, let anchor = pinch?.anchor {
             let point = contentPoint(at: anchor)
             pinch?.contentPoint = point
@@ -238,7 +319,7 @@ final class ImageCanvas: AppearanceAwareView, NSDraggingSource {
         stopFocusAnimation()
         cancelScrolling()
         imageLayer.removeAnimation(forKey: Self.arrivalKey)
-        let newZoom = min(8, max(1, value))
+        let newZoom = min(maximumZoom, max(1, value))
         let point = anchor ?? CGPoint(x: bounds.midX, y: bounds.midY)
         let factor = newZoom / zoom
         pan = CGPoint(x: (point.x - bounds.midX) * (1 - factor) + pan.x * factor,
@@ -458,7 +539,7 @@ final class ImageCanvas: AppearanceAwareView, NSDraggingSource {
         gesture.amount += delta
         let desired = gesture.zoom * (1 + gesture.amount)
         let atFit = zoom == 1
-        zoom = max(1, min(8, desired))
+        zoom = max(1, min(maximumZoom, desired))
         overscale = 1 + SwipeMotion.rubberBand(desired / zoom - 1, limit: 0.09)
         let size = fitSize
         pan = CGPoint(x: gesture.anchor.x - bounds.midX + (0.5 - gesture.contentPoint.x) * size.width * zoom * overscale,
@@ -478,7 +559,7 @@ final class ImageCanvas: AppearanceAwareView, NSDraggingSource {
     override func smartMagnify(with event: NSEvent) {
         guard !isMagnifying, mouseStart == nil, contentSize != nil else { return }
         let original = pixelZoom ?? 0
-        let target = original > 1.05 ? min(8, original) : 2
+        let target = original > 1.05 ? min(maximumZoom, original) : 2
         let value: CGFloat = zoom > 1 ? 1 : target
         interruptFocusAnimation()
         let from = imageFrame
@@ -509,7 +590,7 @@ final class ImageCanvas: AppearanceAwareView, NSDraggingSource {
         let frame = layer.presentation()?.frame ?? imageFrame
         stopFocusAnimation()
         guard fitSize.width > 0, !frame.isEmpty else { return }
-        zoom = max(1, min(8, frame.width / fitSize.width))
+        zoom = max(1, min(maximumZoom, frame.width / fitSize.width))
         pan = CGPoint(x: frame.midX - bounds.midX, y: frame.midY - bounds.midY)
         updateTransform()
     }

@@ -1,11 +1,7 @@
-" · 双击打开文件夹" = " · Haz doble clic para abrir la carpeta";
-" · 双击用默认应用打开" = " · Haz doble clic para abrir con la app predeterminada";
-" · 系统无法直接播放，双击用默认应用打开" = " · macOS no puede reproducir el archivo. Haz doble clic para abrirlo con la app predeterminada.";
 "%@ / %@ 项" = "%@ / %@ elementos";
 "%@ mm（等效）" = "%@ mm equiv.";
 "%@ · 释放 %@" = "%@ · %@ liberados";
 "%@ 个其他文件" = "%@ archivos de otro tipo";
-"%@ 个子文件夹" = "%@ subcarpetas";
 "%@ 个文件" = "%@ archivos";
 "%@ 个文件夹" = "%@ carpetas";
 "%@ 个文件未能读取" = "Archivos que no se pudieron leer: %@";
@@ -17,6 +13,7 @@
 "%@ 位" = "%@ bits";
 "%@ 位/通道" = "%@ bits/canal";
 "%@ 声道" = "%@ canales";
+"%@ 字节" = "%@ bytes";
 "%@ 张" = "%@";
 "%@ 张 RAW" = "%@ archivos RAW";
 "%@ 张图片" = "%@ imágenes";
@@ -33,18 +30,16 @@
 "%@说明" = "Acerca de %@";
 "%@（%@ 字节）" = "%@ (%@ bytes)";
 "%@（.%@）" = "%@ (.%@)";
-"%@（1 字节）" = "%@ (1 byte)";
-"%@（不含所选子文件夹内部大小）" = "%@ (sin el contenido de las carpetas)";
-"%@（当前层 %@）" = "%@ (%@ en esta carpeta)";
+"%@（统计不完整）" = "%@ (total parcial)";
 "%@（默认）" = "%@ (por omisión)";
 "%@，清理未完成" = "%@ · Borrado incompleto";
 "1 个其他文件" = "1 archivo de otro tipo";
-"1 个子文件夹" = "1 subcarpeta";
 "1 个文件" = "1 archivo";
 "1 个文件夹" = "1 carpeta";
 "1 个视频" = "1 vídeo";
 "1 个音频" = "1 archivo de audio";
 "1 声道" = "1 canal";
+"1 字节" = "1 byte";
 "1 张 RAW" = "1 archivo RAW";
 "1 张图片" = "1 imagen";
 "3 张" = "3";
@@ -98,6 +93,7 @@
 "修改" = "Modificado";
 "修改日期" = "Fecha de modificación";
 "修改时间" = "Modificación";
+"停止" = "Detener";
 "停止实况" = "Detener Live Photo";
 "像素" = "Megapíxeles";
 "元数据" = "Metadatos";
@@ -148,6 +144,7 @@
 "原始" = "Original";
 "双芯片彩色区域传感器" = "Sensor de color de dos chips";
 "取消" = "Cancelar";
+"另有 %@ 项操作失败，不会永久删除。" = "Falló la operación para otros %@ elementos. No se eliminarán permanentemente.";
 "取消加载" = "Cancelar carga";
 "取消检查" = "Cancelar comprobación";
 "只能在原文件夹内改名" = "Cambia el nombre del elemento en su carpeta original.";
@@ -163,6 +160,8 @@
 "图像描述" = "Descripción de imagen";
 "图片" = "Imágenes";
 "图片损坏或无法解码" = "La imagen está dañada o no se puede decodificar";
+"在上层文件夹中显示" = "Mostrar en la carpeta contenedora";
+"在终端中打开" = "Abrir en Terminal";
 "在访达中显示" = "Mostrar en el Finder";
 "场景类型" = "Tipo de escena";
 "坐标" = "Coordenadas";
@@ -203,6 +202,7 @@
 "对焦点" = "Punto AF";
 "对焦距离" = "Dist. de enfoque";
 "将 %@ 项移到废纸篓" = "Trasladar %@ elementos a la papelera";
+"将“%@”拷贝为路径名称" = "Copiar “%@” como ruta";
 "将清除此文件夹及其子文件夹的缩略图与拍摄信息缓存%@和目录清单，再重新读取。原文件不受影响。" = "Se borrarán y volverán a cargar las miniaturas, los metadatos%@ y los listados de esta carpeta y sus subcarpetas. Los originales se conservarán.";
 "将清除此范围内的缩略图、拍摄信息缓存和目录清单。原图不受影响。" = "Se borrarán las miniaturas, los datos de captura y las listas de estas carpetas guardados en caché. Los originales no se modificarán.";
 "将磁盘缓存上限降至 %@ GiB？" = "¿Reducir el límite de la caché en disco a %@ GiB?";
@@ -222,7 +222,6 @@
 "已取消路径检查" = "Comprobación cancelada";
 "已复制" = "Copiado";
 "已复制 EXIF" = "EXIF copiado";
-"已复制当前路径" = "Ruta actual copiada";
 "已复制路径" = "Ruta copiada";
 "已应用" = "Aplicado";
 "已拷贝 %@ 条路径" = "Rutas copiadas · %@";
@@ -257,6 +256,7 @@
 "感光度" = "Sensibilidad ISO";
 "感光方式" = "Tipo de sensor";
 "所在文件夹" = "Carpeta";
+"所选项目" = "Selección";
 "手动" = "Manual";
 "手动曝光" = "Exposición manual";
 "打开" = "Abrir";
@@ -289,6 +289,14 @@
 "撤销" = "Deshacer";
 "撤销%@" = "Deshacer «%@»";
 "播放/暂停" = "Reproducir/Pausar";
+"文件夹 · 当前层 %@ 项" = "Carpeta · %@ ítems en este nivel";
+"文件夹 · 当前层 1 项" = "Carpeta · 1 ítem en este nivel";
+"无法在终端中打开：%@" = "No se ha podido abrir en Terminal: %@";
+"正在计算…" = "Calculando…";
+"解除静音" = "Activar sonido";
+"计算总大小" = "Calcular tamaño total";
+"静音" = "Silenciar";
+"无音轨" = "Sin pista de audio";
 "播放实况" = "Reproducir Live Photo";
 "操作失败：%@" = "No se pudo completar la operación: %@";
 "收起" = "Contraer";
@@ -304,8 +312,6 @@
 "文件大小" = "Tamaño de archivo";
 "文件大小已改变，拷贝未完成" = "El tamaño del archivo cambió. La copia está incompleta.";
 "文件夹" = "Carpeta";
-"文件夹 · %@ 项" = "Carpeta · %@ ítems";
-"文件夹 · 1 项" = "Carpeta · 1 ítem";
 "文件夹不可用" = "Carpeta no disponible";
 "文件夹为空" = "Carpeta vacía";
 "文件夹已变化，无法撤销或重做" = "La carpeta ha cambiado. No se puede deshacer ni rehacer la operación.";
@@ -424,7 +430,6 @@
 "正在清理缓存…" = "Borrando caché…";
 "正在校验副本 %@：%@" = "Verificando copia %@: %@";
 "正在移到废纸篓 %@：%@" = "Trasladando a la papelera %@ — %@";
-"正在统计直属项目…" = "Contando ítems en esta carpeta…";
 "正在补读拍摄信息" = "Leyendo metadatos pendientes";
 "正在补读拍摄信息…" = "Leyendo metadatos pendientes…";
 "正在读取…" = "Cargando…";
@@ -485,7 +490,6 @@
 "清除缓存" = "Borrar caché";
 "源文件" = "Archivo de origen";
 "源文件已经变化" = "El archivo de origen ha cambiado.";
-"点上级目录跳转，点当前目录或空白处输入路径，右键复制" = "Haz clic en una carpeta superior para abrirla. Para escribir una ruta, pulsa la carpeta actual o un espacio vacío. Haz clic secundario para copiar.";
 "点测光" = "Puntual";
 "焦距" = "Distancia focal";
 "照片预览，方向键翻页，滚轮或双指捏合缩放" = "Vista previa. Usa las flechas para cambiar de foto y la rueda o dos dedos para ajustar el zoom.";
@@ -544,6 +548,7 @@
 "缩略图" = "Miniaturas";
 "缩略图 %@ 张 · 读取 %@" = "Miniaturas · %@ · Lectura %@";
 "缩略图缓存索引损坏。" = "El índice de la caché de miniaturas está dañado.";
+"网络共享已断开，请在访达中重新连接。" = "El recurso compartido se desconectó. Vuelve a conectarlo en el Finder.";
 "网络共享卷" = "Volumen de red";
 "网络共享（%@）" = "Recurso de red (%@)";
 "自动" = "Automático";
@@ -657,3 +662,16 @@
 "默认用「%@」打开 %@ 文件？" = "¿Usar «%@» por omisión para los archivos %@?";
 "，%@ 项失败" = ", errores: %@";
 "，部分内容已处理" = ", con cambios parciales";
+"图片超出预览上限" = "La imagen supera el límite de vista previa";
+"图片过大，未找到可用的内嵌预览" = "La imagen es demasiado grande y no tiene una vista previa integrada válida";
+"视频尺寸超出 8K 预览上限" = "El vídeo supera el límite de vista previa de 8K";
+"读取超时，已停止本次预览" = "Tiempo de lectura agotado. Vista previa detenida.";
+"原图 %@（%@） · 局部原始像素 %@ px" = "Original %@ (%@) · Región a resolución completa %@ px";
+"读取超时，请稍后重试" = "Tiempo de lectura agotado. Inténtalo de nuevo más tarde.";
+"读取结果过大，已停止处理" = "La lectura se detuvo porque el resultado era demasiado grande.";
+"读取期间文件已更改" = "El archivo cambió durante la lectura.";
+"继续检查实况（%@）" = "Comprobar los vídeos restantes (%@)";
+"解码所需内存超出预览预算" = "La decodificación supera el límite de memoria de la vista previa";
+"已达到本次预览的读取上限" = "Se alcanzó el límite de lectura de esta vista previa";
+"原图 %@（%@） · 网络取样 %@ px" = "Original %@ (%@) · Muestra de red %@ px";
+"无法计算总大小" = "No se pudo calcular el tamaño total";

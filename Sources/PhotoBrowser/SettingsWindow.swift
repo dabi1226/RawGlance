@@ -113,15 +113,28 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
 
     private func confirm(_ request: CacheSettingsModel.Confirmation) {
         guard let window = settingsWindow, window.isVisible else { model.cancelConfirmation(); return }
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = request.title
-        alert.informativeText = request.detail
-        alert.beginConfirmation(for: window.attachedSheet ?? window, action: request.action, destructive: true) { [weak self] confirmed in
-            if confirmed {
-                self?.model.confirm()
-            } else {
-                self?.model.cancelConfirmation()
+        let parent = window.attachedSheet ?? window
+        // Finish SwiftUI's button transaction before AppKit presents the
+        // sheet. Otherwise the destructive button appears after the sheet.
+        DispatchQueue.main.async { [weak self, weak parent] in
+            guard let self, self.model.confirmation?.id == request.id else { return }
+            guard let window = self.settingsWindow, window.isVisible,
+                  let parent, parent.isVisible, (window.attachedSheet ?? window) === parent,
+                  parent.attachedSheet == nil else {
+                self.model.cancelConfirmation()
+                return
+            }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = request.title
+            alert.informativeText = request.detail
+            alert.beginConfirmation(for: parent, action: request.action, destructive: true) { [weak self] confirmed in
+                guard let self, self.model.confirmation?.id == request.id else { return }
+                if confirmed {
+                    self.model.confirm()
+                } else {
+                    self.model.cancelConfirmation()
+                }
             }
         }
     }

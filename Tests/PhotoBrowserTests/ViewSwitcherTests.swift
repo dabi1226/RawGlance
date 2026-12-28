@@ -278,17 +278,26 @@ final class BrowserInteractionTests: WallTestCase {
     @MainActor
     func testEmptySearchAndFolderInfoUseDifferentScopes() throws {
         let browser = BrowserController()
+        let empty = library.appendingPathComponent("folder.jpg", isDirectory: true)
+        let nested = empty.appendingPathComponent("nested.xmp")
+        try Data(repeating: 0, count: 617).write(to: nested)
         browser.open(library)
         defer { FileInfoWindowController.shared.closeForTesting(); browser.window?.orderOut(nil) }
         XCTAssertTrue(spin { !browser.scanning })
-        let files = browser.session.items.filter { !$0.isDirectory }.count
+        let direct = browser.session.items.filter { !$0.isDirectory }
+        let total = direct.reduce(Int64(617)) { $0 + $1.size }
         browser.session.searchText = "no-such-frame"
         XCTAssertEqual(browser.emptyTitleForTesting, "没有搜索结果")
         XCTAssertTrue(browser.session.items.isEmpty)
         browser.showCurrentFolderInfo()
-        let fields = Dictionary(uniqueKeysWithValues: FileInfoWindowController.shared.summaryFieldsForTesting)
-        XCTAssertTrue(fields["大小"]?.contains("当前层 \(files) 个文件") == true, "\(fields)")
-        let empty = library.appendingPathComponent("folder.jpg", isDirectory: true)
+        let info = FileInfoWindowController.shared
+        XCTAssertTrue(spin { !info.measuringForTesting })
+        let fields = Dictionary(uniqueKeysWithValues: info.summaryFieldsForTesting)
+        // 还要包含夹具中的隐藏文件和子目录里的 XMP，不能拿筛选后的空列表算大小。
+        XCTAssertEqual(fields["包含"], "\(direct.count + 2) 个文件、1 个文件夹")
+        XCTAssertTrue(fields["大小"]?.contains(NumberFormatter.localizedString(from: NSNumber(value: total),
+                                                                            number: .decimal)) == true, "\(fields)")
+        try fm.removeItem(at: nested)
         browser.open(empty)
         XCTAssertTrue(spin { !browser.scanning })
         XCTAssertEqual(browser.emptyTitleForTesting, "文件夹为空")
@@ -563,5 +572,51 @@ final class FileShortcutTests: WallTestCase {
         XCTAssertFalse(browser.validateMenuItem(trash))
         browser.selectAllItems()
         XCTAssertEqual(browser.session.selection, original)
+    }
+}
+
+extension BrowserInteractionTests {
+    @MainActor
+    func testCacheConfirmationWaitsForClickAndIgnoresStaleRequests() throws {
+        let settings = SettingsWindowController()
+        let cache = ThumbnailCache(root: root.appendingPathComponent("sheet-cache"), byteLimit: 5 * 1_073_741_824)
+        let index = DirectoryIndexCache(root: root.appendingPathComponent("sheet-index"))
+        let model = CacheSettingsModel(cache: cache, index: index)
+        model.presentConfirmation = settings.model.presentConfirmation
+        settings.model = model
+        settings.show(selecting: .cache)
+        let window = try XCTUnwrap(NSApp.windows.first { $0.delegate === settings })
+        defer { window.close() }
+
+        model.requestClearSubtree(library.path)
+        let obsolete = try XCTUnwrap(model.confirmation?.id)
+        XCTAssertNil(window.attachedSheet, "弹窗必须等按钮的点击处理结束")
+        model.cancelConfirmation()
+        model.requestClearAll()
+        let fresh = try XCTUnwrap(model.confirmation?.id)
+        XCTAssertNotEqual(obsolete, fresh)
+        model.requestClearSubtree(library.path)
+        XCTAssertEqual(model.confirmation?.id, fresh, "连点不能替换待确认的目标")
+        XCTAssertTrue(spin { window.attachedSheet?.defaultButtonCell != nil })
+        let alert = try XCTUnwrap(window.attachedSheet)
+        XCTAssertEqual(alert.defaultButtonCell?.title, L("取消"))
+        func descendants(_ view: NSView) -> [NSView] {
+            [view] + view.subviews.flatMap { descendants($0) }
+        }
+        let buttons = descendants(try XCTUnwrap(alert.contentView)).compactMap { $0 as? NSButton }
+        let action = try XCTUnwrap(buttons.first(where: { $0.hasDestructiveAction }))
+        XCTAssertEqual(action.title, L("清空缓存"))
+        XCTAssertTrue(action.keyEquivalent.isEmpty)
+        window.endSheet(alert, returnCode: .alertFirstButtonReturn)
+        XCTAssertTrue(spin { window.attachedSheet == nil && model.confirmation == nil })
+        XCTAssertFalse(model.busy)
+        model.draft.diskGiB = 0
+        model.requestApply()
+        XCTAssertNotNil(model.confirmation)
+        window.close()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertNil(window.attachedSheet)
+        XCTAssertNil(model.confirmation)
+        XCTAssertEqual(cache.currentByteLimit, 5 * 1_073_741_824)
     }
 }

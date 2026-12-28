@@ -31,6 +31,138 @@ final class GridFileTransitionTests: WallTestCase {
     }
 
     @MainActor
+    func testWatcherInsertionAndRemovalMoveDisplayedTilesWithoutTakingSelection() throws {
+        let b = try makeBrowser()
+        defer { b.window?.orderOut(nil) }
+        let wall = b.gridController
+        let original = b.session.items
+        let selected = try XCTUnwrap(b.session.currentURL)
+        let offset = wall.collection.visibleRect.minY
+        let file = library.appendingPathComponent("000.jpg")
+        let incoming = try writeJPEG(root.appendingPathComponent("incoming.jpg"), width: 80, height: 50)
+        let oldCell = try cell(wall, at: 2)
+        let origin = oldCell.view.frame.midX
+        XCTAssertNotNil(oldCell.displayedContent(for: original[2])?.image)
+        // An evicted cache entry must not make an already displayed survivor blink.
+        ThumbnailMemoryStore.shared.removeAll()
+        let refresh = b.session.onChange
+        var hadImageOnPublication: Bool?
+        b.session.onChange = { [weak b] in
+            refresh?()
+            guard let b, b.session.items.count == original.count + 1, hadImageOnPublication == nil else { return }
+            let view = wall.collection.item(at: IndexPath(item: 3, section: 0)) as? MediaGridItem
+            hadImageOnPublication = view?.displayedContent(for: original[2])?.image != nil
+        }
+        defer { b.session.onChange = refresh }
+        try fm.moveItem(at: incoming, to: file)
+        XCTAssertTrue(spin(seconds: 6) { b.session.index(of: file) == 1 })
+        XCTAssertEqual(hadImageOnPublication, true)
+        XCTAssertEqual(b.session.currentURL, selected)
+        XCTAssertTrue(wall.fileTransition.isAnimating)
+        let pushed = try cell(wall, at: 3)
+        let layer = try XCTUnwrap(pushed.view.layer)
+        let appearing = try XCTUnwrap(try cell(wall, at: 1).view.layer)
+        let final = pushed.view.frame.midX
+        XCTAssertGreaterThan(final, origin)
+        CATransaction.flush()
+        var xs: [CGFloat] = []
+        var sawInsert = false
+        let limit = CACurrentMediaTime() + 1
+        while wall.fileTransition.isAnimating && CACurrentMediaTime() < limit {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.008))
+            XCTAssertEqual(wall.collection.visibleRect.minY, offset, accuracy: 0.5)
+            XCTAssertEqual(pushed.representedURL, selected)
+            if let opacity = appearing.presentation()?.opacity, opacity > 0 && opacity < 1 { sawInsert = true }
+            if let current = layer.presentation() {
+                let x = final + current.position.x - layer.position.x
+                if x > origin + 0.1 && x < final - 0.1 { xs.append(x) }
+            }
+        }
+        XCTAssertTrue(sawInsert)
+        XCTAssertGreaterThan(xs.count, 1)
+        XCTAssertTrue(zip(xs, xs.dropFirst()).allSatisfy { $0 <= $1 + 0.5 })
+        b.session.select(file)
+        try fm.moveItem(at: file, to: incoming)
+        XCTAssertTrue(spin(seconds: 6) { b.session.index(of: file) == nil })
+        XCTAssertTrue(b.session.selection.isEmpty, "外部删除不应给下一次删除键选择新目标")
+        let ghost = try XCTUnwrap(wall.fileTransition.fading[file])
+        let returned = try XCTUnwrap(try cell(wall, at: 2).view.layer)
+        XCTAssertTrue(spin(seconds: 0.45) {
+            guard let alpha = ghost.presentation()?.opacity, let p = returned.presentation() else { return false }
+            return alpha > 0 && alpha < 1 && p.position.x > returned.position.x + 1
+        })
+        XCTAssertTrue(spin { !wall.fileTransition.isAnimating })
+        XCTAssertNil(ghost.superlayer)
+        XCTAssertEqual(b.session.items.map(\.url), original.map(\.url))
+        for case let item as MediaGridItem in wall.collection.visibleItems() {
+            let row = try XCTUnwrap(wall.collection.indexPath(for: item)?.item)
+            XCTAssertEqual(item.representedURL, original[row].url)
+        }
+    }
+
+    @MainActor
+    func testBatchWrapDoesNotFlyAcrossOtherRowsAndNavigationRemovesTemporaryLayers() throws {
+        let b = try makeBrowser()
+        defer { b.window?.orderOut(nil) }
+        let wall = b.gridController
+        wall.view.layer?.speed = 0.4
+        defer { wall.view.layer?.speed = 1 }
+        let old = b.session.items
+        let watched = old[4]
+        let incoming = ["000.jpg", "001.jpg"].map { library.appendingPathComponent($0) }
+        for file in incoming { try writeJPEG(file, width: 30, height: 30) }
+        b.reloadFolder()
+        XCTAssertTrue(spin { !b.scanning && b.session.items.count == old.count + 2 })
+        let cell = try cell(wall, at: 6)
+        XCTAssertEqual(cell.representedURL, watched.url)
+        let layer = try XCTUnwrap(cell.view.layer)
+        let group = try XCTUnwrap(layer.animation(forKey: "RawGlance.fileChange") as? CAAnimationGroup)
+        let fade = try XCTUnwrap(group.animations?.compactMap { $0 as? CAKeyframeAnimation }
+            .first { $0.keyPath == "opacity" })
+        XCTAssertEqual(fade.values as? [NSNumber], [1, 0, 0, 1])
+        XCTAssertTrue(spin(seconds: 1) { (layer.presentation()?.opacity ?? 1) < 0.03 })
+        b.open(root)
+        XCTAssertFalse(wall.fileTransition.isAnimating)
+        XCTAssertNil(layer.animation(forKey: "RawGlance.fileChange"))
+        XCTAssertTrue(wall.fileTransition.fading.isEmpty)
+    }
+
+    @MainActor
+    func testEmptyFolderFirstAndLastItemAnimateOnlyWithAvailableMemory() throws {
+        let b = try makeBrowser()
+        defer { b.window?.orderOut(nil) }
+        let empty = root.appendingPathComponent("blank", isDirectory: true)
+        try fm.createDirectory(at: empty, withIntermediateDirectories: true)
+        b.open(empty)
+        XCTAssertTrue(spin { !b.scanning && b.session.items.isEmpty })
+        let wall = b.gridController
+        XCTAssertFalse(wall.fileTransition.isAnimating, "进入空文件夹本身不能播删除动画")
+        let target = empty.appendingPathComponent("single.jpg")
+        try writeJPEG(target, width: 42, height: 28)
+        b.reloadFolder()
+        XCTAssertTrue(spin { !b.scanning && b.session.items.count == 1 })
+        let image = try XCTUnwrap(try cell(wall, at: 0).view.layer)
+        XCTAssertTrue(spin(seconds: 0.4) {
+            guard let alpha = image.presentation()?.opacity else { return false }
+            return alpha > 0 && alpha < 1
+        })
+        XCTAssertTrue(spin { !wall.fileTransition.isAnimating })
+        try fm.removeItem(at: target)
+        b.reloadFolder()
+        XCTAssertTrue(spin { !b.scanning && b.session.items.isEmpty })
+        let ghost = try XCTUnwrap(wall.fileTransition.fading[target])
+        XCTAssertTrue(spin { ghost.superlayer == nil })
+        b.updateMemoryPressure(.warning)
+        defer { b.updateMemoryPressure(.normal) }
+        try writeJPEG(target, width: 33, height: 28)
+        b.reloadFolder()
+        XCTAssertTrue(spin { !b.scanning && b.session.items.count == 1 })
+        XCTAssertFalse(wall.fileTransition.isAnimating)
+        XCTAssertTrue(wall.fileTransition.fading.isEmpty)
+        XCTAssertTrue(b.session.selection.isEmpty)
+    }
+
+    @MainActor
     func testOnlySuccessfulFilesFadeAndFolderNavigationLeavesNoGhosts() throws {
         let b = try makeBrowser()
         let window = try XCTUnwrap(b.window)

@@ -115,7 +115,7 @@ public final class ThumbnailCache {
         }
 
         public init(url: URL, pixelSize: Int, stamp: MediaVersion) {
-            self.path = url.standardizedFileURL.path
+            self.path = url.browsingPath
             self.stamp = stamp
             self.pixelSize = pixelSize
         }
@@ -226,7 +226,7 @@ public final class ThumbnailCache {
         let version: String
 
         init(_ item: MediaItem) {
-            path = item.url.standardizedFileURL.path
+            path = item.url.browsingPath
             version = item.version.cacheKey
         }
 
@@ -397,7 +397,7 @@ public final class ThumbnailCache {
 
     private func forgetMetadata(in directory: URL?) {
         if let directory {
-            let path = directory.standardizedFileURL.path
+            let path = directory.browsingPath
             let prefix = path == "/" ? path : path + "/"
             memoryMetadata = memoryMetadata.filter { $0.key.path != path && !$0.key.path.hasPrefix(prefix) }
             pendingMetadata = pendingMetadata.filter { $0.key.path != path && !$0.key.path.hasPrefix(prefix) }
@@ -417,6 +417,17 @@ public final class ThumbnailCache {
     /// Synchronous on purpose: the pipeline calls this from its own worker, never from the main
     /// thread, and a miss has to be known before a decode starts.
     public func image(for key: Key) -> Hit? {
+        image(for: key, listEdge: nil)
+    }
+
+    /// A row can use the wall's existing tile, even if the source image was
+    /// smaller than the requested wall size. Never stat the original here.
+    func rowImage(for item: MediaItem, edge: Int) -> Hit? {
+        let key = Key(url: item.url, pixelSize: ThumbnailTier.large.pixels, stamp: item.version)
+        return image(for: key, listEdge: min(ThumbnailTier.small.pixels, max(1, edge)))
+    }
+
+    private func image(for key: Key, listEdge: Int?) -> Hit? {
         stateLock.lock()
         let disabled = byteLimit <= 0
         stateLock.unlock()
@@ -435,23 +446,42 @@ public final class ThumbnailCache {
             if file.name.hasSuffix(".png") {
                 let original = URL(fileURLWithPath: key.path, isDirectory: false)
                 if Self.jpegExtensions.contains(original.pathExtension.lowercased()) {
+                    guard listEdge == nil else { return }
                     guard let header = ThumbnailDecoder.readHead(url: original, limit: 3),
                           header.count == 3, !ThumbnailDecoder.isJPEG(header) else { return }
                 }
             }
-            guard let data = try? file.read(),
+            guard MediaLimits.accepts(width: registration.width, height: registration.height,
+                                      pixels: MediaLimits.previewPixels),
+                  let data = try? file.read(maxBytes: 64 * 1024 * 1024),
+                  ImageIntegrity.complete(data),
                   let source = CGImageSourceCreateWithData(data as CFData, nil),
-                  let image = CGImageSourceCreateImageAtIndex(source, 0, [
-                      kCGImageSourceShouldCacheImmediately: true
-                  ] as CFDictionary),
-                  image.width == registration.width, image.height == registration.height else {
+                  let dimensions = MediaLimits.dimensions(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]),
+                  dimensions.width == registration.width, dimensions.height == registration.height else {
                 // The registration outlived its picture: drop it rather than hand back nothing
                 // forever.
                 drop(registration)
                 return
             }
+            let image: CGImage
+            if let listEdge, max(dimensions.width, dimensions.height) > listEdge {
+                guard let small = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceThumbnailMaxPixelSize: listEdge,
+                    kCGImageSourceShouldCacheImmediately: true
+                ] as CFDictionary), max(small.width, small.height) <= listEdge else { return }
+                image = small
+            } else {
+                guard let full = CGImageSourceCreateImageAtIndex(source, 0, [
+                    kCGImageSourceShouldCacheImmediately: true
+                ] as CFDictionary), full.width == registration.width, full.height == registration.height else {
+                    drop(registration)
+                    return
+                }
+                image = full
+            }
             touch(key: registration.key)
-            result = Hit(image: image, pixelSize: max(registration.width, registration.height),
+            result = Hit(image: image, pixelSize: max(image.width, image.height),
                          isQuick: registration.isQuick, sourceDimensions: registration.sourceDimensions)
         }
         return result
@@ -607,8 +637,8 @@ public final class ThumbnailCache {
             stateLock.withLock { counters.encodeFailures += 1 }
             return
         }
-        let key = hash(of: Key(url: entry.url, pixelSize: entry.pixelSize,
-                              stamp: entry.stamp))
+        let source = Key(url: entry.url, pixelSize: entry.pixelSize, stamp: entry.stamp)
+        let key = hash(of: source)
         let relative = relativePath(for: key, suffix: suffix)
         guard let destination = tile(for: key, path: relative) else { return }
         do {
@@ -625,11 +655,11 @@ public final class ThumbnailCache {
                     + "cache_path, renderer_version, allocated_bytes, last_used, source_width, source_height, "
                     + "origin, source_path) "
                     + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    bind: [key, hash(of: entry.url.standardizedFileURL.path), entry.stamp.cacheKey,
+                    bind: [key, hash(of: source.path), entry.stamp.cacheKey,
                            entry.purpose.rawValue, entry.image.width, entry.image.height,
                            relative, ThumbnailCache.rendererVersion, Int64(data.count),
                            Date().timeIntervalSince1970, entry.sourceDimensions?.width, entry.sourceDimensions?.height,
-                           entry.source.rawValue, entry.url.standardizedFileURL.path]) else {
+                           entry.source.rawValue, source.path]) else {
                 stateLock.withLock { counters.writeFailures += 1 }
                 _ = try? destination.remove()
                 return
@@ -650,7 +680,17 @@ public final class ThumbnailCache {
 
     // MARK: - Reclaiming
 
-    /// 只在 writer 上调用。每批释放一次登记队列，避免前台读图等整个清理结束。
+    private struct Eviction {
+        let key: String
+        let path: String?
+        let version: String?
+        let bytes: Int64
+        let lastUsed: Double
+        let removedFile: Bool
+    }
+
+    /// The writer serializes tile publication and reclamation. The database
+    /// queue is free to serve other views during filesystem operations.
     private func deleteEntries(in directory: URL? = nil, until target: Int64 = 0) -> CacheMutationResult {
         var result = CacheMutationResult()
         let filter = directory.map(Self.subtreeFilter)
@@ -660,47 +700,76 @@ public final class ThumbnailCache {
             + "UNION ALL SELECT source_path, NULL, allocated_bytes, last_used, source_version FROM photo_metadata "
             + predicate + (directory == nil ? "ORDER BY last_used ASC " : "") + "LIMIT 64"
         while directory != nil || allocatedBytes > target {
-            let hasMore = queue.sync { () -> Bool in
-                guard let rows = queryAll(sql, bind: bind + bind) else {
-                    result.recordFailure(L("无法读取缩略图缓存索引。"))
-                    return false
+            guard let rows = queue.sync(execute: { queryAll(sql, bind: bind + bind) }) else {
+                result.recordFailure(L("无法读取缩略图缓存索引。"))
+                break
+            }
+            var batch = [Eviction]()
+            var remaining = allocatedBytes
+            for row in rows {
+                if directory == nil && remaining <= target { break }
+                guard row.count == 5, let key = row[0] as? String, let bytes = row[2] as? Int64,
+                      bytes >= 0, bytes <= 64 * 1024 * 1024, let used = row[3] as? Double,
+                      (row[1] is String) != (row[4] is String) else {
+                    result.recordFailure(L("缩略图缓存索引损坏。"))
+                    break
                 }
-                for row in rows {
-                    if directory == nil && allocatedBytes <= target { return false }
-                    if let version = row[4] as? String, let path = row[0] as? String, let size = row[2] as? Int64 {
-                        guard execute("DELETE FROM photo_metadata WHERE source_path = ? AND source_version = ?",
-                                      bind: [path, version]) else {
-                            result.recordFailure(L("无法清理照片信息缓存。"))
-                            return false
-                        }
-                        subtract(size)
-                        result.bytes += size
-                        continue
-                    }
-                    guard let key = row[0] as? String, let relative = row[1] as? String,
-                          let size = row[2] as? Int64, size >= 0 else {
-                        result.recordFailure(L("缩略图缓存索引损坏。"))
-                        return false
-                    }
-                    // Discard a malformed registration without following its path.
-                    let deleted: Bool
-                    do { deleted = try tile(for: key, path: relative)?.remove() ?? false }
+                let path = row[1] as? String
+                var deleted = false
+                if let path {
+                    // Verify all components against the key, and leave failed
+                    // removals registered so a later purge can retry safely.
+                    do { deleted = try tile(for: key, path: path)?.remove() ?? false }
                     catch {
                         result.recordFailure(L("无法清理缓存文件（%@）", error.localizedDescription))
-                        return false
+                        break
                     }
-                    guard execute("DELETE FROM cached_images WHERE file_key = ?", bind: [key]) else {
-                        result.recordFailure(L("无法更新缩略图缓存索引。"))
-                        return false
-                    }
-                    subtract(size)
-                    result.count += 1
-                    if deleted { result.bytes += size }
                 }
-                return rows.count == 64
+                batch.append(Eviction(key: key, path: path, version: row[4] as? String,
+                                      bytes: bytes, lastUsed: used, removedFile: deleted))
+                remaining = max(0, remaining - bytes)
             }
-            if !hasMore { break }
+            guard !batch.isEmpty else { break }
+            let applied = queue.sync { commitEvictions(batch) }
+            guard let applied else {
+                result.recordFailure(L("无法更新缩略图缓存索引。"))
+                break
+            }
+            result.bytes += applied.bytes
+            result.count += applied.count
+            if !result.succeeded || rows.count < 64 { break }
         }
+        return result
+    }
+
+    /// Files may disappear before COMMIT. Failed transactions leave a cache
+    /// miss that image(for:) can repair; account only for committed rows.
+    private func commitEvictions(_ batch: [Eviction]) -> CacheMutationResult? {
+        guard let db = database, execute("BEGIN IMMEDIATE", bind: []) else { return nil }
+        var committed = false
+        defer { if !committed { execute("ROLLBACK", bind: []) } }
+        var result = CacheMutationResult()
+        var total: Int64 = 0
+        for entry in batch {
+            if let version = entry.version {
+                // Metadata writes do not use the tile writer. Keep any newer
+                // value stored while a chunk of images was being unlinked.
+                guard execute("DELETE FROM photo_metadata WHERE source_path = ? AND source_version = ? "
+                              + "AND allocated_bytes = ? AND last_used = ?",
+                              bind: [entry.key, version, entry.bytes, entry.lastUsed]) else { return nil }
+            } else if let path = entry.path {
+                guard execute("DELETE FROM cached_images WHERE file_key = ? AND cache_path = ?",
+                              bind: [entry.key, path]) else { return nil }
+            }
+            // A concurrent lookup of a missing tile may have dropped it already.
+            guard sqlite3_changes(db) == 1 else { continue }
+            total += entry.bytes
+            if entry.path != nil { result.count += 1 }
+            if entry.version != nil || entry.removedFile { result.bytes += entry.bytes }
+        }
+        guard execute("COMMIT", bind: []) else { return nil }
+        committed = true
+        subtract(total)
         return result
     }
 
@@ -815,7 +884,7 @@ public final class ThumbnailCache {
     /// 匹配自身和以“路径/”开头的后代。SQLite 默认 LIKE 会忽略英文大小写，
     /// 在区分大小写的 NAS 上会把两个相邻目录都算进去。
     private static func subtreeFilter(_ directory: URL) -> (sql: String, bind: [Any?]) {
-        let path = directory.standardizedFileURL.path
+        let path = directory.browsingPath
         let base = path == "/" ? "" : path
         return ("WHERE source_path = ? OR (source_path >= ? AND source_path < ?) ",
                 [path, base + "/", base + "0"])

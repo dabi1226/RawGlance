@@ -89,6 +89,95 @@ final class ThumbnailOrderTests: WallTestCase {
         XCTAssertNil(try quick(jpeg.url, 1536, jpeg.version, { true }), "照片墙不使用 JPG 的低清快图")
     }
 
+    func testListPublishesAnEmbeddedPreviewWithoutLookingUpMissingOriginalDimensions() throws {
+        let file = try XCTUnwrap(MediaEnumerator.scan(library).first { $0.kind == .image })
+        let icon = try PreviewDecoder.decode(url: file.url, maxPixelSize: 160).image
+        let list = ThumbnailPipeline(maxPixelSize: ThumbnailTier.small.pixels)
+        list.targetPixelSize = 44
+        list.configureMediaDecoding(volume: .network, tier: .small)
+        // The camera icon is already large enough for the row. Only the
+        // separate original file on disk could tell us the source width.
+        list.cancellableQuickDecode = { _, _, _, _ in
+            ThumbnailResult(image: icon, source: .embedded, bytesRead: 65536,
+                            metadata: PhotoMetadata(camera: "Sample"))
+        }
+        var published: ThumbnailResult?
+        list.onThumbnail = { _, tile in published = tile }
+        defer { list.setPaused(true) }
+        list.reset(items: [file])
+        list.request(indices: [0])
+        XCTAssertTrue(spin { published != nil })
+        let row = try XCTUnwrap(published)
+        XCTAssertTrue(row.image === icon)
+        XCTAssertNil(row.sourceDimensions)
+        XCTAssertEqual(row.metadata?.camera, "Sample")
+        XCTAssertEqual(list.producedCount, 1)
+        XCTAssertEqual(list.sourceDecodes, 1)
+    }
+
+    func testListReadsWallTilesWhileAllNetworkSlotsAreOccupiedAndNeverWritesSmallCopies() throws {
+        let files = Array(try MediaEnumerator.scan(library, volume: .network).filter(\.isPhoto).prefix(4))
+        let cache = ThumbnailCache(root: root.appendingPathComponent("row-cache"))
+        let photo = try PreviewDecoder.decode(url: files[2].url, maxPixelSize: 1536).image
+        let tiny = try PreviewDecoder.resize(image: photo, maxPixelSize: 240).image
+        for (item, pixels) in zip(files.suffix(2), [photo, tiny]) {
+            cache.store(.init(url: item.url, pixelSize: ThumbnailTier.large.pixels, image: pixels, stamp: item.version))
+        }
+        cache.flush()
+        // A network lookup from either the cache or the display code would now fail.
+        try fm.removeItem(at: files[2].url)
+        try fm.removeItem(at: files[3].url)
+
+        let list = ThumbnailPipeline(maxPixelSize: ThumbnailTier.small.pixels, diskCache: cache)
+        list.configureMediaDecoding(volume: .network, tier: .small)
+        let gate = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var started = [URL]()
+        list.cancellableQuickDecode = nil
+        list.cancellableBoundedDecode = { url, _, _, _ in
+            lock.withLock { started.append(url) }
+            _ = gate.wait(timeout: .now() + 5)
+            return ThumbnailResult(image: tiny, source: .full, bytesRead: 1)
+        }
+        defer { list.setPaused(true); gate.signal(); gate.signal() }
+        list.reset(items: files)
+        list.request(indices: [0, 1])
+        XCTAssertTrue(spin { lock.withLock { started.count == 2 } })
+        list.request(indices: [0, 1, 2, 3])
+        XCTAssertTrue(spin(seconds: 2) { list.diskHits == 2 })
+        XCTAssertEqual(list.preview(at: 2)?.image.width, 512)
+        XCTAssertEqual(list.preview(at: 3)?.image.width, 240)
+        XCTAssertEqual(list.bytesTransferred, 0)
+        XCTAssertEqual(Set(lock.withLock { started }), Set(files.prefix(2).map(\.url)))
+        gate.signal(); gate.signal()
+        XCTAssertTrue(spin { list.producedCount == 4 })
+        cache.flush()
+        XCTAssertEqual(cache.entryCount, 2)
+        XCTAssertEqual(list.sourceDecodes, 2)
+    }
+
+    func testListRejectsStaleWallTileAndStillChecksVersionAfterReadingTheSource() throws {
+        let item = try XCTUnwrap(MediaEnumerator.scan(library).first { $0.kind == .image })
+        let cache = ThumbnailCache(root: root.appendingPathComponent("row-cache"))
+        let old = try PreviewDecoder.decode(url: item.url, maxPixelSize: 1536)
+        cache.store(.init(url: item.url, pixelSize: 1536, image: old.image, stamp: item.version))
+        cache.flush()
+        try writeJPEG(item.url, width: 336, height: 168, number: 5)
+        let current = try XCTUnwrap(MediaEnumerator.scan(library).first { $0.url == item.url })
+        XCTAssertNotEqual(current.version, item.version)
+        let list = ThumbnailPipeline(maxPixelSize: 512, diskCache: cache)
+        list.configureMediaDecoding(volume: .network, tier: .small)
+        defer { list.setPaused(true) }
+        list.reset(items: [current])
+        list.request(indices: [0])
+        XCTAssertTrue(spin { list.producedCount == 1 })
+        XCTAssertEqual(list.diskHits, 0)
+        XCTAssertEqual(list.preview(at: 0)?.image.width, 336)
+        let read = try XCTUnwrap(list.cancellableQuickDecode)
+        try writeJPEG(item.url, width: 552, height: 368, number: 9)
+        XCTAssertThrowsError(try read(item.url, 512, current.version, { true }))
+    }
+
     /// 造一个够长的目录，好让"拉到中间"有意义。
     private func makeBigFolder(_ count: Int) throws -> URL {
         let big = root.appendingPathComponent("OrderBig", isDirectory: true)
@@ -102,6 +191,76 @@ final class ThumbnailOrderTests: WallTestCase {
 
     private func grid(_ browser: BrowserController) -> MediaGridViewController {
         browser.gridController
+    }
+
+    @MainActor
+    func testResumingListDoesNotReactivatePreviousViewport() throws {
+        let folder = try makeBigFolder(140)
+        let files = try MediaEnumerator.scan(folder, volume: .network)
+        let cache = DirectoryIndexCache.shared
+        cache.store(DirectoryIndexCache.prepareEntry(files, for: folder, volume: .network))
+        let browser = BrowserController()
+        let window = try XCTUnwrap(browser.window)
+        let list = browser.listController, pipeline = list.thumbnails
+        defer {
+            browser.stopMediaTasks()
+            window.orderOut(nil)
+            _ = cache.purgeSubtree(of: root)
+        }
+        window.setContentSize(NSSize(width: 1140, height: 640))
+        window.orderBack(nil)
+        browser.switchMode(.list)
+        browser.session.load(folder)
+        window.layoutIfNeeded()
+        list.requestVisibleThumbnails()
+        XCTAssertTrue(pipeline.wantedIndicesForTesting.contains(0))
+        list.setLoadingAllowed(false)
+        list.scrollToOffsetForTesting(list.table.rect(ofRow: 90).minY + list.topScrollOffsetForTesting)
+        var requested = Set<Int>()
+        pipeline.requestedPixelSize = { index in
+            requested.insert(index)
+            return ThumbnailTier.small.pixels
+        }
+        list.setLoadingAllowed(true)
+        XCTAssertTrue(requested.contains(90))
+        XCTAssertFalse(requested.contains(0), "恢复列表时不应先唤醒原来的第一页")
+        XCTAssertEqual(pipeline.wantedIndicesForTesting.first, 90)
+    }
+
+    @MainActor
+    func testListStartsAtExposedRowAndKeepsPartlyVisibleEdges() throws {
+        let folder = try makeBigFolder(130)
+        let files = try MediaEnumerator.scan(folder, volume: .network)
+        let cache = DirectoryIndexCache.shared
+        cache.store(DirectoryIndexCache.prepareEntry(files, for: folder, volume: .network))
+        let browser = BrowserController()
+        let window = try XCTUnwrap(browser.window)
+        let list = browser.listController, table = list.table
+        defer {
+            browser.stopMediaTasks()
+            window.orderOut(nil)
+            _ = cache.purgeSubtree(of: root)
+        }
+        window.setContentSize(NSSize(width: 1140, height: 670))
+        window.orderBack(nil)
+        browser.switchMode(.list)
+        browser.session.load(folder)
+        window.layoutIfNeeded()
+        let clip = try XCTUnwrap(table.enclosingScrollView?.contentView)
+        XCTAssertGreaterThan(clip.contentInsets.top, 0)
+        XCTAssertEqual(table.numberOfRows, files.count)
+        let row = table.rect(ofRow: 67)
+        for y in [row.minY, row.midY, row.maxY + 1] {
+            list.scrollToOffsetForTesting(y + list.topScrollOffsetForTesting)
+            list.requestVisibleThumbnails()
+            let wanted = list.thumbnails.wantedIndicesForTesting
+            let first = y < row.maxY ? 67 : 68
+            let last = table.row(at: NSPoint(x: row.midX, y: clip.bounds.maxY - 0.5))
+            XCTAssertGreaterThan(last, first)
+            XCTAssertEqual(wanted.first, first, "表头后的行不能排在用户眼前的行之前")
+            XCTAssertTrue(wanted.contains(last), "下方只露出一部分的行也应得到缩略图")
+            XCTAssertFalse(wanted.contains(first - 1), "滚动中不应为被遮住的行读原件")
+        }
     }
 
     func testGridAsksForTheVisibleCellsBeforeTheMargin() throws {
@@ -229,5 +388,147 @@ final class SelectionLabelTests: WallTestCase {
             }, "\(mode) 里换一张后，名字必须跟着换"
                + "（当前「\(browser.selectionLabelText)」，期望含 \(browser.session.items[other].name)）")
         }
+    }
+}
+
+/// Model a filesystem call that cannot observe cancellation until it returns.
+/// The fake reader never touches the user's mounts.
+final class NetworkRowSchedulingTests: WallTestCase {
+    private final class Reads {
+        private let lock = NSLock()
+        private let gate = DispatchSemaphore(value: 0)
+        private var requests = [Int]()
+        private var active = 0
+        private var peak = 0
+        var started: [Int] { lock.withLock { requests } }
+        var concurrentPeak: Int { lock.withLock { peak } }
+        var outstanding: Int { lock.withLock { active } }
+
+        func begin(_ i: Int, held: Bool) {
+            lock.withLock {
+                requests.append(i)
+                active += 1
+                peak = max(peak, active)
+            }
+            if held { _ = gate.wait(timeout: .now() + 6) }
+            lock.withLock { active -= 1 }
+        }
+
+        func release() { for _ in 0..<8 { gate.signal() } }
+    }
+
+    private func rows(holding: Range<Int>, mixed: Bool = true) throws -> (ThumbnailPipeline, Reads) {
+        let photo = try PreviewDecoder.decode(url: library.appendingPathComponent("Photo1.jpg"), maxPixelSize: 160)
+        let list = ThumbnailPipeline(maxPixelSize: ThumbnailTier.small.pixels)
+        let calls = Reads()
+        let now = Date()
+        let items = (0..<64).map { i -> MediaItem in
+            let raw = mixed && i.isMultiple(of: 2)
+            let name = "\(i)." + (raw ? "dng" : "JPG")
+            return MediaItem(url: root.appendingPathComponent(name, isDirectory: false), name: name,
+                             kind: raw ? .raw : .image, isDirectory: false,
+                             size: 4096, modified: now, created: now, fileID: 0)
+        }
+        list.configureMediaDecoding(volume: .network, tier: .small)
+        list.cancellableQuickDecode = nil
+        list.cancellableBoundedDecode = { url, _, _, isNeeded in
+            let index = Int(url.deletingPathExtension().lastPathComponent)!
+            calls.begin(index, held: holding.contains(index))
+            guard isNeeded() else { throw CancellationError() }
+            return ThumbnailResult(image: photo.image, source: .full, bytesRead: 1)
+        }
+        list.reset(items: items)
+        return (list, calls)
+    }
+
+    func testVisibleRawRowsUseBothSlotsBeforeAnyMarginJPEG() throws {
+        let (list, calls) = try rows(holding: 0..<8)
+        defer { list.setPaused(true); calls.release() }
+        list.request(indices: [0, 2, 4, 1, 3], visibleCount: 3)
+        XCTAssertTrue(spin { calls.outstanding >= 2 })
+        XCTAssertEqual(Set(calls.started), [0, 2])
+        XCTAssertTrue(spin(seconds: 2) { calls.outstanding >= 3 })
+        XCTAssertEqual(Set(calls.started), [0, 2, 4])
+        calls.release()
+        XCTAssertTrue(spin { list.producedCount == 5 })
+        XCTAssertEqual(calls.started.count, 5)
+    }
+
+    func testVisibleJPEGStillGetsPriorityOverASecondRaw() throws {
+        let (list, calls) = try rows(holding: 0..<8)
+        defer { list.setPaused(true); calls.release() }
+        list.request(indices: [0, 2, 4, 1, 3], visibleCount: 4)
+        XCTAssertTrue(spin { calls.outstanding >= 2 })
+        XCTAssertEqual(Set(calls.started), [0, 1])
+    }
+
+    func testTwoSlowCurrentRowsDoNotBlockTheRestOrStartOffscreenReads() throws {
+        let (list, calls) = try rows(holding: 0..<2)
+        defer { list.setPaused(true); calls.release() }
+        var ready = [Int]()
+        list.onReady = { ready.append($0) }
+        list.request(indices: Array(0..<14), visibleCount: 12)
+        XCTAssertTrue(spin(seconds: 2) { Set(ready) == Set(2..<12) })
+        XCTAssertEqual(calls.outstanding, 2)
+        XCTAssertEqual(Set(calls.started), Set(0..<12))
+        XCTAssertNil(list.preview(at: 0))
+        XCTAssertNil(list.preview(at: 1))
+        calls.release()
+        XCTAssertTrue(spin { ready.count == 14 })
+        XCTAssertEqual(Set(ready), Set(0..<14))
+        XCTAssertEqual(calls.started.count, 14)
+    }
+
+    func testStalledListBoundsOutstandingReadsAndKeepsOneForTheLatestViewport() throws {
+        let (list, calls) = try rows(holding: 0..<20, mixed: false)
+        defer { list.setPaused(true); calls.release() }
+        var ready = [Int]()
+        list.onReady = { ready.append($0) }
+        list.request(indices: Array(0..<20))
+        XCTAssertTrue(spin(seconds: 2) { calls.outstanding == 4 })
+        RunLoop.main.run(until: Date().addingTimeInterval(0.32))
+        XCTAssertEqual(calls.started.count, 4, "Do not keep adding slots as the share slows down")
+        list.notifyUserInteraction()
+        list.request(indices: Array(30..<40))
+        XCTAssertTrue(spin(seconds: 2) { Set(ready) == Set(30..<40) })
+        XCTAssertEqual(calls.concurrentPeak, 5)
+        calls.release()
+        XCTAssertTrue(spin { calls.outstanding == 0 })
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(list.producedCount, 10)
+        XCTAssertNil(list.preview(at: 0))
+        XCTAssertEqual(Set(ready), Set(30..<40))
+    }
+
+    func testFastJumpsOnlyOpenTheLandingRowsAndPauseCancelsTheWakeup() throws {
+        let (list, calls) = try rows(holding: 0..<0)
+        defer { list.setPaused(true) }
+        for i in [0, 10, 20, 30] {
+            list.notifyUserInteraction()
+            list.request(indices: Array(i..<(i + 8)), visibleCount: 5)
+            XCTAssertEqual(list.wantedIndicesForTesting, Array(i..<(i + 5)))
+        }
+        XCTAssertTrue(spin { list.preview(at: 37) != nil })
+        XCTAssertEqual(calls.started.sorted(), Array(30..<38))
+        list.notifyUserInteraction()
+        list.request(indices: Array(40..<45))
+        list.setPaused(true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        XCTAssertEqual(calls.started.sorted(), Array(30..<38))
+        XCTAssertNil(list.preview(at: 40))
+    }
+
+    func testNoTemporaryConcurrencyIncreaseUnderMemoryPressure() throws {
+        let (list, calls) = try rows(holding: 0..<20, mixed: false)
+        defer { list.setPaused(true); calls.release() }
+        list.setMemoryPressure(.critical)
+        list.request(indices: Array(0..<8))
+        XCTAssertTrue(spin { calls.outstanding == 1 })
+        list.request(indices: Array(20..<25))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+        XCTAssertEqual(calls.started, [0])
+        calls.release()
+        XCTAssertTrue(spin { list.producedCount == 5 })
+        XCTAssertEqual(calls.concurrentPeak, 1)
     }
 }

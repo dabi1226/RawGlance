@@ -143,6 +143,8 @@ final class PhotoCatalog {
         return membershipChanged
     }
     private var values = [URL: PhotoMetadata]()
+    /// Immutable snapshot for a background filter over the same listing.
+    var filterValues: [URL: PhotoMetadata] { values }
     private var job: Job?
     private var cacheRead: Job?
     private var deferredRead = false
@@ -175,8 +177,8 @@ final class PhotoCatalog {
         observers.append(center.addObserver(forName: ThumbnailCache.photoMetadataDidClear, object: nil, queue: .main) {
             [weak self] note in
             guard let self, note.object as? ThumbnailCache === self.cache else { return }
-            if let root = note.userInfo?["directory"] as? URL, let path = self.directory?.standardizedFileURL.path {
-                let prefix = root.standardizedFileURL.path
+            if let root = note.userInfo?["directory"] as? URL, let path = self.directory?.browsingPath {
+                let prefix = root.browsingPath
                 guard prefix == "/" || path == prefix || path.hasPrefix(prefix + "/") else { return }
             }
             self.reset()
@@ -213,10 +215,15 @@ final class PhotoCatalog {
     }
 
     func replace(with next: Files, directory: URL?, provisional: Bool = false,
-                 removing dropped: [MediaItem]? = nil) {
+                 removing dropped: [MediaItem]? = nil, refreshing added: [MediaItem]? = nil) {
         let sameFolder = self.directory == directory
-        let changed = !sameFolder || files.items != next.items
         let incremental = sameFolder && dropped != nil
+        if incremental, added?.isEmpty == true, dropped?.isEmpty == true {
+            // A sidecar-only change cannot affect photo or Live Photo membership.
+            files = next
+            return
+        }
+        let changed = !sameFolder || incremental || files.items != next.items
         if sameFolder, let dropped {
             // 已知仅有删除时，同步扣除少数命中项；未完成的查询仍按新清单续读。
             let resume = loadingCache || deferredRead
@@ -244,7 +251,9 @@ final class PhotoCatalog {
             files = next
         }
         guard !provisional else { deferredRead = true; return }
-        guard (changed && !incremental || deferredRead), next.hasMetadataTargets else { return }
+        let subset = incremental && !deferredRead ? added : nil
+        guard (changed && !incremental || deferredRead || subset?.isEmpty == false),
+              next.hasMetadataTargets else { return }
         deferredRead = false
         let read = Job()
         cacheRead?.cancel()
@@ -253,7 +262,7 @@ final class PhotoCatalog {
         loading.async { [weak self, cache] in
             // 只对最终清单查本机索引。切换目录后，旧查询最多执行完当前小批。
             guard !read.cancelled else { return }
-            let cached = cache.photoMetadata(for: next.items, shouldContinue: { !read.cancelled })
+            let cached = cache.photoMetadata(for: subset ?? next.items, shouldContinue: { !read.cancelled })
             guard !read.cancelled else { return }
             var totals = Counts()
             for (url, info) in cached {
@@ -262,6 +271,16 @@ final class PhotoCatalog {
             DispatchQueue.main.async {
                 guard let self, self.cacheRead === read, !read.cancelled else { return }
                 self.cacheRead = nil
+                if subset != nil {
+                    for (url, info) in cached {
+                        guard let item = next.item(for: url) else { continue }
+                        let merged = self.values[url].map { info.merging($0) } ?? info
+                        _ = self.apply(merged, to: item)
+                    }
+                    self.loadingCache = false
+                    self.onChange?()
+                    return
+                }
                 // 等待查询期间到达的缩略图可能比先前的缓存更新。
                 let arrived = self.values
                 self.values = cached

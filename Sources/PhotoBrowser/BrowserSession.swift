@@ -61,21 +61,51 @@ enum SortKey: Int, CaseIterable {
 final class BrowserSession {
     private(set) var directory: URL?
     private(set) var items: [MediaItem] = [] {
-        didSet { cachedDisplayable = nil }
+        didSet { cachedDisplayable = nil; cachedStills = nil; visiblePositions = nil }
     }
+    private var visiblePositions: [URL: Int]?
     /// 翻页、导航按钮和大图预读共用同一份索引。只在本清单真正需要翻页时构建。
+    private var cachedStills: IndexSet?
     private var cachedDisplayable: IndexSet?
+    // A full photo folder is one contiguous range. Mixed directories are
+    // compressed into runs instead of appending 100,000 individual indices.
+    private func indexes(matching include: (MediaItem) -> Bool) -> IndexSet {
+        if items.count == listing.items.count, items.count == listing.files.photoCount {
+            return IndexSet(items.indices)
+        }
+        var result = IndexSet()
+        var start: Int?
+        for i in items.indices {
+            if include(items[i]) {
+                if start == nil { start = i }
+            } else if let lower = start {
+                result.insert(integersIn: lower..<i)
+                start = nil
+            }
+        }
+        if let start { result.insert(integersIn: start..<items.count) }
+        return result
+    }
+
+    var stillIndices: IndexSet {
+        if let cachedStills { return cachedStills }
+        let result = indexes(matching: { $0.isPhoto })
+        cachedStills = result
+        return result
+    }
     var displayableIndices: IndexSet {
         if let cachedDisplayable { return cachedDisplayable }
-        var indexes = IndexSet()
-        for index in items.indices where items[index].isDisplayable { indexes.insert(index) }
-        cachedDisplayable = indexes
-        return indexes
+        let result = indexes(matching: { $0.isDisplayable })
+        cachedDisplayable = result
+        return result
     }
     private(set) var selection = IndexSet()
     private(set) var volume: VolumeKind = .unknown
     private(set) var isLoading = false
     private(set) var loadError: String?
+    private(set) var waitingForNetworkMount = false
+    private var networkMount: String?
+    var mountedNetworkPaths: () -> [String] = BrowserSession.networkMounts
 
     /// Ordering and filtering. Assigning any of these re-sorts and keeps the selected photo.
     private var suppressSortObserver = false
@@ -105,6 +135,15 @@ final class BrowserSession {
     func metadata(for item: MediaItem) -> PhotoMetadata? { photoCatalog.metadata(for: item) }
     func mergeMetadata(_ info: PhotoMetadata, for item: MediaItem) { photoCatalog.merge(info, for: item) }
 
+    private var applyingFileOpen = false
+    /// Finder may open a file hidden by the last filter. Reveal and select it
+    /// in one operation, before resolving the incoming URLs to row numbers.
+    func applyFiltersForFileOpen(_ value: PhotoFilters) {
+        applyingFileOpen = true
+        defer { applyingFileOpen = false }
+        filters = value
+    }
+
     var filters = PhotoFilters() {
         didSet {
             filters.extensions = Set(filters.extensions.map { $0.lowercased() })
@@ -133,11 +172,12 @@ final class BrowserSession {
         set {
             guard searchQuery != newValue else { return }
             searchQuery = newValue
-            refilter(reorder: true)
+            refilter(reorder: true, typing: !newValue.isEmpty)
         }
     }
 
     var onWillFilter: (() -> Void)?
+    var onWillChangeFiles: ((FileChange) -> Void)?
     var onChange: (() -> Void)?
     enum StatusKind { case opening, directory, directoryDone, busy, cancelling, metadata, notice, zoom, error }
     var onStatus: ((String, StatusKind) -> Void)?
@@ -145,8 +185,16 @@ final class BrowserSession {
     private let scanQueue = DispatchQueue(label: "PhotoBrowser.enumerate", qos: .userInitiated, attributes: .concurrent)
     private let tokenLock = NSLock()
     private var scanToken = 0
-    private var activeScans = 0
+    private var activeScans: [Int: URL] = [:]
     private var rescanAfterLoading = false
+    // SMB can reconnect in place, without a new mount notification. Coalesce
+    // failures across the grid, list and detail into one directory verification.
+    var onNetworkRecovery: ((Set<URL>) -> Void)?
+    private var recoveryWork: DispatchWorkItem?
+    private var recoveryDelay: TimeInterval = 1
+    private var failedReads = Set<URL>()
+    private var readAttempts: [URL: Int] = [:]
+    private var recoveryPending = false
     private(set) var browsingSuspended = false
     private var rescanOnResume = false
     private var pendingScan: (url: URL, token: Int, trustingCache: Bool, forceRescan: Bool)?
@@ -161,9 +209,38 @@ final class BrowserSession {
     private var checkingAddress = false
     /// 保存完整清单与后缀索引。切换排序、选择、搜索与筛选都复用这一份统计。
     private var listing = Listing([])
-    private func setListing(_ next: Listing, removing dropped: [MediaItem]? = nil) {
+    private static let backgroundThreshold = 2048
+    private let arrangeQueue = DispatchQueue(label: "RawGlance.arrange", qos: .userInitiated)
+    private static let releaseQueue = DispatchQueue(label: "RawGlance.releaseListings", qos: .utility)
+    private var arrangement: BlockOperation?
+    var isArranging: Bool { arrangement != nil }
+
+    private func cancelArrangement() {
+        arrangement?.cancel()
+        arrangement = nil
+    }
+
+    /// The grid, catalog and session share copy-on-write arrays. Let the last
+    /// owner release a large outgoing snapshot after the current UI update.
+    private func retireLargeListing() {
+        guard listing.items.count >= Self.backgroundThreshold else { return }
+        let old = (listing, items, sortedCandidates, visiblePositions)
+        DispatchQueue.main.async {
+            Self.releaseQueue.async { withExtendedLifetime(old) {} }
+        }
+    }
+
+    private var listingGeneration = 0
+    /// Only a full snapshot of this directory may be a starting point for file motion.
+    private var hasCompleteListing = false
+    private func setListing(_ next: Listing, removing dropped: [MediaItem]? = nil,
+                            refreshing added: [MediaItem]? = nil) {
+        cancelArrangement()
+        retireLargeListing()
+        listingGeneration &+= 1
         listing = next
-        photoCatalog.replace(with: next.files, directory: directory, provisional: isLoading, removing: dropped)
+        photoCatalog.replace(with: next.files, directory: directory, provisional: isLoading,
+                             removing: dropped, refreshing: added)
     }
     private var pendingRename: (source: MediaItem, destination: URL)?
 
@@ -190,6 +267,79 @@ final class BrowserSession {
         }
         return changes
     }
+
+    /// Deletions are in the previous order. Insertions and updates are in the new order.
+    /// Both browsers use the same change set, regardless of who wrote the files.
+    struct FileChange {
+        // NSTableView allocates row-animation state for the whole batch, including
+        // rows outside the viewport. Limit the effect, never the actual edit.
+        static let animationLimit = 100
+        let oldCount: Int
+        var removed = IndexSet()
+        var inserted = IndexSet()
+        var updated = IndexSet()
+        // The same path can belong to a new file. Keep both sides of the
+        // update for metadata removal and selection safety after row shifts.
+        var updatedBefore = IndexSet()
+        var replaced = IndexSet()
+        var newCount: Int { oldCount - removed.count + inserted.count }
+        var count: Int { removed.count + inserted.count + updated.count }
+        var structural: Bool { !removed.isEmpty || !inserted.isEmpty }
+        var canAnimate: Bool { count <= Self.animationLimit }
+
+        func mapSelection(_ current: IndexSet) -> IndexSet {
+            var next = current
+            for range in removed.rangeView.reversed() {
+                next.remove(integersIn: range)
+                next.shift(startingAt: range.upperBound, by: -range.count)
+            }
+            for range in inserted.rangeView {
+                next.shift(startingAt: range.lowerBound, by: range.count)
+            }
+            next.subtract(replaced)
+            return next
+        }
+    }
+
+    /// The two lists already use the same sort. Merge them on the enumeration worker
+    /// without building a map of the whole folder or touching the underlying files.
+    private static func fileChange(from old: [MediaItem], to new: [MediaItem],
+                                   order: ListingOrder, current: () -> Bool) -> FileChange? {
+        var change = FileChange(oldCount: old.count)
+        var i = 0, j = 0, checkpoint = 0
+        while i < old.count && j < new.count {
+            if i + j >= checkpoint {
+                guard current() else { return nil }
+                checkpoint = i + j + 1024
+            }
+            let left = old[i], right = new[j]
+            if left.url == right.url {
+                guard left.isDirectory == right.isDirectory else { return nil }
+                if left != right {
+                    change.updatedBefore.insert(i)
+                    change.updated.insert(j)
+                    if !SelectionSnapshot.sameIdentity(left, right) { change.replaced.insert(j) }
+                }
+                i += 1
+                j += 1
+            } else if order.precedes(left, right) {
+                change.removed.insert(i)
+                i += 1
+            } else {
+                change.inserted.insert(j)
+                j += 1
+            }
+        }
+        if i < old.count { change.removed.insert(integersIn: i..<old.count) }
+        if j < new.count { change.inserted.insert(integersIn: j..<new.count) }
+        guard change.count > 0 else { return nil }
+        if !change.removed.isEmpty && !change.inserted.isEmpty {
+            // A modified sort key can move an existing item. Never present that as a deletion.
+            let departed = Set(change.removed.map { old[$0].url })
+            guard !change.inserted.contains(where: { departed.contains(new[$0].url) }) else { return nil }
+        }
+        return change
+    }
     /// 目录未筛选前的总条目数，用于在开启后缀筛选或搜索时显示「当前 / 总计」。
     var totalUnfilteredCount: Int { listing.items.count }
     var unfilteredItems: [MediaItem] { listing.items }
@@ -198,9 +348,13 @@ final class BrowserSession {
     func item(at index: Int) -> MediaItem? { items.indices.contains(index) ? items[index] : nil }
     func index(of url: URL) -> Int? {
         if let index = selection.first, item(at: index)?.url == url { return index }
+        if let visiblePositions { return visiblePositions[url] }
         return items.firstIndex { $0.url == url }
     }
-    var selectedItems: [MediaItem] { selection.compactMap { items.indices.contains($0) ? items[$0] : nil } }
+    var selectedItems: [MediaItem] {
+        if selection == IndexSet(items.indices) { return items }
+        return selection.compactMap { items.indices.contains($0) ? items[$0] : nil }
+    }
 
     // MARK: - Loading
 
@@ -218,6 +372,9 @@ final class BrowserSession {
 
     func load(_ url: URL) {
         cancelAddressCheck()
+        resetRecovery()
+        hasCompleteListing = false
+        networkMount = Self.mount(containing: url, in: mountedNetworkPaths())
         let token = nextScanToken()
         directory = url
         pendingRename = nil
@@ -232,6 +389,7 @@ final class BrowserSession {
                 loadError = nil
                 volume = snapshot.volume
                 apply(snapshot.items)
+                hasCompleteListing = true
                 onStatus?("", .directoryDone)
                 onChange?()
                 return
@@ -249,44 +407,62 @@ final class BrowserSession {
 
     /// A typed destination replaces the current directory only after it can be read.
     func loadAddress(_ url: URL, openingFiles: Bool = false, completion: @escaping (Result<Void, Error>) -> Void) {
+        loadAddress(resolve: { url }, openingFiles: openingFiles) { completion($0.map { _ in () }) }
+    }
+
+    /// 路径含 ~、.. 或符号链接时，路径解析本身就可能等待文件系统。
+    /// 解析和实际读取共用同一取消令牌；切走目录后两者都不能再提交。
+    func loadAddress(resolve: @escaping @Sendable () -> URL?, openingFiles: Bool = false,
+                     completion: @escaping (Result<URL, Error>) -> Void) {
         cancelAddressCheck()
         checkingAddress = true
         let token = addressToken
-        let changingDirectory = directory?.path != url.path
+        let previousPath = directory?.path
         let priorSelection = selection
         let priorOrder = listingOrder()
         let priorFilters = filters
-        let order = listingOrder(searchText: changingDirectory || openingFiles ? "" : searchText)
+        let resetOrder = listingOrder(searchText: "")
         let check = BlockOperation()
         check.addExecutionBlock { [weak self, weak check] in
             let result = Result {
-                try Self.readDirectory(url, order: order, trustingCache: false, forceRescan: openingFiles,
-                                       verifyCachedAccess: true,
-                                       shouldContinue: { check?.isCancelled == false })
+                guard let resolved = resolve() else { throw CocoaError(.fileReadInvalidFileName) }
+                let url = resolved.browsingDirectoryURL
+                let order = previousPath != url.path || openingFiles ? resetOrder : priorOrder
+                let contents = try Self.readDirectory(url, order: order, trustingCache: false,
+                                                      forceRescan: openingFiles, verifyCachedAccess: true,
+                                                      shouldContinue: { check?.isCancelled == false })
+                return (url, contents)
             }
             DispatchQueue.main.async {
                 guard let self, self.checkingAddress, self.addressToken == token else { return }
-                self.checkingAddress = false
-                if openingFiles && (self.selection != priorSelection || self.listingOrder() != priorOrder ||
-                                    self.filters != priorFilters) {
-                    completion(.failure(CancellationError()))
-                    return
-                }
                 switch result {
-                case .success(let contents):
-                    _ = self.nextScanToken()
-                    self.pendingScan = nil
-                    self.isLoading = false
-                    self.directory = url
-                    if changingDirectory || openingFiles {
-                        self.pendingRename = nil
-                        self.selection = []
-                        self.searchQuery = ""
+                case .success(let (url, contents)):
+                    let reset = previousPath != url.path || openingFiles
+                    self.align(contents, resetSearch: reset,
+                               current: { $0.checkingAddress && $0.addressToken == token }) { session, prepared in
+                        session.checkingAddress = false
+                        if openingFiles && (session.selection != priorSelection || session.listingOrder() != priorOrder ||
+                                            session.filters != priorFilters) {
+                            completion(.failure(CancellationError()))
+                            return
+                        }
+                        _ = session.nextScanToken()
+                        session.resetRecovery()
+                        session.networkMount = Self.mount(containing: url, in: session.mountedNetworkPaths())
+                        session.pendingScan = nil
+                        session.isLoading = false
+                        session.directory = url
+                        if reset {
+                            session.pendingRename = nil
+                            session.selection = []
+                            session.searchQuery = ""
+                        }
+                        session.accept(prepared)
+                        completion(.success(url))
+                        session.onChange?()
                     }
-                    self.accept(contents)
-                    completion(.success(()))
-                    self.onChange?()
                 case .failure(let error):
+                    self.checkingAddress = false
                     completion(.failure(error))
                 }
             }
@@ -308,6 +484,9 @@ final class BrowserSession {
     func suspendBrowsing() {
         guard !browsingSuspended else { return }
         browsingSuspended = true
+        cancelArrangement()
+        recoveryWork?.cancel()
+        recoveryWork = nil
         cancelAddressCheck()
         photoCatalog.cancelInspection()
         if isLoading {
@@ -336,15 +515,112 @@ final class BrowserSession {
         else { refresh(forceRescan: true) }
     }
 
+    private func resetRecovery() {
+        waitingForNetworkMount = false
+        recoveryWork?.cancel()
+        recoveryWork = nil
+        recoveryDelay = 1
+        recoveryPending = false
+        failedReads.removeAll()
+        readAttempts.removeAll()
+    }
+
+    /// SMB can return EIO for stale handles even after the directory is readable
+    /// again. Back off on transport errors, but never loop on a malformed image.
+    func networkReadFailed(_ url: URL, error: Error) {
+        if error is MediaLimits.Limit || error is VideoPosterStore.UnsupportedContainer { return }
+        guard !browsingSuspended, volume == .network,
+              directory?.browsingPath == url.deletingLastPathComponent().browsingPath else { return }
+        let attempts = readAttempts[url, default: 0]
+        let transient = Self.disconnected(error, network: true)
+        guard attempts < (transient ? 8 : 1) else { return }
+        failedReads.insert(url)
+        scheduleRecovery()
+    }
+
+    /// The SMB client can abandon the mount after a long outage. Do not navigate
+    /// into its empty local mount point or try to mount it with guessed credentials.
+    private func waitForMissingMount() -> Bool {
+        guard let networkMount, !mountedNetworkPaths().contains(networkMount) else { return false }
+        if !waitingForNetworkMount {
+            waitingForNetworkMount = true
+            _ = nextScanToken()
+            pendingScan = nil
+            isLoading = false
+            apply([])
+            let message = L("网络共享已断开，请在访达中重新连接。")
+            loadError = message
+            onStatus?(message, .error)
+            onChange?()
+        }
+        scheduleRecovery()
+        return true
+    }
+
+    private func scheduleRecovery() {
+        guard !browsingSuspended, let directory, recoveryWork == nil else { return }
+        recoveryPending = true
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.directory == directory, !self.browsingSuspended else { return }
+            self.recoveryWork = nil
+            // An ongoing scan will report success or schedule its own retry.
+            guard !self.isLoading else { return }
+            self.refresh(trustingCache: false, forceRescan: true)
+        }
+        recoveryWork = work
+        let attempts = failedReads.map { readAttempts[$0, default: 0] }.max() ?? 0
+        let delay = max(recoveryDelay, min(30, Double(1 << attempts)))
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        if waitingForNetworkMount { recoveryDelay = min(30, recoveryDelay * 2) }
+    }
+
+    private func finishRecovery() {
+        guard recoveryPending else { return }
+        recoveryWork?.cancel()
+        recoveryWork = nil
+        recoveryPending = false
+        recoveryDelay = 1
+        let urls = failedReads
+        failedReads.removeAll()
+        guard volume == .network else { return }
+        for url in urls { readAttempts[url, default: 0] += 1 }
+        onNetworkRecovery?(urls)
+    }
+
+    private static func disconnected(_ error: Error, network: Bool) -> Bool {
+        let ns = error as NSError
+        guard ns.domain == NSPOSIXErrorDomain else { return false }
+        switch Int32(clamping: ns.code) {
+        case EIO, ENXIO, ENODEV: return network
+        case ENETDOWN, ENETUNREACH, ENETRESET, ECONNABORTED, ECONNRESET, ENOTCONN,
+             ETIMEDOUT, ECONNREFUSED, EHOSTDOWN, EHOSTUNREACH, ESTALE: return true
+        default: return false
+        }
+    }
+
+    /// A user-requested reload must also unstick a failed image when the
+    /// directory listing and file version themselves have not changed.
+    func reloadFromDisk() {
+        if !readAttempts.isEmpty {
+            failedReads.formUnion(readAttempts.keys)
+            readAttempts.removeAll()
+            recoveryPending = true
+        }
+        refresh(trustingCache: false, forceRescan: true)
+    }
+
     /// 切回应用只需跳过保鲜期再核对目录；已知写入或手动重新读取则完整枚举。
     func refresh(trustingCache: Bool = true, forceRescan: Bool = false) {
-        guard let directory, forceRescan || !isLoading else { return }
+        guard let directory else { return }
         guard !browsingSuspended else {
             rescanOnResume = rescanOnResume || forceRescan
             return
         }
+        guard !waitForMissingMount(), forceRescan || !isLoading else { return }
+        let verify = forceRescan || waitingForNetworkMount
+        waitingForNetworkMount = false
         let token = nextScanToken()
-        beginScan(directory, token: token, trustingCache: trustingCache && !forceRescan, forceRescan: forceRescan)
+        beginScan(directory, token: token, trustingCache: trustingCache && !verify, forceRescan: verify)
     }
 
     private func beginScan(_ url: URL, token: Int, trustingCache: Bool, forceRescan: Bool = false) {
@@ -355,16 +631,74 @@ final class BrowserSession {
         dispatchScan()
     }
 
+    /// MNT_NOWAIT uses the kernel's cached mount table without contacting a
+    /// disconnected share. This is never a substitute for file identity checks.
+    private static func networkMounts() -> [String] {
+        let count = getfsstat(nil, 0, MNT_NOWAIT)
+        guard count > 0 else { return [] }
+        var mounts: [statfs] = Array(repeating: .init(), count: Int(count) + 4)
+        let size = Int32(clamping: mounts.count * MemoryLayout<statfs>.stride)
+        let found = getfsstat(&mounts, size, MNT_NOWAIT)
+        guard found > 0 else { return [] }
+        return mounts.prefix(Int(found)).compactMap { entry in
+            guard entry.f_flags & UInt32(MNT_LOCAL) == 0 else { return nil }
+            return withUnsafeBytes(of: entry.f_mntonname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        }
+    }
+
+    private static func mount(containing directory: URL, in mounts: [String]) -> String? {
+        let path = directory.browsingPath
+        return mounts.filter { path == $0 || path.hasPrefix($0 + "/") }.max { $0.count < $1.count }
+    }
+
+    /// A selected child of a local folder (e.g. /Volumes) can itself be a network mount.
+    func containsNetworkFolder(_ folders: [URL]) -> Bool {
+        let mounts = mountedNetworkPaths()
+        return !mounts.isEmpty && folders.contains { Self.mount(containing: $0, in: mounts) != nil }
+    }
+
+    static func canStartScan(_ url: URL, active: [URL], networkMounts: @autoclosure () -> [String]) -> Bool {
+        if active.count < 2 { return true }
+        guard active.count == 2 else { return false }
+        let mounts = networkMounts()
+        return mount(containing: url, in: mounts) == nil &&
+            active.contains { mount(containing: $0, in: mounts) != nil }
+    }
+
+    /// An enumeration can span many toolbar changes. Only this small immutable
+    /// value crosses the worker boundary. No callback waits on the main queue.
+    private final class ScanOrder {
+        private var order: ListingOrder
+        private let lock = NSLock()
+        init(_ order: ListingOrder) { self.order = order }
+        var value: ListingOrder {
+            get { lock.withLock { order } }
+            set { lock.withLock { order = newValue } }
+        }
+    }
+    private var scanOrder: ScanOrder?
+
     private func dispatchScan() {
-        // A stuck old source cannot consume the current source's only worker. Repeated
-        // navigation replaces the pending URL, instead of queuing one scan per click.
-        guard activeScans < 2, let request = pendingScan else { return }
-        pendingScan = nil; activeScans += 1
+        // Keep just the newest pending location and one bounded escape slot for
+        // local browsing when old SMB reads are still waiting inside the kernel.
+        guard let request = pendingScan, Self.canStartScan(request.url, active: Array(activeScans.values),
+                                                            networkMounts: mountedNetworkPaths()) else { return }
+        pendingScan = nil
+        activeScans[request.token] = request.url
         let order = listingOrder()
+        let demand = ScanOrder(order)
+        scanOrder = demand
+        let revision = listingRevision
+        let generation = listingGeneration
+        let initialFilters = filters
+        let original = hasCompleteListing && !isArranging && listing.items.count >= Self.backgroundThreshold
+            ? listing.items : nil
+        let previous = hasCompleteListing && !isArranging && (onWillChangeFiles != nil || original != nil) ? items : nil
         // 现有清单可能已经包含用户选中的第几千张照片。重扫中不把它退回到首屏那一批。
-        let needsInitialListing = listing.items.isEmpty
+        let needsInitialListing = listing.items.isEmpty && !hasCompleteListing
         scanQueue.async { [weak self] in
             var publishPartial = needsInitialListing
+            var lastLocalPrefix: TimeInterval?
             // 冷启动首次进曾访问过的网络目录（内存还没装入，但本机 SSD 有 plist）：
             // 先在 <1ms 内从本机 SSD 读出快照送上屏，再去跑 SMB 目录 mtime 校验。
             if needsInitialListing, request.trustingCache,
@@ -373,10 +707,11 @@ final class BrowserSession {
                !snapshot.isFresh, snapshot.volume == .network {
                 // 旧快照覆盖整个目录。后来的首批数据只含少数条目，不能把用户刚选的照片挤掉。
                 publishPartial = false
+                let order = demand.value
                 let preview = Listing(snapshot.items, order: order)
                 let previewVisible = order.visibleItems(from: preview)
                 DispatchQueue.main.async {
-                    guard self.isScanCurrent(request.token), self.isLoading, self.items.isEmpty else { return }
+                    guard self.isScanCurrent(request.token), self.isLoading, self.items.isEmpty, order == self.listingOrder() else { return }
                     self.volume = snapshot.volume
                     self.install(preview, orderedBy: order, visible: previewVisible)
                     self.onStatus?(L("已显示缓存清单 · 正在后台核实…"), .directory)
@@ -390,16 +725,30 @@ final class BrowserSession {
                     order: order,
                     trustingCache: request.trustingCache,
                     forceRescan: request.forceRescan,
+                    demand: demand,
                     shouldContinue: { [weak self] in self?.isScanCurrent(request.token) == true },
                     onPartial: { [weak self] partialItems, volume in
                         guard publishPartial, let self, self.isScanCurrent(request.token) else { return }
-                        let partial = Listing(partialItems, order: order)
+                        let order = demand.value
+                        // A fast local scan can enumerate tens of thousands of files
+                        // before the first callback. Paint a useful first screen, then
+                        // finish enumerating without repeatedly sorting the same prefix.
+                        let first = lastLocalPrefix == nil
+                        if volume == .local {
+                            let now = ProcessInfo.processInfo.systemUptime
+                            if let lastLocalPrefix, now - lastLocalPrefix < 1.5 { return }
+                            lastLocalPrefix = now
+                        }
+                        let rows = volume == .local && first && partialItems.count > 2048
+                            ? Array(partialItems.prefix(2048)) : partialItems
+                        let partial = Listing(rows, order: order)
                         let partialVisible = order.visibleItems(from: partial)
+                        let found = partialItems.count
                         DispatchQueue.main.async {
-                            guard self.isScanCurrent(request.token), self.isLoading else { return }
+                            guard self.isScanCurrent(request.token), self.isLoading, order == self.listingOrder() else { return }
                             self.volume = volume
                             self.install(partial, orderedBy: order, visible: partialVisible)
-                            self.onStatus?(L("正在读取目录（已发现 %@ 个项目）…", String(partialItems.count)), .directory)
+                            self.onStatus?(L("正在读取目录（已发现 %@ 个项目）…", String(found)), .directory)
                             self.onChange?()
                         }
                     }
@@ -409,30 +758,72 @@ final class BrowserSession {
             if case .failure(let error) = result, !(error is CancellationError),
                self?.isScanCurrent(request.token) == true { failedVolume = VolumeKind.of(request.url) }
             else { failedVolume = .unknown }
+            let unchanged: Bool
+            if let original, case .success(let contents) = result, contents.order == order {
+                unchanged = original == contents.listing.items
+            } else { unchanged = false }
+            let change: FileChange?
+            if !unchanged, let previous, !initialFilters.hasMetadata, case .success(let contents) = result, contents.order == order {
+                change = Self.fileChange(from: previous, to: contents.visible, order: order) {
+                    self?.isScanCurrent(request.token) == true
+                }
+            } else { change = nil }
+            let canCompare = previous != nil
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.activeScans -= 1
-                if self.isScanCurrent(request.token) {
+                self.activeScans[request.token] = nil
+                defer { self.dispatchScan() }
+                guard self.isScanCurrent(request.token), !self.waitForMissingMount() else { return }
+                switch result {
+                case .success(let contents):
+                    self.align(contents, current: { $0.isScanCurrent(request.token) }) { session, prepared in
+                        session.isLoading = false
+                        let sameView = session.listingGeneration == generation && session.listingRevision == revision &&
+                            session.listingOrder() == order && session.filters == initialFilters && session.volume == prepared.volume
+                        if sameView, unchanged, session.pendingRename == nil, !session.isArranging {
+                            // The worker compared every version. Keep the current catalog
+                            // and selection; avoid two further full comparisons on the UI.
+                            if !session.rescanAfterLoading, let entry = prepared.cacheEntry {
+                                DirectoryIndexCache.shared.store(entry)
+                            }
+                            session.onStatus?("", .directoryDone)
+                            DispatchQueue.main.async {
+                                Self.releaseQueue.async { withExtendedLifetime(prepared) {} }
+                            }
+                        } else {
+                            session.accept(prepared, store: !session.rescanAfterLoading, change: sameView ? change : nil,
+                                           compareFiltered: canCompare && sameView && initialFilters.hasMetadata)
+                        }
+                        session.finishScan(request.token, successful: true)
+                    }
+                case .failure(let error):
                     self.isLoading = false
-                    switch result {
-                    case .success(let contents):
-                        self.accept(contents, store: !self.rescanAfterLoading)
-                    case .failure(let error):
-                        if !(error is CancellationError) {
-                            self.volume = failedVolume
-                            self.apply([])
-                            self.loadError = error.localizedDescription
-                            self.onStatus?(L("目录不可用：") + error.localizedDescription, .error)
+                    if !(error is CancellationError) {
+                        let network = self.networkMount != nil || self.volume == .network ||
+                            failedVolume == .network || self.recoveryPending
+                        self.volume = failedVolume
+                        self.apply([])
+                        self.loadError = error.localizedDescription
+                        self.onStatus?(L("目录不可用：") + error.localizedDescription, .error)
+                        if Self.disconnected(error, network: network) {
+                            self.scheduleRecovery()
+                            self.recoveryDelay = min(30, self.recoveryDelay * 2)
                         }
                     }
-                    if self.rescanAfterLoading {
-                        self.refresh(forceRescan: true)
-                    } else {
-                        self.onChange?()
-                    }
+                    self.finishScan(request.token, successful: false)
                 }
-                self.dispatchScan()
             }
+        }
+    }
+
+    private func finishScan(_ token: Int, successful: Bool) {
+        guard isScanCurrent(token) else { return }
+        scanOrder = nil
+        if rescanAfterLoading {
+            refresh(forceRescan: true)
+        } else {
+            onChange?()
+            if successful, isScanCurrent(token) { finishRecovery() }
         }
     }
 
@@ -447,6 +838,7 @@ final class BrowserSession {
     private static func readDirectory(_ url: URL, order: ListingOrder, trustingCache: Bool,
                                       forceRescan: Bool = false,
                                       verifyCachedAccess: Bool = false,
+                                      demand: ScanOrder? = nil,
                                       shouldContinue: () -> Bool = { true },
                                       onPartial: (([MediaItem], VolumeKind) -> Void)? = nil) throws -> DirectoryRead {
         guard shouldContinue() else { throw CancellationError() }
@@ -464,22 +856,70 @@ final class BrowserSession {
         }
         guard shouldContinue() else { throw CancellationError() }
         let entry = cached == nil ? DirectoryIndexCache.prepareEntry(items, for: url, volume: volume) : nil
-        let listing = Listing(items, order: order)
-        return DirectoryRead(listing: listing, visible: order.visibleItems(from: listing), order: order,
-                             volume: volume, cacheEntry: entry)
+        let latest = demand?.value ?? order
+        let listing = Listing(items, order: latest)
+        guard shouldContinue() else { throw CancellationError() }
+        return DirectoryRead(listing: listing, visible: latest.visibleItems(from: listing, current: shouldContinue),
+                             order: latest, volume: volume, cacheEntry: entry)
     }
 
-    private func accept(_ contents: DirectoryRead, store: Bool = true) {
+    /// If the order changed during the final sort, keep the scan pending and
+    /// realign that same snapshot asynchronously. No filesystem rescan.
+    private func align(_ read: DirectoryRead, resetSearch: Bool = false,
+                       current: @escaping (BrowserSession) -> Bool,
+                       publish: @escaping (BrowserSession, DirectoryRead) -> Void) {
+        guard current(self) else { return }
+        let order = listingOrder(searchText: resetSearch ? "" : nil)
+        guard read.listing.items.count >= Self.backgroundThreshold, order != read.order else {
+            publish(self, read)
+            return
+        }
+        arrangeQueue.async { [weak self] in
+            var listing = read.listing
+            listing.sort(using: order)
+            let aligned = DirectoryRead(listing: listing, visible: order.visibleItems(from: listing),
+                                        order: order, volume: read.volume, cacheEntry: read.cacheEntry)
+            DispatchQueue.main.async {
+                self?.align(aligned, resetSearch: resetSearch, current: current, publish: publish)
+            }
+        }
+    }
+
+    private func accept(_ contents: DirectoryRead, store: Bool = true, change: FileChange? = nil,
+                        compareFiltered: Bool = false) {
         if store, let entry = contents.cacheEntry { DirectoryIndexCache.shared.store(entry) }
         loadError = nil
         volume = contents.volume
         let renamed = pendingRename
         pendingRename = nil
-        install(contents.listing, orderedBy: contents.order, visible: contents.visible, renamed: renamed)
+        if let change, renamed == nil, !isArranging, filters.isEmpty, contents.order.needle.isEmpty,
+           contents.order == listingOrder(), listing.items.count >= Self.backgroundThreshold,
+           change.oldCount == items.count, change.oldCount == listing.items.count,
+           change.newCount == contents.listing.items.count, change.count <= 4096,
+           change.removed.rangeView.count + change.inserted.rangeView.count <= 256 {
+            // A verified merge knows which entries changed, including a single
+            // edit at the far end of a large folder. Avoid scanning all rows again.
+            let previous = change.removed.union(change.updatedBefore).compactMap {
+                items[$0].canHavePhotoMetadata ? items[$0] : nil
+            }
+            let current = change.inserted.union(change.updated).compactMap {
+                contents.visible[$0].canHavePhotoMetadata ? contents.visible[$0] : nil
+            }
+            setListing(contents.listing, removing: previous, refreshing: current)
+            sortedCandidates = contents.visible
+            if change.structural { onWillChangeFiles?(change) }
+            publishRows(contents.visible, selection: change.mapSelection(selection),
+                        replacements: change.structural ? nil : change.updated)
+        } else {
+            install(contents.listing, orderedBy: contents.order, visible: contents.visible, renamed: renamed,
+                    change: change, compareFiltered: compareFiltered)
+        }
+        hasCompleteListing = true
         onStatus?("", .directoryDone)
     }
 
     private func apply(_ items: [MediaItem]) {
+        hasCompleteListing = false
         let order = listingOrder()
         setListing(Listing(items, order: order))
         publish(order.visibleItems(from: listing))
@@ -488,14 +928,22 @@ final class BrowserSession {
     /// A scan can outlive a toolbar change. Reuse its sorted result when only
     /// the filter changed, and always publish the user's latest order.
     private func install(_ prepared: Listing, orderedBy previous: ListingOrder, visible: [MediaItem],
-                         renamed: (source: MediaItem, destination: URL)? = nil) {
+                         renamed: (source: MediaItem, destination: URL)? = nil,
+                         change: FileChange? = nil, compareFiltered: Bool = false) {
         let current = listingOrder()
         var prepared = prepared
         if previous.key != current.key || previous.ascending != current.ascending {
             prepared.sort(using: current)
         }
         setListing(prepared)
-        publish(current == previous ? visible : current.visibleItems(from: listing), renamed: renamed)
+        let candidates = current == previous ? visible : current.visibleItems(from: listing)
+        sortedCandidates = candidates
+        let next = filtered(candidates)
+        // Metadata matching belongs to the live catalog. Compare only its actual rows,
+        // and only on a completed scan, never when the user changes a filter.
+        let delta = compareFiltered ? Self.fileChange(from: items, to: next, order: current, current: { true }) : change
+        if let delta, delta.structural, delta.oldCount == items.count, delta.newCount == next.count { onWillChangeFiles?(delta) }
+        publishSelection(next, renamed: renamed)
     }
 
     // MARK: - Sorting and filtering
@@ -504,12 +952,14 @@ final class BrowserSession {
         private(set) var items: [MediaItem]
         let files: PhotoCatalog.Files
         private(set) var suffixes: [String]
+        private(set) var sortedBy: ListingOrder?
         let availableExtensions: [(suffix: String, count: Int)]
 
         /// Empty and removal-only lists are already ordered. New scans sort
         /// on the worker before any search or extension filter is applied.
         init(_ items: [MediaItem], order: ListingOrder? = nil) {
             self.items = order.map { items.sorted(by: $0.precedes) } ?? items
+            sortedBy = order
             files = PhotoCatalog.Files(self.items)
             var counts = [String: Int]()
             // 和 items 保持同一索引。目录名即使带点也不参与后缀统计。
@@ -539,6 +989,7 @@ final class BrowserSession {
                 if counts[ext] == 0 { counts[ext] = nil }
             }
             self.items = items
+            sortedBy = previous.sortedBy
             self.suffixes = suffixes
             files = previous.files.removing(dropped, remaining: items)
             availableExtensions = Self.ranked(counts)
@@ -555,9 +1006,22 @@ final class BrowserSession {
             item.isDirectory ? "" : (item.name as NSString).pathExtension.lowercased()
         }
 
-        mutating func sort(using order: ListingOrder) {
-            items.sort(by: order.precedes)
+        @discardableResult
+        mutating func sort(using order: ListingOrder, current: () -> Bool = { true }) -> Bool {
+            guard sortedBy?.key != order.key || sortedBy?.ascending != order.ascending else { return true }
+            let precedes = order.precedes
+            var comparisons = 0
+            do {
+                try items.sort { a, b in
+                    comparisons += 1
+                    if comparisons.isMultiple(of: 1024), !current() { throw CancellationError() }
+                    return precedes(a, b)
+                }
+            } catch { return false }
+            guard current() else { return false }
             suffixes = items.map(Self.suffix)
+            sortedBy = order
+            return true
         }
     }
 
@@ -571,17 +1035,20 @@ final class BrowserSession {
             BrowserSession.comparator(key: key, ascending: ascending)
         }
 
-        func visibleItems(from listing: Listing) -> [MediaItem] {
+        func visibleItems(from listing: Listing, current: () -> Bool = { true }) -> [MediaItem] {
             if extensions.isEmpty && needle.isEmpty { return listing.items }
-            return listing.items.indices.compactMap { index in
+            var result = [MediaItem]()
+            for index in listing.items.indices {
+                if index.isMultiple(of: 256), !current() { return [] }
                 let item = listing.items[index]
                 guard item.isDirectory || extensions.isEmpty || extensions.contains(listing.suffixes[index])
-                    else { return nil }
+                    else { continue }
                 guard needle.isEmpty ||
                     item.name.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
-                    else { return nil }
-                return item
+                    else { continue }
+                result.append(item)
             }
+            return result
         }
     }
 
@@ -591,6 +1058,7 @@ final class BrowserSession {
     }
 
     private func resort() {
+        if arrangeInBackground(filtering: false) { return }
         let order = listingOrder()
         listing.sort(using: order)
         publish(order.visibleItems(from: listing))
@@ -598,7 +1066,8 @@ final class BrowserSession {
     }
 
     /// 在替换旧清单和选区之前读取可见位置。排序、目录导航和删除仍走各自的逻辑。
-    private func refilter(reorder: Bool = false, metadataUpdate: Bool = false) {
+    private func refilter(reorder: Bool = false, metadataUpdate: Bool = false, typing: Bool = false) {
+        if arrangeInBackground(filtering: true, typing: typing, metadataUpdate: metadataUpdate) { return }
         if reorder { sortedCandidates = listingOrder().visibleItems(from: listing) }
         let visible = filtered(sortedCandidates)
         if visible != items {
@@ -608,6 +1077,64 @@ final class BrowserSession {
             return
         }
         onChange?()
+    }
+
+    /// A projection does not own selection or scrolling. Capture both again
+    /// when installing if the user selected or scrolled during background work.
+    private func arrangeInBackground(filtering: Bool, typing: Bool = false, metadataUpdate: Bool = false) -> Bool {
+        cancelArrangement()
+        scanOrder?.value = listingOrder()
+        guard !applyingFileOpen, listing.items.count >= Self.backgroundThreshold, !browsingSuspended
+        else { return false }
+        let order = listingOrder(), source = listing, before = items, selected = selection
+        let filter = filters, metadata = filter.hasMetadata ? photoCatalog.filterValues : [:]
+        let work = BlockOperation()
+        arrangement = work
+        work.addExecutionBlock { [weak self, weak work] in
+            guard let work else { return }
+            var prepared = source
+            guard prepared.sort(using: order, current: { !work.isCancelled }) else { return }
+            let candidates = order.visibleItems(from: prepared) { !work.isCancelled }
+            guard !work.isCancelled else { return }
+            let next = !filter.hasMetadata ? candidates : candidates.filter {
+                $0.isDirectory || ($0.isPhoto && filter.matches(metadata[$0.url]))
+            }
+            guard !work.isCancelled else { return }
+            let changed = next != before
+            var positions = [URL: Int]()
+            var matches = IndexSet()
+            if changed {
+                positions.reserveCapacity(next.count)
+                for (index, item) in next.enumerated() {
+                    if index.isMultiple(of: 1024), work.isCancelled { return }
+                    positions[item.url] = index
+                }
+                let snapshot = SelectionSnapshot(selected.map { before[$0] })
+                matches = snapshot.matches(in: next, positions: positions)
+            }
+            guard !work.isCancelled else { return }
+            DispatchQueue.main.async { [weak self, prepared, positions, matches] in
+                guard let self, self.arrangement === work, !work.isCancelled else { return }
+                self.arrangement = nil
+                self.retireLargeListing()
+                self.listing = prepared
+                self.sortedCandidates = candidates
+                if changed {
+                    if filtering { self.onWillFilter?() }
+                    let resolved = self.selection == selected ? matches
+                        : SelectionSnapshot(self.selectedItems).matches(in: next, positions: positions)
+                    self.publishRows(next, selection: resolved, positions: positions)
+                }
+                if changed || !metadataUpdate { self.onChange?() }
+            }
+        }
+        // Only the latest task is retained during typing. A cancelled delayed
+        // block must not keep an entire previous folder alive.
+        arrangeQueue.asyncAfter(deadline: .now() + (typing ? 0.12 : 0)) { [weak work] in
+            guard let work, !work.isCancelled else { return }
+            work.start()
+        }
+        return true
     }
 
     /// 旧顺序只在重排时借用。结果为空时保留它，直至同目录再次出现结果。
@@ -626,11 +1153,12 @@ final class BrowserSession {
         if item.isPhoto {
             let stem = (item.name as NSString).deletingPathExtension
             if let sibling = items.firstIndex(where: {
-                $0.isPhoto && ($0.name as NSString).deletingPathExtension == stem
+                $0.isPhoto && $0.name.hasPrefix(stem) && ($0.name as NSString).deletingPathExtension == stem
             }) { return sibling }
         }
         // 按筛选前的顺序向两侧查找，距离相同时优先下一项。
-        let positions = Dictionary(items.indices.map { (items[$0].url, $0) }, uniquingKeysWith: { first, _ in first })
+        let positions = visiblePositions ?? Dictionary(items.indices.map { (items[$0].url, $0) },
+                                                        uniquingKeysWith: { first, _ in first })
         for distance in 1..<anchor.items.count {
             let next = anchor.index + distance
             if next < anchor.items.count, let index = positions[anchor.items[next].url] { return index }
@@ -656,6 +1184,23 @@ final class BrowserSession {
     /// is parked behind detail. Never give a replacement the old file's selection.
     struct SelectionSnapshot {
         private var originals: [URL: MediaItem] = [:]
+        private var originalRows: (items: [MediaItem], rows: IndexSet, revision: Int)?
+
+        /// Park a large selection during detail without building a dictionary
+        /// of every file unless the directory has actually changed.
+        init(items: [MediaItem], rows: IndexSet, revision: Int) {
+            originalRows = (items, rows, revision)
+        }
+
+        private mutating func resolveRows() {
+            guard let saved = originalRows else { return }
+            originals.reserveCapacity(saved.rows.count)
+            for row in saved.rows where saved.items.indices.contains(row) {
+                let item = saved.items[row]
+                originals[item.url] = item
+            }
+            originalRows = nil
+        }
 
         init(_ selected: [MediaItem], renamed: (source: MediaItem, destination: URL)? = nil) {
             originals.reserveCapacity(selected.count)
@@ -666,23 +1211,36 @@ final class BrowserSession {
         }
 
         mutating func followRename(_ change: FileOperations.Reversal) {
+            guard change.destination != nil else { return }
+            resolveRows()
             guard let old = change.destination, let original = originals.removeValue(forKey: old) else { return }
             originals[change.source] = original
         }
 
-        func matches(in items: [MediaItem]) -> IndexSet {
+        static func sameIdentity(_ original: MediaItem, _ item: MediaItem) -> Bool {
+            guard original.isDirectory == item.isDirectory, original.created == item.created else { return false }
+            if original.fileID != 0 && item.fileID != 0 { return original.fileID == item.fileID }
+            // SMB may omit stable file IDs. Use the enumerated size and time.
+            return original.modified == item.modified && original.size == item.size
+        }
+
+        func matches(in items: [MediaItem], positions: [URL: Int]? = nil, revision: Int? = nil) -> IndexSet {
+            if let saved = originalRows {
+                if saved.revision == revision { return saved.rows }
+                var resolved = self
+                resolved.resolveRows()
+                return resolved.matches(in: items, positions: positions)
+            }
             guard !originals.isEmpty else { return [] }
-            return IndexSet(items.indices.filter { index in
+            func matches(_ index: Int) -> Bool {
                 let item = items[index]
-                guard let original = originals[item.url], original.isDirectory == item.isDirectory else { return false }
-                if original.fileID != 0 && item.fileID != 0 {
-                    // An in-place edit can change size and mtime without changing the file.
-                    return original.fileID == item.fileID && original.created == item.created
-                }
-                // SMB may not supply file IDs. Use the version already returned by
-                // enumeration instead of issuing a stat per selected photograph.
-                return original.created == item.created && original.modified == item.modified && original.size == item.size
-            })
+                guard let original = originals[item.url] else { return false }
+                return Self.sameIdentity(original, item)
+            }
+            if let positions, originals.count < items.count / 4 {
+                return IndexSet(originals.keys.compactMap { positions[$0] }.filter(matches))
+            }
+            return IndexSet(items.indices.filter(matches))
         }
     }
 
@@ -692,14 +1250,21 @@ final class BrowserSession {
                                   afterRemoval next: URL? = nil) {
         guard items != visible else { return }
         let previous = SelectionSnapshot(selectedItems, renamed: renamed)
-        replacementRows = changedVersions(in: visible)
-        listingRevision += 1
-        items = visible
-        selection = previous.matches(in: visible)
+        publishRows(visible, selection: previous.matches(in: visible), replacements: changedVersions(in: visible))
         if selection.isEmpty, let next, let index = visible.firstIndex(where: { $0.url == next }) {
             // Only a deliberate removal may advance to the adjacent item.
             selection = IndexSet(integer: index)
         }
+    }
+
+    private func publishRows(_ visible: [MediaItem], selection: IndexSet, positions: [URL: Int]? = nil,
+                             replacements: IndexSet? = nil) {
+        replacementRows = replacements
+        listingRevision += 1
+        readAttempts.removeAll()
+        items = visible
+        visiblePositions = positions
+        self.selection = selection
     }
 
     private static func comparator(key: SortKey, ascending: Bool) -> (MediaItem, MediaItem) -> Bool {
@@ -910,7 +1475,7 @@ final class BrowserSession {
         case .success(let change):
             let target = change.source
             onEditCommitted?(edit.verb, change)
-            if directory?.standardizedFileURL.path == target.deletingLastPathComponent().standardizedFileURL.path {
+            if directory?.browsingPath == target.deletingLastPathComponent().browsingPath {
                 followRename(change)
                 refresh(trustingCache: false, forceRescan: true)
             }
@@ -970,6 +1535,10 @@ final class BrowserSession {
             if rows.count == paths.count { break }
         }
         guard !rows.isEmpty else { return }
+        let visibleRows = items.count == listing.items.count ? rows : IndexSet(items.indices.filter { removed(items[$0]) })
+        if !visibleRows.isEmpty {
+            onWillChangeFiles?(FileChange(oldCount: items.count, removed: visibleRows))
+        }
         // 删除最后一张照片后，下一次 ⌘退格不能指向整个目录或伴随的 XMP。
         // 操作完成前用户可能已改选，也可能只成功处理了部分选区。
         func canContinue(_ item: MediaItem) -> Bool { item.isPhoto || item.isNativelyPlayableVideo }
@@ -984,10 +1553,12 @@ final class BrowserSession {
         // 删除不改变余下条目的顺序，同时移除筛选隐藏的文件，避免清除条件时重新出现。
         let complete = sortedCandidates.count == listing.items.count
         let dropped = rows.map { listing.items[$0] }
+        let arranging = isArranging
         setListing(Listing(listing, removing: rows, dropped: dropped), removing: dropped)
         if complete { sortedCandidates = listing.items }
         else { sortedCandidates.removeAll(where: removed) }
         publishSelection(filtered(sortedCandidates), afterRemoval: next)
+        if arranging { refilter(reorder: true) }
         onChange?()
     }
 

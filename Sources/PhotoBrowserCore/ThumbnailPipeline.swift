@@ -95,7 +95,7 @@ public final class ThumbnailMemoryStore {
 
     public func removeAll() { cache.removeAllObjects() }
     private func key(_ url: URL, _ version: MediaVersion) -> NSString {
-        "\(url.standardizedFileURL.path)|\(version.cacheKey)" as NSString
+        "\(url.browsingPath)|\(version.cacheKey)" as NSString
     }
     public func preview(url: URL, version: MediaVersion, edge: Int) -> DecodedPreview? {
         guard let entry = cache.object(forKey: key(url, version)), entry.edge >= edge else { return nil }
@@ -110,14 +110,15 @@ public final class ThumbnailMemoryStore {
     }
 }
 
-/// Latest-demand scheduler. Two regular jobs and one reserved slot for a new viewport.
+/// Latest-demand scheduler. Network rows get bounded headroom for stale and slow reads.
 /// File attributes, cache reads and geometry probes never run on the main thread.
 public final class ThumbnailPipeline {
     public var onReady: ((Int) -> Void)?
+    public var onNetworkReadFailure: ((URL, Error) -> Void)?
     public var onThumbnail: ((Int, ThumbnailResult) -> Void)?
     public var sourcePreview: ((Int) -> DecodedPreview?)?
     public var diskCache: ThumbnailCache?
-    /// 列表仅缓存摘要。其余管线默认和图片使用同一个缓存实例。
+    /// 可单独指定摘要缓存。列表只借用照片墙的磁盘图，不另写一份小图。
     public var metadataCache: ThumbnailCache?
     public private(set) var readBudget: Int
     public var targetPixelSize = 0
@@ -145,14 +146,23 @@ public final class ThumbnailPipeline {
     private let decode: (URL, Int) throws -> DecodedPreview
     private let boundedDecode: ((URL, Int) throws -> ThumbnailResult)?
     private let quickDecode: ((URL, Int) throws -> ThumbnailResult?)?
-    /// Cancellable, size-aware decode hooks used by the built-in views so 256 KiB chunked SMB reads
-    /// abort within ~2 ms when the user scrolls or navigates away.
-    public var cancellableBoundedDecode: ((URL, Int, MediaVersion?, () -> Bool) throws -> ThumbnailResult)?
-    public var cancellableQuickDecode: ((URL, Int, MediaVersion?, () -> Bool) throws -> ThumbnailResult?)?
+    /// Check demand between bounded reads. An SMB call already in progress
+    /// can only be abandoned once the system returns control.
+    public var cancellableBoundedDecode: ((URL, Int, MediaVersion?, @escaping () -> Bool) throws -> ThumbnailResult)? {
+        didSet { combinedRawProbe = false }
+    }
+    public var cancellableQuickDecode: ((URL, Int, MediaVersion?, () -> Bool) throws -> ThumbnailResult?)? {
+        didSet { combinedRawProbe = false }
+    }
+    private var combinedRawProbe = false
+    private var mediaTier: ThumbnailTier?
     private let upgradesThumbnails: Bool
     private var files: [URL] = []
     private var listedItems: [MediaItem] = []
-    private var liveVersions: [MediaVersion] = []
+    // The browser already holds the versioned listing. A second array of URLs and
+    // timestamps on every keystroke/scan was linear work on the main thread.
+    private var indices: Range<Int> { listedItems.isEmpty ? files.indices : listedItems.indices }
+    private func url(at index: Int) -> URL { listedItems.isEmpty ? files[index] : listedItems[index].url }
     public private(set) var memoryHits = 0
     public private(set) var diskHits = 0
     public private(set) var sourceDecodes = 0
@@ -163,8 +173,10 @@ public final class ThumbnailPipeline {
     // An NSCache eviction must not restart the same visible decode on every
     // completion. Cells own displayed images. A new viewport can request them again.
     private var delivered = Set<Job>()
+    private var isNetworkList: Bool { network && mediaTier == .small }
     private var activeRequests: ArraySlice<Int> {
-        wanted.prefix(pressure.allowsPrefetch ? wanted.count : visibleCount)
+        let includeMargin = pressure.allowsPrefetch && !(isNetworkList && isUserInteracting)
+        return wanted.prefix(includeMargin ? wanted.count : visibleCount)
     }
     public var memoryBudget: Int { cache.totalCostLimit }
     /// Stage 1 background warming: quick 64–128 KiB header/embedded sweep across the whole folder
@@ -181,6 +193,15 @@ public final class ThumbnailPipeline {
     private var sources: [Int: ThumbnailSource] = [:]
     private var pendingUpgrade = Set<Int>()
     private var inFlight = Set<Job>()
+    // Disk hits must be able to reach the screen even when every source read
+    // is waiting for SMB. Misses live only as long as their viewport demand.
+    private var rowLookups = Set<Job>()
+    private var rowMisses = Set<Job>()
+    private var networkJobs = [Job: TimeInterval]()
+    private var waitForLanding: DispatchWorkItem?
+    private var slowRowCheck: DispatchWorkItem?
+    private var expensiveNetworkJobs = Set<Job>()
+    private var network = false
     private var paused = true
     private var bytesRead = 0
     // Worker-side admission checks between blocking stages; never synchronously wait for UI.
@@ -212,7 +233,9 @@ public final class ThumbnailPipeline {
     /// read a browser's session or retain its views while waiting for a network file.
     public func configureMediaDecoding(volume: VolumeKind, tier: ThumbnailTier) {
         precondition(Thread.isMainThread)
-        let budget = volume == .network ? ThumbnailDecoder.networkReadBudget : ThumbnailDecoder.defaultReadBudget
+        network = volume == .network
+        mediaTier = tier
+        let budget = network ? ThumbnailDecoder.networkReadBudget : ThumbnailDecoder.defaultReadBudget
         readBudget = budget
         cancellableBoundedDecode = { url, edge, version, shouldContinue in
             if MediaKind(extension: url.pathExtension) == .video {
@@ -221,18 +244,29 @@ public final class ThumbnailPipeline {
                 return ThumbnailResult(image: poster.image, source: .full, bytesRead: 0,
                     sourceDimensions: (Int(poster.info.pixelSize.width), Int(poster.info.pixelSize.height)))
             }
-            return try ThumbnailDecoder.decode(url: url, maxPixelSize: edge, readBudget: budget,
-                                              satisfies: edge, knownFileSize: version?.size,
-                                              shouldContinue: shouldContinue)
+            let raw = ThumbnailDecoder.rawExtensions.contains(url.pathExtension.lowercased())
+            let result = try ThumbnailDecoder.decode(url: url, maxPixelSize: edge, readBudget: budget,
+                satisfies: raw ? min(320, edge) : edge, knownFileSize: version?.size, network: volume == .network,
+                shouldContinue: shouldContinue)
+            guard shouldContinue() else { throw CancellationError() }
+            if let version, !version.matchesEntry(at: url) { throw SourceVersionChanged() }
+            return result
         }
         cancellableQuickDecode = { url, edge, version, shouldContinue in
             // 列表可用小预览。墙只接受 RAW 内嵌快图，避免普通 JPEG 先出现小图和黑边。
             if tier == .large {
                 guard ThumbnailDecoder.rawExtensions.contains(url.pathExtension.lowercased()) else { return nil }
             } else if MediaKind(extension: url.pathExtension) == .video { return nil }
-            return try ThumbnailDecoder.decodeQuickly(url: url, maxPixelSize: edge, readBudget: budget,
-                minimumEdge: tier == .large ? 320 : 48, knownFileSize: version?.size, shouldContinue: shouldContinue)
+            let result = try ThumbnailDecoder.decodeQuickly(url: url, maxPixelSize: edge, readBudget: budget,
+                minimumEdge: tier == .large ? 320 : 48, knownFileSize: version?.size,
+                network: volume == .network, shouldContinue: shouldContinue)
+            guard shouldContinue() else { throw CancellationError() }
+            if result != nil, let version, !version.matchesEntry(at: url) { throw SourceVersionChanged() }
+            return result
         }
+        // The built-in full RAW path already probes for an embedded preview.
+        // A separate quick miss would repeat the same 512 KiB and IFD seeks.
+        combinedRawProbe = true
     }
 
     public func setMemoryBudget(_ value: Int) {
@@ -255,8 +289,9 @@ public final class ThumbnailPipeline {
 
     public func notifyUserInteraction() {
         precondition(Thread.isMainThread)
+        let dropMargin = isNetworkList && !isUserInteracting
         isUserInteracting = true
-        if prefetchJob != nil {
+        if prefetchJob != nil || dropMargin {
             prefetchJob = nil
             synchronizeDemand()
         }
@@ -264,6 +299,7 @@ public final class ThumbnailPipeline {
         let resume = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.isUserInteracting = false
+            if self.isNetworkList { self.synchronizeDemand() }
             self.pump()
         }
         interactionResumeWork = resume
@@ -272,11 +308,9 @@ public final class ThumbnailPipeline {
 
     public func reset(files: [URL]) {
         precondition(Thread.isMainThread)
-        interactionResumeWork?.cancel()
-        interactionResumeWork = nil
-        isUserInteracting = false
+        cancelWakeups()
         listedItems = []
-        generation += 1; self.files = files; liveVersions = []; memoryHits = 0; diskHits = 0; sourceDecodes = 0; wanted = []; failed = []
+        generation += 1; self.files = files; memoryHits = 0; diskHits = 0; sourceDecodes = 0; wanted = []; failed = []
         delivered.removeAll()
         visibleCount = 0
         remainingQuickPrefetch.removeAll()
@@ -290,9 +324,8 @@ public final class ThumbnailPipeline {
     /// Attributes already obtained by the current directory enumeration: cache hits need no
     /// additional source stat/SMB round trip. Source decodes still verify after reading.
     public func reset(items: [MediaItem], prefetching indices: IndexSet = []) {
-        reset(files: items.map(\.url))
+        reset(files: [])
         listedItems = items
-        liveVersions = items.map(\.version)
         let valid = indices.intersection(IndexSet(items.indices))
         remainingPrefetch = valid
         if quickDecode != nil || cancellableQuickDecode != nil {
@@ -302,18 +335,27 @@ public final class ThumbnailPipeline {
 
     /// 跨视图借用像素时，隐藏视图的同一索引可能仍对应旧目录、旧排序或旧文件。
     public func preview(at index: Int, matching item: MediaItem) -> DecodedPreview? {
-        guard files.indices.contains(index), liveVersions.indices.contains(index),
-              files[index] == item.url, liveVersions[index] == item.version else { return nil }
+        guard listedItems.indices.contains(index), listedItems[index].url == item.url,
+              listedItems[index].version == item.version else { return nil }
         return preview(at: index)
     }
 
     public func preview(at index: Int) -> DecodedPreview? {
         if let hit = cache.object(forKey: NSNumber(value: index)) { return hit }
-        guard files.indices.contains(index), liveVersions.indices.contains(index) else { return nil }
-        return ThumbnailMemoryStore.shared.preview(url: files[index], version: liveVersions[index],
+        guard listedItems.indices.contains(index) else { return nil }
+        return ThumbnailMemoryStore.shared.preview(url: listedItems[index].url, version: listedItems[index].version,
             edge: requestedPixelSize?(index) ?? maxPixelSize)
     }
     public func hasFailed(at index: Int) -> Bool { failed.contains(index) }
+
+    /// After directory verification, remove only matching negative cache entries.
+    /// The current viewport still determines which files may start work.
+    public func retryNetworkFailures(_ urls: Set<URL>) {
+        precondition(Thread.isMainThread)
+        guard network, !failed.isEmpty else { return }
+        failed = failed.filter { !urls.contains(url(at: $0)) }
+        pump()
+    }
     public func hasFailedForTesting(at index: Int) -> Bool { hasFailed(at: index) }
     public func source(at index: Int) -> ThumbnailSource? { sources[index] }
     public var bytesTransferred: Int { bytesRead }
@@ -329,9 +371,7 @@ public final class ThumbnailPipeline {
         if paused {
             delivered.removeAll()
             prefetchJob = nil
-            interactionResumeWork?.cancel()
-            interactionResumeWork = nil
-            isUserInteracting = false
+            cancelWakeups()
         }
         synchronizeDemand()
         pump()
@@ -342,17 +382,30 @@ public final class ThumbnailPipeline {
         var seen = Set<Int>()
         var requested = [Int]()
         var visible = 0
-        for (offset, index) in indices.enumerated() where files.indices.contains(index) && seen.insert(index).inserted {
+        for (offset, index) in indices.enumerated() where self.indices.contains(index) && seen.insert(index).inserted {
             requested.append(index)
             if offset < visibleLimit { visible += 1 }
         }
         if !paused, requested == wanted, visible == self.visibleCount,
            prefetchFrom == prefetchStart, requestedPixelSize == nil {
-            if inFlight.isEmpty {
+            if inFlight.isEmpty && rowLookups.isEmpty {
                 delivered.removeAll(keepingCapacity: true)
                 pump()
             }
             return
+        }
+        // Never wait for scrolling to finish to show cached rows. Only defer
+        // *new source opens* when dragging across disjoint viewports. Ordinary
+        // line-by-line scrolling can keep filling the overlapping rows.
+        if isNetworkList && isUserInteracting && visible > 0 &&
+            (waitForLanding != nil || seen.isDisjoint(with: wanted.prefix(self.visibleCount))) {
+            waitForLanding?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.waitForLanding = nil
+                self?.pump()
+            }
+            waitForLanding = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.055, execute: work)
         }
         self.visibleCount = visible
         delivered.removeAll(keepingCapacity: true)
@@ -371,6 +424,7 @@ public final class ThumbnailPipeline {
             }
             if let prefetchJob { demand.insert(prefetchJob) }
         }
+        if !rowMisses.isEmpty { rowMisses.formIntersection(demand) }
         demandLock.lock()
         liveDemand = demand
         demandLock.unlock()
@@ -384,28 +438,92 @@ public final class ThumbnailPipeline {
         demandLock.lock(); defer { demandLock.unlock() }
         return liveDemand.contains(job)
     }
+
+    private func expensiveNetworkSource(_ index: Int) -> Bool {
+        guard network, listedItems.indices.contains(index) else { return false }
+        let item = listedItems[index]
+        if item.kind == .video { return true }
+        switch item.url.pathExtension.lowercased() {
+        case "dng", "rw2", "orf", "srw", "srw2", "tiff", "tif": return true
+        default: return item.kind != .raw && item.size > ThumbnailDecoder.maximumBufferedSourceBytes
+        }
+    }
+
+    private func cancelWakeups() {
+        interactionResumeWork?.cancel()
+        interactionResumeWork = nil
+        isUserInteracting = false
+        waitForLanding?.cancel()
+        waitForLanding = nil
+        slowRowCheck?.cancel()
+        slowRowCheck = nil
+    }
+
+    // An outstanding SMB call cannot be preempted safely. Keep the original
+    // job and all its version checks. After 250 ms another visible row can
+    // start without waiting for a completion or another scroll notification.
+    // One wakeup covers the whole list. Do not poll a stalled mount.
+    private func watchSlowRows(since now: TimeInterval) {
+        guard isNetworkList, pressure.allowsPrefetch, slowRowCheck == nil, visibleCount > 0,
+              let next = networkJobs.values.filter({ $0 > now }).min() else { return }
+        let check = DispatchWorkItem { [weak self] in
+            self?.slowRowCheck = nil
+            self?.pump()
+        }
+        slowRowCheck = check
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, next - ProcessInfo.processInfo.systemUptime),
+                                     execute: check)
+    }
+
     private func pump() {
         guard !paused else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        defer { watchSlowRows(since: now) }
         let stale = inFlight.contains { !isNeeded($0) }
         let base = pressure.concurrentJobs(maxConcurrentJobs)
-        let limit = stale && pressure.allowsPrefetch ? base + 1 : base
-        guard inFlight.count < limit else { return }
+        // Two normal source reads, at most two replacements for slow reads,
+        // and one for a superseded viewport. Disk lookups are independent.
+        let slow = isNetworkList && pressure.allowsPrefetch
+            ? min(2, networkJobs.values.filter { $0 <= now }.count) : 0
+        let limit = base + (stale && pressure.allowsPrefetch ? 1 : 0) + slow
+        // Stale SMB calls can remain in the kernel for minutes. Keep local slots usable.
+        let remote = network ? 0 : networkJobs.count
+        let rowCache = mediaTier == .small && !listedItems.isEmpty && (diskCache?.currentByteLimit ?? 0) > 0
+            ? diskCache : nil
+        let lookupLimit = pressure.concurrentJobs(2)
+        func canReadSource() -> Bool { inFlight.count - remote < limit }
+        guard canReadSource() || (rowCache != nil && rowLookups.count < lookupLimit) else { return }
         var foregroundPending = false
-        for index in activeRequests {
+        var deferredRow: Job?
+        for (position, index) in activeRequests.enumerated() {
+            // A margin JPEG must not take the last slot from a visible RAW.
+            if isNetworkList && position == visibleCount && foregroundPending { break }
             let fgJob = job(for: index, quickOnly: false)
             if delivered.contains(fgJob) { continue }
-            if inFlight.contains(fgJob) {
+            if inFlight.contains(fgJob) || rowLookups.contains(fgJob) {
                 foregroundPending = true
                 continue
             }
             guard !failed.contains(index) else { continue }
-            if preview(at: index) != nil, (renderedEdges[index] ?? 0) >= fgJob.edge,
-               !pendingUpgrade.contains(index) {
+            // The list already filled visible memory hits when it submitted
+            // this range. Recheck a row just before dispatch, not every time
+            // an unrelated disk lookup finishes while its lane is occupied.
+            let lookup = rowCache != nil && !rowMisses.contains(fgJob) ? rowCache : nil
+            if rowCache != nil {
+                let available = lookup != nil ? rowLookups.count < lookupLimit
+                                              : waitForLanding == nil && canReadSource()
+                if !available {
+                    foregroundPending = true
+                    continue
+                }
+            }
+            if (renderedEdges[index] ?? 0) >= fgJob.edge, !pendingUpgrade.contains(index),
+               preview(at: index) != nil {
                 delivered.insert(fgJob)
                 continue
             }
-            if liveVersions.indices.contains(index), let hit = ThumbnailMemoryStore.shared.preview(
-                url: files[index], version: liveVersions[index], edge: fgJob.edge) {
+            if listedItems.indices.contains(index), let hit = ThumbnailMemoryStore.shared.preview(
+                url: listedItems[index].url, version: listedItems[index].version, edge: fgJob.edge) {
                 cache.setObject(hit, forKey: NSNumber(value: index), cost: hit.cost)
                 delivered.insert(fgJob)
                 renderedEdges[index] = fgJob.edge; pendingUpgrade.remove(index)
@@ -416,9 +534,27 @@ public final class ThumbnailPipeline {
                 continue
             }
             foregroundPending = true
+            if let lookup {
+                start(fgJob, lookup: lookup)
+                continue
+            }
+            guard canReadSource() else { continue }
+            if isNetworkList {
+                if waitForLanding != nil { continue }
+                // The two reserves are for visible work only.
+                if position >= visibleCount && inFlight.count >= base { continue }
+            }
+            // On a single slow share even the stale-work allowance can be
+            // occupied. Keep one lane for an ordinary visible photo.
+            if expensiveNetworkSource(index), expensiveNetworkJobs.count >= max(1, limit - 1) {
+                if isNetworkList && position < visibleCount && deferredRow == nil { deferredRow = fgJob }
+                continue
+            }
             start(fgJob)
-            if inFlight.count >= limit { return }
+            if !canReadSource(), rowCache == nil || rowLookups.count >= lookupLimit { return }
         }
+        // No ordinary visible rows left, including pending disk misses.
+        if let deferredRow, rowLookups.isEmpty, canReadSource() { start(deferredRow) }
         // Only warm the background when the user is idle and the current screen has no pending work.
         guard pressure.allowsPrefetch, !foregroundPending, !isUserInteracting, prefetchJob == nil,
               inFlight.count < 2, let prefetchStart else { return }
@@ -452,13 +588,24 @@ public final class ThumbnailPipeline {
         if !inFlight.contains(background) { start(background) }
     }
 
-    private func start(_ job: Job) {
-        inFlight.insert(job)
-        let url = files[job.index]
-        let source = sourcePreview?(job.index)
-        let liveVersion = liveVersions.indices.contains(job.index) ? liveVersions[job.index] : nil
+    private func start(_ job: Job, lookup: ThumbnailCache? = nil) {
+        if lookup != nil {
+            rowLookups.insert(job)
+        } else {
+            inFlight.insert(job)
+            if network { networkJobs[job] = ProcessInfo.processInfo.systemUptime + 0.25 }
+            if expensiveNetworkSource(job.index) { expensiveNetworkJobs.insert(job) }
+        }
+        let url = self.url(at: job.index)
+        let combined = combinedRawProbe && ThumbnailDecoder.rawExtensions.contains(url.pathExtension.lowercased())
+        let source = lookup == nil ? sourcePreview?(job.index) : nil
+        let listed = listedItems.indices.contains(job.index) ? listedItems[job.index] : nil
+        let liveVersion = listed?.version
         let upgrading = !job.quickOnly && pendingUpgrade.contains(job.index)
-        let disk = diskCache
+        let visible = !job.quickOnly && wanted.prefix(visibleCount).contains(job.index)
+        let disk = mediaTier == .small ? nil : diskCache
+        let summaries = metadataCache ?? diskCache
+        let needsGeometry = mediaTier != .small
         let drawn = targetPixelSize > 0 ? targetPixelSize : job.edge
         let cancellableBounded = cancellableBoundedDecode
         let cancellableQuick = cancellableQuickDecode
@@ -470,20 +617,27 @@ public final class ThumbnailPipeline {
             var diskHit = false
             var decodedSource = false
             var decodedVersion: MediaVersion?
-            let result = Result<DecodedPreview?, Error> {
+            let result: Result<DecodedPreview?, Error> = ImageDecodeWorker.request(visible: visible) {
                 try autoreleasepool {
                     guard keepGoing() else { throw CancellationError() }
                     let before = liveVersion ?? ThumbnailCache.stamp(of: url)
                     decodedVersion = before
-                    let key = ThumbnailCache.Key(url: url, pixelSize: job.edge, stamp: before)
-                    if !upgrading,
-                       let hit = disk?.image(for: key), keepGoing() {
+                    let hit: ThumbnailCache.Hit?
+                    if let lookup, let listed {
+                        hit = lookup.rowImage(for: listed, edge: job.edge)
+                    } else if let disk, !upgrading {
+                        hit = disk.image(for: .init(url: url, pixelSize: job.edge, stamp: before))
+                    } else {
+                        hit = nil
+                    }
+                    guard keepGoing() else { throw CancellationError() }
+                    if let hit {
                         diskHit = true
                         thumbnail = ThumbnailResult(image: hit.image, source: hit.isQuick ? .embedded : .full,
                                                     bytesRead: 0, sourceDimensions: hit.sourceDimensions)
                         return DecodedPreview(image: hit.image, isQuick: hit.isQuick)
                     }
-                    guard keepGoing() else { throw CancellationError() }
+                    if lookup != nil { return nil }
                     if let source {
                         let resized = try PreviewDecoder.resize(image: source.image, maxPixelSize: job.edge)
                         thumbnail = ThumbnailResult(image: resized.image, source: .full, bytesRead: 0, metadata: source.metadata)
@@ -512,7 +666,7 @@ public final class ThumbnailPipeline {
                     }
 
                     let preview: DecodedPreview
-                    if !upgrading {
+                    if !upgrading && !combined {
                         let fast: ThumbnailResult?
                         if let cancellableQuick {
                             fast = try cancellableQuick(url, job.edge, liveVersion, keepGoing)
@@ -548,8 +702,12 @@ public final class ThumbnailPipeline {
                     guard keepGoing() else { throw CancellationError() }
                     var geometry = thumbnail?.sourceDimensions
                     var metadata = thumbnail?.metadata ?? preview.metadata
-                    if geometry == nil {
-                        let info = ThumbnailDecoder.imageInfo(for: url)
+                    // A list row has a fixed icon box. If the JPEG's SOF is beyond
+                    // its EXIF preview, reopening the original for dimensions
+                    // needlessly delays the row. Keep metadata from the first read.
+                    if needsGeometry && geometry == nil {
+                        let info = ThumbnailDecoder.imageInfo(for: url, shouldContinue: keepGoing)
+                        guard keepGoing() else { throw CancellationError() }
                         geometry = info.dimensions
                         if let additional = info.metadata { metadata = additional.merging(metadata ?? PhotoMetadata()) }
                     }
@@ -570,7 +728,10 @@ public final class ThumbnailPipeline {
             }
             DispatchQueue.main.async {
                 let needed = self.isNeeded(job)
+                self.rowLookups.remove(job)
                 self.inFlight.remove(job)
+                self.expensiveNetworkJobs.remove(job)
+                let wasNetwork = self.networkJobs.removeValue(forKey: job) != nil
                 if self.prefetchJob == job {
                     self.prefetchJob = nil
                     self.synchronizeDemand()
@@ -580,6 +741,7 @@ public final class ThumbnailPipeline {
                     if decodedSource { self.sourceDecodes += 1 }
                     switch result {
                     case .success(let maybePreview):
+                        if lookup != nil && maybePreview == nil { self.rowMisses.insert(job) }
                         self.remainingQuickPrefetch.remove(job.index)
                         if let preview = maybePreview {
                             if let decodedVersion {
@@ -601,7 +763,7 @@ public final class ThumbnailPipeline {
                                 // 仅在任务仍属于当前清单时发布，旧缓存缺少字段时不重读原件。
                                 if let metadata = thumbnail.metadata, self.listedItems.indices.contains(job.index) {
                                     let item = self.listedItems[job.index]
-                                    (self.metadataCache ?? disk)?.storePhotoMetadata(metadata, for: item)
+                                    summaries?.storePhotoMetadata(metadata, for: item)
                                 }
                                 self.bytesRead += thumbnail.bytesRead
                                 self.sources[job.index] = thumbnail.source
@@ -616,6 +778,7 @@ public final class ThumbnailPipeline {
                             if !job.quickOnly {
                                 self.failed.insert(job.index)
                                 self.remainingPrefetch.remove(job.index)
+                                if wasNetwork { self.onNetworkReadFailure?(url, error) }
                                 self.onReady?(job.index)
                             }
                         }

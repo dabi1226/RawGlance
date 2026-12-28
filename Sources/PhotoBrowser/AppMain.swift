@@ -91,6 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var browser: BrowserController!
 
     static func main() {
+        ImageDecodeWorker.prepare()
         let application = NSApplication.shared
         let delegate = AppDelegate()
         application.setActivationPolicy(.regular)

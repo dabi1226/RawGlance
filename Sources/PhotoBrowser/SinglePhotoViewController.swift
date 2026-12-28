@@ -2,6 +2,12 @@ import AppKit
 import AVKit
 import PhotoBrowserCore
 
+/// The sound glyphs have different optical insets. Keep the hit area and
+/// the end of the slider fixed when switching between the two symbols.
+private final class PlaybackMuteButton: NSButton {
+    override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsets() }
+}
+
 /// In-window detail for one selection. The browser owns the surrounding
 /// toolbar and the transition back to the originating folder view.
 final class SinglePhotoViewController: NSViewController {
@@ -12,6 +18,8 @@ final class SinglePhotoViewController: NSViewController {
     private let controls = controlMaterial()
     private lazy var playbackWidth = controls.widthAnchor.constraint(equalToConstant: 420)
     private let playButton = NSButton()
+    private let muteButton = PlaybackMuteButton()
+    private lazy var muteWidth = muteButton.widthAnchor.constraint(equalToConstant: 0)
     private let seekSpinner = NSProgressIndicator()
     private let progress = PlaybackSlider(frame: .zero)
     private let elapsedTime = NSTextField(labelWithString: "0:00")
@@ -29,6 +37,12 @@ final class SinglePhotoViewController: NSViewController {
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
     private var videoTask: Task<Void, Never>?
+    private var videoAsset: AVURLAsset?
+    private var loadDeadline: DispatchWorkItem?
+    private var observedTime: Double = 0
+    private var previewTolerance: CMTime?
+    private var playButtonShowsPause: Bool?
+    private static let retiringPlayers = DispatchQueue(label: "RawGlance.retirePlayers", qos: .utility)
     private var movieIdentifierTask: Task<Void, Never>?
     private let livePhoto: LivePhotoPlayback
     var isPlayingLivePhoto: Bool { livePhoto.isBusy }
@@ -37,9 +51,9 @@ final class SinglePhotoViewController: NSViewController {
     private var player: AVPlayer?
     private var playerStatus: NSKeyValueObservation?
     var playerForTesting: AVPlayer? { player }
-    var playbackControlsForTesting: (bar: NSView, button: NSButton, slider: NSSlider,
+    var playbackControlsForTesting: (bar: NSView, button: NSButton, mute: NSButton, slider: NSSlider,
                                      elapsed: NSTextField, total: NSTextField) {
-        (controls, playButton, progress, elapsedTime, totalTime)
+        (controls, playButton, muteButton, progress, elapsedTime, totalTime)
     }
     private let notice = NSTextField(labelWithString: "")
     var visibleNoticeForTesting: String? { notice.isHidden ? nil : notice.stringValue }
@@ -53,6 +67,7 @@ final class SinglePhotoViewController: NSViewController {
     /// to tell whether a switch is a real change.
     private var displayedURL: URL?
     private var displayedPhoto: MediaItem?
+    private var sampledTIFF: MediaItem?
     private var pendingArrival: MediaItem?
 
     func isShowing(_ item: MediaItem) -> Bool {
@@ -61,6 +76,7 @@ final class SinglePhotoViewController: NSViewController {
 
     func clearCachedPreviews() {
         canvas.cancelScrolling()
+        discardDetail()
         livePhoto.clear()
         loadedRevision = -1
         pipeline.reset(files: [])
@@ -68,6 +84,15 @@ final class SinglePhotoViewController: NSViewController {
         displayedPhoto = nil
     }
     private var resizeWork: DispatchWorkItem?
+    private let detailQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "RawGlance.DNG.focus"
+        queue.maxConcurrentOperationCount = 1
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
+    private var detailWork: BlockOperation?
+    private var detailTarget: CGRect?
     var onStatus: ((String) -> Void)?
     /// Set by the shell for context-menu and drag actions.
     weak var browser: BrowserController?
@@ -93,7 +118,10 @@ final class SinglePhotoViewController: NSViewController {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     deinit {
+        detailWork?.cancel()
+        loadDeadline?.cancel()
         videoTask?.cancel()
+        videoAsset?.cancelLoading()
         movieIdentifierTask?.cancel()
         if let timeObserver { player?.removeTimeObserver(timeObserver) }
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
@@ -190,9 +218,11 @@ final class SinglePhotoViewController: NSViewController {
             guard let self, self.isActive else { return }
             self.refreshLivePhotoAvailability()
             self.scheduleResize()
+            if self.canvas.detailSource != nil { self.updateDetail() }
             if !self.canvas.isMagnifying { self.reportStatus() }
         }
         canvas.onMagnificationChanged = { [weak self] in self?.scheduleZoomStatus() }
+        canvas.onDetailChanged = { [weak self] in self?.updateDetail() }
         pipeline.onReady = { [weak self] index, preview in
             guard let self else { return }
             guard let item = self.session.item(at: index),
@@ -233,6 +263,7 @@ final class SinglePhotoViewController: NSViewController {
         videoScrub?.resumeRate = 0
         cancelTimeline()
         isActive = false
+        discardDetail()
         pendingArrival = nil
         resizeWork?.cancel()
         resizeWork = nil
@@ -276,6 +307,7 @@ final class SinglePhotoViewController: NSViewController {
     func showSelection() {
         if pageItem != session.current || loadedRevision != session.listingRevision {
             canvas.cancelScrolling()
+            discardDetail()
             pageItem = session.current
         }
         if pendingArrival != session.current { pendingArrival = nil }
@@ -354,11 +386,13 @@ final class SinglePhotoViewController: NSViewController {
 
     /// Keeps the preview pipeline in step with the current listing.
     private var loadedRevision = -1
+    private var loadedVolume: VolumeKind = .unknown
 
     func updateFiles() {
-        guard loadedRevision != session.listingRevision else { return }
+        guard loadedRevision != session.listingRevision || loadedVolume != session.volume else { return }
         loadedRevision = session.listingRevision
-        pipeline.reset(items: session.items, displayable: session.displayableIndices)
+        loadedVolume = session.volume
+        pipeline.reset(items: session.items, displayable: session.displayableIndices, volume: loadedVolume)
     }
 
     private func present(_ preview: DecodedPreview, index: Int) {
@@ -374,13 +408,65 @@ final class SinglePhotoViewController: NSViewController {
         displayedIndex = index
         displayedURL = item.url
         displayedPhoto = item
+        sampledTIFF = preview.isQuick && loadedVolume == .network &&
+            ["tif", "tiff"].contains(item.url.pathExtension.lowercased()) ? item : nil
         canvas.display(preview.image, name: item.name, resetTransform: changed, url: item.url,
-                       sourcePixelSize: preview.sourcePixelSize)
+                       sourcePixelSize: preview.sourcePixelSize, detail: preview.detail)
         if pendingArrival == item {
             pendingArrival = nil
             canvas.revealAfterRemoval()
         }
         onItemShown?(item)
+    }
+
+    func discardDetail() {
+        detailWork?.cancel()
+        detailWork = nil
+        detailTarget = nil
+        if canvas.detailPixels != nil {
+            canvas.showDetail(nil)
+            if isActive { reportStatus() }
+        }
+    }
+
+    /// One decoded patch per window, aligned to the source while panning. Never seek
+    /// across a network file for intermediate positions during a pinch or fling.
+    func updateDetail() {
+        guard isActive, let source = canvas.detailSource, let item = displayedPhoto,
+              item == session.current, loadedRevision == session.listingRevision, isShowing(item),
+              browser?.memoryPressureLevel.allowsPrefetch != false,
+              let visible = canvas.visibleDetailPixels, let region = source.region(around: visible) else {
+            detailWork?.cancel()
+            detailWork = nil
+            detailTarget = nil
+            if !canvas.isMagnifying { discardDetail() }
+            return
+        }
+        guard detailTarget != region else { return }
+        detailWork?.cancel()
+        detailWork = nil
+        detailTarget = region
+        guard canvas.detailPixels != region else { return }
+        let revision = loadedRevision
+        let operation = BlockOperation()
+        detailWork = operation
+        operation.addExecutionBlock { [weak self, weak operation] in
+            guard let operation, !operation.isCancelled else { return }
+            let patch = autoreleasepool { try? source.read(item, around: visible) { !operation.isCancelled } }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.detailWork === operation, !operation.isCancelled,
+                      self.isActive, self.canvas.detailSource === source, self.detailTarget == region,
+                      self.session.listingRevision == revision, self.session.current == item, self.isShowing(item)
+                else { return }
+                self.detailWork = nil
+                self.canvas.showDetail(patch)
+                self.reportStatus()
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { [weak self, weak operation] in
+            guard let self, let operation, !operation.isCancelled, self.detailWork === operation else { return }
+            self.detailQueue.addOperation(operation)
+        }
     }
 
     private var zoomStatusPending = false
@@ -402,7 +488,14 @@ final class SinglePhotoViewController: NSViewController {
         if let source = canvas.sourcePixelSize, let pixelZoom = canvas.pixelZoom, pixelZoom > 0 {
             let ratio = String(format: "%.0f%%", 100 * canvas.zoom / pixelZoom)
             let original = "\(Int(source.width))×\(Int(source.height))"
-            onStatus?(L("原图 %@（%@） · 预览 %@ px", ratio, original, preview))
+            if let sampledTIFF, sampledTIFF == displayedPhoto {
+                onStatus?(L("原图 %@（%@） · 网络取样 %@ px", ratio, original, preview))
+            } else if let patch = canvas.detailPixels, let visible = canvas.visibleDetailPixels,
+               patch.contains(CGPoint(x: visible.midX, y: visible.midY)) {
+                onStatus?(L("原图 %@（%@） · 局部原始像素 %@ px", ratio, original, "\(Int(patch.width))×\(Int(patch.height))"))
+            } else {
+                onStatus?(L("原图 %@（%@） · 预览 %@ px", ratio, original, preview))
+            }
         } else {
             onStatus?(L("适应窗口 %@ · 预览 %@ px", fit, preview))
         }
@@ -414,7 +507,7 @@ final class SinglePhotoViewController: NSViewController {
         controls.translatesAutoresizingMaskIntoConstraints = false
         controls.cornerRadius = 24
         let bar = NSView()
-        for view in [playButton, elapsedTime, progress, totalTime, seekSpinner] {
+        for view in [playButton, elapsedTime, progress, totalTime, muteButton, seekSpinner] {
             view.translatesAutoresizingMaskIntoConstraints = false
             bar.addSubview(view)
         }
@@ -426,6 +519,13 @@ final class SinglePhotoViewController: NSViewController {
         playButton.setAccessibilityLabel(L("播放/暂停"))
         updatePlaybackButton()
         playButton.target = self; playButton.action = #selector(playPressed)
+        muteButton.title = ""
+        muteButton.isBordered = false
+        muteButton.imagePosition = .imageOnly
+        muteButton.contentTintColor = .labelColor
+        muteButton.isHidden = true
+        muteButton.target = self
+        muteButton.action = #selector(mutePressed)
         seekSpinner.style = .spinning
         seekSpinner.controlSize = .small
         seekSpinner.isDisplayedWhenStopped = false
@@ -465,7 +565,11 @@ final class SinglePhotoViewController: NSViewController {
             progress.heightAnchor.constraint(equalToConstant: 32),
             totalTime.leadingAnchor.constraint(equalTo: progress.trailingAnchor, constant: 12),
             totalTime.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
-            totalTime.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -18)
+            totalTime.trailingAnchor.constraint(equalTo: muteButton.leadingAnchor, constant: -6),
+            muteButton.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            muteButton.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -6),
+            muteButton.heightAnchor.constraint(equalToConstant: 40),
+            muteWidth
         ])
         controls.isHidden = true
     }
@@ -642,6 +746,22 @@ final class SinglePhotoViewController: NSViewController {
     func clickNextOverlayForTesting() { nextPressed() }
     @objc private func playPressed() { _ = togglePlayback() }
 
+    @objc private func mutePressed() {
+        guard isActive, hasVideoTrack, let player, muteButton.isEnabled else { return }
+        player.isMuted.toggle()
+        updateMuteButton()
+    }
+
+    private func updateMuteButton() {
+        guard let player else { return }
+        let title = muteButton.isEnabled ? (player.isMuted ? L("解除静音") : L("静音")) : L("无音轨")
+        let symbol = player.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill"
+        muteButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?
+            .withSymbolConfiguration(.init(pointSize: 16, weight: .medium))
+        muteButton.toolTip = title
+        muteButton.setAccessibilityLabel(title)
+    }
+
     var isScrubbingTimeline: Bool { progress.isScrubbing }
     var videoScrubActiveForTesting: Bool { videoScrub != nil }
     var isWaitingForSeekForTesting: Bool { videoScrub?.isWaiting == true }
@@ -655,9 +775,8 @@ final class SinglePhotoViewController: NSViewController {
         if let videoScrub, !videoScrub.ending {
             progress.doubleValue = videoScrub.origin
             videoScrub.finish(at: videoScrub.origin, cancelling: true)
-        } else if pendingSeek == nil, videoScrub == nil, !hasVideoTrack || player?.rate != 0,
-                  let time = player?.currentTime().seconds, time.isFinite {
-            progress.doubleValue = time
+        } else if pendingSeek == nil, videoScrub == nil, !hasVideoTrack || player?.rate != 0 {
+            progress.doubleValue = observedTime
         }
         showElapsedTime(progress.doubleValue)
     }
@@ -666,8 +785,7 @@ final class SinglePhotoViewController: NSViewController {
         guard isActive, let player, !controls.isHidden, progress.isEnabled,
               event.momentumPhase.isEmpty else { return }
         if event.phase.contains(.began), hasVideoTrack, videoScrub == nil, player.rate > 0 {
-            let time = player.currentTime().seconds
-            if time.isFinite { progress.doubleValue = time }
+            progress.doubleValue = observedTime
         }
         switch progress.scrub(event) {
         case .preview, .release: seekChanged()
@@ -689,11 +807,13 @@ final class SinglePhotoViewController: NSViewController {
         let token = UUID()
         pendingSeek = token
         seekCountForTesting += 1
-        player.seek(to: CMTime(seconds: progress.doubleValue, preferredTimescale: 600),
-                    toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+        let seconds = progress.doubleValue
+        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600),
+                    toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
             DispatchQueue.main.async {
                 guard let self, self.pendingSeek == token else { return }
                 self.pendingSeek = nil
+                if finished { self.observedTime = seconds }
             }
         }
     }
@@ -720,19 +840,22 @@ final class SinglePhotoViewController: NSViewController {
         if pendingSeek != nil { item.cancelPendingSeeks() }
         pendingSeek = nil
         player.pause()
+        func seek(_ tolerance: CMTime) -> VideoScrubber.Seek {
+            { [weak self, weak player, weak item] time, done in
+                guard let self, let player, let item, self.player === player,
+                      player.currentItem === item else { done(false); return }
+                self.seekCountForTesting += 1
+                player.seek(to: time, toleranceBefore: tolerance, toleranceAfter: tolerance) { finished in
+                    RunLoop.main.perform(inModes: [.common]) { done(finished) }
+                }
+            }
+        }
         let scrub = VideoScrubber(origin: origin, rate: rate, network: session.volume == .network,
             availability: { [weak item] time in
                 guard let item else { return .preparing }
                 return VideoScrubber.availability(of: item, at: time)
             },
-            seek: { [weak self, weak player, weak item] time, done in
-                guard let self, let player, let item, self.player === player,
-                      player.currentItem === item else { done(false); return }
-                self.seekCountForTesting += 1
-                player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { finished in
-                    RunLoop.main.perform(inModes: [.common]) { done(finished) }
-                }
-            },
+            seek: seek(.zero), previewSeek: previewTolerance.map(seek),
             interrupt: { [weak item] in item?.cancelPendingSeeks() })
         videoScrub = scrub
         scrub.onWait = { [weak self] in self?.showSeekWait($0) }
@@ -740,8 +863,8 @@ final class SinglePhotoViewController: NSViewController {
             guard let self, let scrub, self.videoScrub === scrub, let player, let item,
                   self.player === player, player.currentItem === item else { return }
             self.videoScrub = nil
-            let actual = finished ? scrub.target : player.currentTime().seconds
-            let time = actual.isFinite ? actual : scrub.origin
+            if finished { self.observedTime = scrub.target }
+            let time = self.observedTime
             self.progress.doubleValue = time
             self.showElapsedTime(time)
             if self.isActive, scrub.resumeRate > 0, time < self.progress.maxValue {
@@ -756,7 +879,9 @@ final class SinglePhotoViewController: NSViewController {
     private func showElapsedTime(_ seconds: Double) {
         let text = progress.isEnabled && seconds >= progress.maxValue
             ? totalTime.stringValue : VideoPosterInfo.durationText(of: seconds.rounded(.down))
-        elapsedTime.stringValue = text.isEmpty ? "0:00" : text
+        let value = text.isEmpty ? "0:00" : text
+        guard elapsedTime.stringValue != value || seconds == 0 else { return }
+        elapsedTime.stringValue = value
         progress.setAccessibilityValueDescription(elapsedTime.stringValue + " / " + totalTime.stringValue)
     }
 
@@ -780,18 +905,21 @@ final class SinglePhotoViewController: NSViewController {
         }
         notice.stringValue = item.kind == .audio ? L("正在读取音频…") : L("正在读取视频…")
         notice.isHidden = videoPoster != nil
-        let asset = AVURLAsset(url: item.url)
-        // 只复用用户已打开的 MOV，绝不为识别实况而遍历视频文件。
-        if item.url.pathExtension.lowercased() == "mov", session.metadata(for: item)?.liveID == nil {
-            movieIdentifierTask = Task { [weak self] in
-                guard let id = try? await LivePhotoPair.movieIdentifier(asset),
-                      !Task.isCancelled, let self, self.isActive,
-                      self.videoItem == item, self.session.current == item else { return }
-                self.session.mergeMetadata(PhotoMetadata(liveID: id), for: item)
-            }
+        // Do not construct an AVAsset for every movie passed during key repeat.
+        // The file selection and its cached poster have already changed above.
+        let deadline = DispatchWorkItem { [weak self] in
+            guard let self, self.videoItem == item else { return }
+            self.showPlaybackFailure(MediaLimits.Limit.timedOut.localizedDescription, for: item)
         }
+        loadDeadline = deadline
+        DispatchQueue.main.asyncAfter(deadline: .now() + (session.volume == .network ? 40 : 20), execute: deadline)
         videoTask = Task { [weak self] in
             do {
+                try await Task.sleep(nanoseconds: 90_000_000)
+                let asset = try await Self.openAsset(item)
+                guard !Task.isCancelled, self?.isActive == true,
+                      self?.videoItem == item, self?.session.current == item else { return }
+                self?.videoAsset = asset
                 let videoTracks = try await asset.loadTracks(withMediaType: .video)
                 var videoTrack: AVAssetTrack?
                 for track in videoTracks {
@@ -810,25 +938,34 @@ final class SinglePhotoViewController: NSViewController {
                 }
                 var size = CGSize.zero
                 if let videoTrack {
-                    let natural = try await videoTrack.load(.naturalSize)
-                    try Task.checkCancellation()
-                    let transform = try await videoTrack.load(.preferredTransform)
-                    let rect = CGRect(origin: .zero, size: natural).applying(transform)
-                    size = CGSize(width: abs(rect.width), height: abs(rect.height))
+                    size = try await MediaLimits.videoSize(videoTrack)
                 } else if try await asset.loadTracks(withMediaType: .audio).isEmpty {
                     throw NSError(domain: "PhotoBrowser.Video", code: 1,
                         userInfo: [NSLocalizedDescriptionKey: L("此文件没有可播放的音视频轨道，请用默认应用打开")])
                 }
                 try Task.checkCancellation()
                 let duration = try await asset.load(.duration).seconds
-                guard !Task.isCancelled, let self, self.videoItem == item else { return }
-                let player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+                try Task.checkCancellation()
+                let player = try await Self.makePlayer(asset: asset, item: item)
+                guard !Task.isCancelled, let self, self.isActive,
+                      self.videoItem == item, self.session.current == item, self.videoAsset === asset else { return }
+                self.previewTolerance = self.session.volume == .network
+                    ? CMTime(seconds: 0.16, preferredTimescale: 600)
+                    : (max(size.width, size.height) >= 3840 || duration >= 30
+                       ? CMTime(seconds: 0.08, preferredTimescale: 600) : nil)
+                // Silence the new player before attaching it to the canvas.
+                // An explicit unmute belongs to this video only.
+                let autoplay = item.isNativelyPlayableVideo && videoTrack != nil
+                player.isMuted = autoplay
                 player.actionAtItemEnd = .pause
                 self.player = player
                 self.playerStatus = player.currentItem?.observe(\.status, options: [.initial, .new]) { [weak self] observed, _ in
-                    guard observed.status == .failed else { return }
+                    guard observed.status != .unknown else { return }
                     DispatchQueue.main.async {
                         guard let self, self.player?.currentItem === observed else { return }
+                        self.loadDeadline?.cancel()
+                        self.loadDeadline = nil
+                        guard observed.status == .failed else { return }
                         self.showPlaybackFailure(observed.error?.localizedDescription ?? L("无法解码，请用默认应用打开"),
                                                  for: item)
                     }
@@ -845,6 +982,10 @@ final class SinglePhotoViewController: NSViewController {
                     self.notice.stringValue = length.isEmpty ? L("音频") : L("音频 · %@", length)
                     self.notice.isHidden = false
                 }
+                self.muteButton.isHidden = !autoplay
+                self.muteButton.isEnabled = autoplay
+                self.muteWidth.constant = autoplay ? 40 : 0
+                if autoplay { self.updateMuteButton() }
                 self.updatePlaybackWidth()
                 self.controls.isHidden = false
                 self.progress.isEnabled = VideoPosterInfo(duration: duration, pixelSize: size).hasDuration
@@ -852,13 +993,15 @@ final class SinglePhotoViewController: NSViewController {
                 self.progress.doubleValue = 0
                 self.totalTime.stringValue = self.progress.isEnabled ? VideoPosterInfo.durationText(of: duration) : "–:––"
                 self.showElapsedTime(0)
+                if autoplay { player.play() }
                 self.updatePlaybackButton()
                 self.displayedURL = item.url; self.displayedIndex = index
-                self.timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self, weak player] time in
+                self.timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self, weak player] time in
                     guard let self, let player, self.player === player else { return }
                     self.updatePlaybackButton()
-                    guard !self.progress.isScrubbing, self.videoScrub == nil,
-                          self.pendingSeek == nil, time.seconds.isFinite else { return }
+                    guard time.seconds.isFinite, time.seconds >= 0 else { return }
+                    self.observedTime = time.seconds
+                    guard !self.progress.isScrubbing, self.videoScrub == nil, self.pendingSeek == nil else { return }
                     if self.progress.isEnabled { self.progress.doubleValue = time.seconds }
                     self.showElapsedTime(time.seconds)
                 }
@@ -868,15 +1011,45 @@ final class SinglePhotoViewController: NSViewController {
                     self.updatePlaybackButton()
                     guard !self.progress.isScrubbing, self.videoScrub == nil,
                           self.pendingSeek == nil, self.progress.isEnabled else { return }
+                    self.observedTime = self.progress.maxValue
                     self.progress.doubleValue = self.progress.maxValue
                     self.showElapsedTime(self.progress.maxValue)
                 }
                 self.reportStatus()
+                // MOV identifiers are useful only for a video the user actually opened.
+                if item.url.pathExtension.lowercased() == "mov", self.session.metadata(for: item)?.liveID == nil {
+                    self.movieIdentifierTask = Task { [weak self] in
+                        guard let id = try? await LivePhotoPair.movieIdentifier(asset), !Task.isCancelled,
+                              let self, self.isActive, self.videoAsset === asset, self.session.current == item else { return }
+                        self.session.mergeMetadata(PhotoMetadata(liveID: id), for: item)
+                    }
+                }
+                // Audio inspection must not delay the first frame or change
+                // the controls of a movie the user has since paged to.
+                if autoplay, let audio = try? await asset.loadTracks(withMediaType: .audio),
+                   audio.isEmpty, !Task.isCancelled, self.isActive, self.player === player {
+                    player.isMuted = true
+                    self.muteButton.isEnabled = false
+                    self.updateMuteButton()
+                }
             } catch {
                 guard !Task.isCancelled, let self, self.videoItem == item else { return }
                 self.showPlaybackFailure(L("无法播放：") + error.localizedDescription, for: item)
             }
         }
+    }
+
+    nonisolated private static func openAsset(_ item: MediaItem) async throws -> AVURLAsset {
+        try Task.checkCancellation()
+        guard MediaEnumerator.isRegularFile(item.url) else { throw CocoaError(.fileReadUnknown) }
+        try Task.checkCancellation()
+        return AVURLAsset(url: item.url)
+    }
+
+    nonisolated private static func makePlayer(asset: AVURLAsset, item: MediaItem) async throws -> AVPlayer {
+        guard item.version.matches(ThumbnailCache.stamp(of: item.url)) else { throw CocoaError(.fileReadUnknown) }
+        try Task.checkCancellation()
+        return AVPlayer(playerItem: AVPlayerItem(asset: asset))
     }
 
     private func showPlaybackFailure(_ message: String, for item: MediaItem) {
@@ -917,22 +1090,45 @@ final class SinglePhotoViewController: NSViewController {
     }
 
     private func updatePlaybackButton() {
-        playButton.image = NSImage(systemSymbolName: (videoScrub?.resumeRate ?? player?.rate ?? 0) > 0 ? "pause.fill" : "play.fill",
+        let playing = (videoScrub?.resumeRate ?? player?.rate ?? 0) > 0
+        guard playing != playButtonShowsPause else { return }
+        playButtonShowsPause = playing
+        playButton.image = NSImage(systemSymbolName: playing ? "pause.fill" : "play.fill",
                                    accessibilityDescription: L("播放/暂停"))?
             .withSymbolConfiguration(.init(pointSize: 19, weight: .medium))
     }
     private func teardownPlayer() {
+        guard videoItem != nil || player != nil || videoTask != nil else { return }
+        loadDeadline?.cancel()
+        loadDeadline = nil
         _ = progress.cancelTouch()
         videoScrub?.invalidate()
         videoScrub = nil
         hasVideoTrack = false
+        muteButton.isHidden = true
+        muteButton.isEnabled = false
         movieIdentifierTask?.cancel(); movieIdentifierTask = nil
         playerStatus = nil
         videoTask?.cancel(); videoTask = nil
         videoItem = nil; videoPoster = nil
         if let timeObserver { player?.removeTimeObserver(timeObserver) }; timeObserver = nil
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }; endObserver = nil
-        player?.pause(); player = nil
+        player?.pause()
+        canvas.detachVideo()
+        // Only the view-layer attachment belongs to AppKit. Cancellation and
+        // release of the retired player cannot delay the next selection.
+        let old = player, asset = videoAsset
+        player = nil
+        videoAsset = nil
+        if old != nil || asset != nil {
+            Self.retiringPlayers.async {
+                asset?.cancelLoading()
+                old?.currentItem?.cancelPendingSeeks()
+                old?.replaceCurrentItem(with: nil)
+            }
+        }
+        observedTime = 0
+        previewTolerance = nil
         pendingSeek = nil
         controls.isHidden = true
     }
@@ -945,14 +1141,17 @@ final class SinglePhotoViewController: NSViewController {
             return true
         }
         if player.rate > 0 { player.pause() }
-        else if progress.isEnabled, player.currentTime().seconds >= progress.maxValue - 0.05 {
+        else if progress.isEnabled, observedTime >= progress.maxValue - 0.05 {
             let token = UUID()
             pendingSeek = token
             player.seek(to: .zero) { [weak self, weak player] finished in
                 DispatchQueue.main.async {
                     guard let self, self.pendingSeek == token, self.player === player else { return }
                     self.pendingSeek = nil
-                    if finished { player?.play() }
+                    if finished {
+                        self.observedTime = 0
+                        player?.play()
+                    }
                 }
             }
         } else { player.play() }
@@ -967,8 +1166,9 @@ final class SinglePhotoViewController: NSViewController {
     func setThumbnailsAllowed(_ allowed: Bool) {
         guard isActive != allowed else { return }
         isActive = allowed
-        guard !allowed else { return }
+        guard !allowed else { updateDetail(); return }
         canvas.cancelScrolling()
+        discardDetail()
         pageItem = nil
         pendingArrival = nil
         resizeWork?.cancel(); resizeWork = nil
@@ -996,7 +1196,8 @@ final class SinglePhotoViewController: NSViewController {
         guard isActive else { return }
         resizeWork?.cancel()
         // A pause with fingers still down is not a new decode target.
-        guard !canvas.isMagnifying else { resizeWork = nil; return }
+        guard !canvas.isMagnifying, canvas.detailSource == nil,
+              sampledTIFF == nil || sampledTIFF != session.current else { resizeWork = nil; return }
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.isActive, !self.canvas.isMagnifying,
                   let kind = self.session.current?.kind, kind == .image || kind == .raw else { return }
@@ -1020,7 +1221,8 @@ final class SinglePhotoViewController: NSViewController {
     private func previewPixelSize(zoom: CGFloat) -> Int {
         let scale = view.window?.backingScaleFactor ?? 2
         let edge = max(canvas.bounds.width, canvas.bounds.height) * scale * zoom
-        return min(8192, max(512, Int(ceil(edge / 256)) * 256))
+        let cap = MediaLimits.previewSide(for: canvas.sourcePixelSize)
+        return min(cap, max(512, Int(ceil(edge / 256)) * 256))
     }
 }
 

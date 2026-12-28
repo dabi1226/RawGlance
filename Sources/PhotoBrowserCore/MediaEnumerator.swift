@@ -80,6 +80,20 @@ public struct MediaVersion: Hashable, Sendable {
         size == current.size && abs(modified - current.modified) < 0.000001 &&
             (fileID == 0 || fileID == current.fileID)
     }
+
+    /// Check the pathname again after thumbnail decoding. The opened descriptor
+    /// alone can still refer to an old file after a same-name replacement.
+    /// lstat matches the directory entry (including a symlink) without asking
+    /// the file server for all the extra attributes returned by FileManager.
+    func matchesEntry(at url: URL) -> Bool {
+        var info = stat()
+        guard url.isFileURL, lstat(url.path, &info) == 0 else { return false }
+        let type = info.st_mode & S_IFMT
+        guard type == S_IFREG || type == S_IFLNK else { return false }
+        let time = info.st_mtimespec
+        let modified = Double(time.tv_sec) + Double(time.tv_nsec) / 1_000_000_000
+        return matches(MediaVersion(size: info.st_size, modified: modified, fileID: info.st_ino))
+    }
 }
 
 /// One directory entry, filled from a single bulk attribute call.
@@ -127,7 +141,7 @@ public struct MediaItem: Equatable, Codable, Sendable {
 /// with all attributes already filled in, per single call.
 public enum MediaEnumerator {
     /// 仅供后台读取路径使用。命名管道以 .jpg 结尾时，阻塞式打开会一直等写入端。
-    static func isRegularFile(_ url: URL) -> Bool {
+    public static func isRegularFile(_ url: URL) -> Bool {
         var info = stat()
         return url.isFileURL && stat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
     }
@@ -182,8 +196,8 @@ public enum MediaEnumerator {
         close(try openDirectory(directory))
     }
 
-    private static func openDirectory(_ directory: URL) throws -> Int32 {
-        let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0)
+    private static func openDirectory(_ directory: URL, noFollow: Bool = false) throws -> Int32 {
+        let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | (noFollow ? O_NOFOLLOW : 0), 0)
         guard fd >= 0 else {
             let code = errno
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [
@@ -238,17 +252,22 @@ public enum MediaEnumerator {
         let attrs = makeAttrList(includeID: resolved == .local || resolved == .removable)
         var items = [MediaItem]()
         items.reserveCapacity(min(512, max(0, sampleLimit ?? 512)))
-        var lastPartial = CFAbsoluteTimeGetCurrent()
+        var lastPartial = ProcessInfo.processInfo.systemUptime
+        var lastCount = 0
         var first = true
         let supported = try batches(in: directory, attributes: attrs,
                                     capacity: sampleLimit == nil ? bufferSize : sampleBufferSize,
                                     shouldContinue: shouldContinue, readBatch: readBatch, afterBatch: {
             guard let onPartial, items.count >= firstBatchSize, shouldContinue() else { return }
-            let now = CFAbsoluteTimeGetCurrent()
-            guard now - lastPartial >= (first ? 0.035 : 0.25) else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            // Sorting a partial directory can itself take a full time slice.
+            // On slow shares, bound the total work spent sorting growing prefixes.
+            guard now - lastPartial >= (first ? 0.035 : 0.25),
+                  lastCount < 4096 || items.count >= lastCount + lastCount / 2 else { return }
             first = false
-            lastPartial = now
+            lastCount = items.count
             onPartial(items)
+            lastPartial = ProcessInfo.processInfo.systemUptime
         }) { record in
             guard let item = try record.item(in: directory) else { return true }
             if let limit = sampleLimit {
@@ -280,11 +299,11 @@ public enum MediaEnumerator {
     }
 
     /// false 仅表示文件系统不支持首个请求。已经开始枚举的目录在出错时不能当作正常 EOF。
-    private static func batches(in directory: URL, attributes: attrlist, capacity: Int,
+    private static func batches(in directory: URL, attributes: attrlist, capacity: Int, noFollow: Bool = false,
                                 shouldContinue: () -> Bool, readBatch: BatchReader,
                                 afterBatch: () -> Void = {}, visit: (inout Record) throws -> Bool) throws -> Bool {
         guard shouldContinue() else { throw CancellationError() }
-        let fd = try openDirectory(directory)
+        let fd = try openDirectory(directory, noFollow: noFollow)
         defer { close(fd) }
         var attrs = attributes
         let buffer = UnsafeMutableRawPointer.allocate(byteCount: capacity, alignment: 8)
@@ -300,6 +319,8 @@ public enum MediaEnumerator {
                 if !started && [ENOTSUP, EOPNOTSUPP, EINVAL, ENOSYS, ENOTTY].contains(code) { return false }
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [NSFilePathErrorKey: directory.path])
             }
+            // A blocked SMB call can outlive its panel. Drop that batch before parsing entries.
+            guard shouldContinue() else { throw CancellationError() }
             started = true
             var offset = 0
             for _ in 0..<count {
@@ -337,7 +358,7 @@ public enum MediaEnumerator {
             return base.loadUnaligned(fromByteOffset: cursor, as: type)
         }
 
-        mutating func name() throws -> String? {
+        mutating func name(includingHidden: Bool = false) throws -> String? {
             guard has(ATTR_CMN_NAME) else { return nil }
             let start = cursor
             let ref = try take(attrreference_t.self)
@@ -346,10 +367,10 @@ public enum MediaEnumerator {
             guard offset >= cursor, size > 0, offset + size <= length,
                   base.load(fromByteOffset: offset + size - 1, as: UInt8.self) == 0 else { throw POSIXError(.EIO) }
             let bytes = UnsafeRawBufferPointer(start: base + offset, count: size - 1)
-            if bytes.first == 46 || bytes.isEmpty { return nil }
+            if (!includingHidden && bytes.first == 46) || bytes.isEmpty { return nil }
             guard let name = String(bytes: bytes, encoding: .utf8),
                   !name.utf8.contains(0), !name.utf8.contains(47) else { throw POSIXError(.EILSEQ) }
-            return name
+            return name == "." || name == ".." ? nil : name
         }
 
         mutating func date() throws -> Date {
@@ -409,6 +430,99 @@ public enum MediaEnumerator {
                 modified: values.contentModificationDate ?? Date(timeIntervalSince1970: 0),
                 created: values.creationDate ?? Date(timeIntervalSince1970: 0), fileID: 0))
             if items.count == sampleLimit { return items }
+        }
+        throw CancellationError()
+    }
+}
+
+extension MediaEnumerator {
+    enum SizeEntry {
+        case file(Int64)
+        case folder(String)
+        case unreadable
+    }
+
+    /// 简介只取名称、类型、长度和挂载边界。不生成媒体清单，不读文件内容，也不按照片墙的隐藏规则过滤。
+    static func sizeEntries(in directory: URL, shouldContinue: () -> Bool,
+                            readBatch: BatchReader = systemRead, visit: (SizeEntry) throws -> Void) throws {
+        var attrs = attrlist()
+        attrs.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        attrs.commonattr = attrgroup_t(ATTR_CMN_RETURNED_ATTRS) | attrgroup_t(ATTR_CMN_ERROR)
+            | attrgroup_t(ATTR_CMN_NAME) | attrgroup_t(ATTR_CMN_OBJTYPE)
+        attrs.dirattr = attrgroup_t(ATTR_DIR_MOUNTSTATUS)
+        attrs.fileattr = attrgroup_t(ATTR_FILE_DATALENGTH)
+        let supported = try batches(in: directory, attributes: attrs, capacity: 64 * 1024, noFollow: true,
+                                    shouldContinue: shouldContinue, readBatch: readBatch) { record in
+            // ATTR_CMN_ERROR 紧跟在返回位图后，不能按掩码数值的顺序解析。
+            if record.has(ATTR_CMN_ERROR) {
+                let code = try record.take(Int32.self)
+                if code != 0 {
+                    if !FolderSize.canSkip(code) { throw POSIXError(.init(rawValue: code) ?? .EIO) }
+                    try visit(.unreadable)
+                    return true
+                }
+            }
+            guard let name = try record.name(includingHidden: true), record.has(ATTR_CMN_OBJTYPE) else {
+                try visit(.unreadable)
+                return true
+            }
+            let type = try record.take(fsobj_type_t.self)
+            if type == UInt32(VDIR.rawValue) {
+                if record.returned.dirattr & attrgroup_t(ATTR_DIR_MOUNTSTATUS) != 0 {
+                    let status = try record.take(UInt32.self)
+                    if status & UInt32(DIR_MNTSTATUS_MNTPOINT | DIR_MNTSTATUS_TRIGGER) != 0 { return true }
+                }
+                try visit(.folder(name))
+            } else if type == UInt32(VREG.rawValue) {
+                if record.returned.fileattr & attrgroup_t(ATTR_FILE_DATALENGTH) != 0 {
+                    try visit(.file(record.take(Int64.self)))
+                } else {
+                    try visit(.unreadable)
+                }
+            }
+            return true
+        }
+        if !supported {
+            try fallbackSizes(in: directory, shouldContinue: shouldContinue, visit: visit)
+        }
+    }
+
+    /// 仅在首批属性请求不受支持时使用。单层枚举，不跟随链接，逐次系统调用前检查取消。
+    private static func fallbackSizes(in directory: URL, shouldContinue: () -> Bool,
+                                      visit: (SizeEntry) throws -> Void) throws {
+        guard shouldContinue() else { throw CancellationError() }
+        let fd = try openDirectory(directory, noFollow: true)
+        guard let stream = fdopendir(fd) else {
+            let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            close(fd)
+            throw error
+        }
+        defer { closedir(stream) }
+        guard shouldContinue() else { throw CancellationError() }
+        var parent = stat()
+        guard fstat(fd, &parent) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        while shouldContinue() {
+            errno = 0
+            guard let entry = readdir(stream) else {
+                if errno != 0 { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+                return
+            }
+            let name = withUnsafeBytes(of: entry.pointee.d_name) {
+                String(bytes: $0.prefix(Int(entry.pointee.d_namlen)), encoding: .utf8)
+            }
+            guard let name else { try visit(.unreadable); continue }
+            if name == "." || name == ".." { continue }
+            guard shouldContinue() else { throw CancellationError() }
+            var child = stat()
+            if fstatat(fd, name, &child, AT_SYMLINK_NOFOLLOW) != 0 {
+                let code = errno
+                if !FolderSize.canSkip(code) { throw POSIXError(.init(rawValue: code) ?? .EIO) }
+                try visit(.unreadable)
+            } else if child.st_mode & S_IFMT == S_IFDIR && child.st_dev == parent.st_dev {
+                try visit(.folder(name))
+            } else if child.st_mode & S_IFMT == S_IFREG {
+                try visit(.file(child.st_size))
+            }
         }
         throw CancellationError()
     }

@@ -9,10 +9,7 @@ final class GridFileTransition {
     static let duration: CFTimeInterval = 0.36
     private static let timing = CAMediaTimingFunction(controlPoints: 0.20, 0.82, 0.25, 1)
 
-    struct Change {
-        let removed: Set<URL>
-        let inserted: Set<URL>
-    }
+    typealias Change = BrowserSession.FileChange
 
     struct Snapshot {
         fileprivate var frames: [URL: CGRect] = [:]
@@ -58,7 +55,7 @@ final class GridFileTransition {
             guard frame.intersects(host.bounds), !frame.isEmpty else { continue }
             snapshot.frames[url] = frame
             if layer.animation(forKey: Self.key) != nil { snapshot.opacity[url] = layer.presentation()?.opacity }
-            guard change.removed.contains(url) else { continue }
+            guard let row = collection.indexPath(for: cell)?.item, change.removed.contains(row) else { continue }
             // Only departing cells need a temporary bitmap, including the filename,
             // crop, badges and selection. Never decode an original for an animation.
             let width = Int(ceil(frame.width * scale)), height = Int(ceil(frame.height * scale))
@@ -77,7 +74,7 @@ final class GridFileTransition {
             ghost.contents = context.makeImage()
             snapshot.fading[url] = ghost
         }
-        for (url, ghost) in fading where change.inserted.contains(url) {
+        for (url, ghost) in fading where snapshot.frames[url] == nil {
             snapshot.opacity[url] = ghost.presentation()?.opacity
         }
         return snapshot
@@ -108,18 +105,29 @@ final class GridFileTransition {
             guard let url = cell.representedURL, let parent = cell.view.superview,
                   let layer = cell.view.layer, !cell.view.isHidden else { continue }
             var animations = [CAAnimation]()
+            var alpha = snapshot.opacity[url] ?? (snapshot.frames[url] == nil ? 0 : 1)
             if let previous = snapshot.frames[url] {
                 let origin = parent.convert(previous, from: host)
                 let dx = origin.midX - cell.view.frame.midX
                 let dy = origin.midY - cell.view.frame.midY
                 if abs(dx) > 0.5 || abs(dy) > 0.5 {
-                    let motion = CABasicAnimation(keyPath: "position")
-                    motion.fromValue = CGPoint(x: layer.position.x + dx, y: layer.position.y + dy)
-                    motion.toValue = layer.position
-                    motion.duration = Self.duration
-                    motion.timingFunction = Self.timing
-                    animations.append(motion)
-                    let wrap = abs(dx) > cell.view.frame.width * 1.5 || abs(dy) > cell.view.frame.height * 0.5
+                    let start = CGPoint(x: layer.position.x + dx, y: layer.position.y + dy)
+                    let wrap = abs(dy) > cell.view.frame.height * 0.5
+                    if wrap, abs(dx) > cell.view.frame.width * 0.5,
+                       change.inserted.count > 1 || change.removed.count > 1,
+                       let layout = collection.collectionViewLayout as? GridLayout,
+                       let row = collection.indexPath(for: cell)?.item {
+                        animations += batchWrap(from: start, to: layer.position, opacity: alpha,
+                                                column: row % layout.columns, layout: layout)
+                        alpha = 1
+                    } else {
+                        let motion = CABasicAnimation(keyPath: "position")
+                        motion.fromValue = start
+                        motion.toValue = layer.position
+                        motion.duration = Self.duration
+                        motion.timingFunction = Self.timing
+                        animations.append(motion)
+                    }
                     if wrap {
                         // A wrapped item crosses its neighbors on the way to the row above.
                         let lift = CABasicAnimation(keyPath: "zPosition")
@@ -142,12 +150,12 @@ final class GridFileTransition {
                     }
                 }
             }
-            let alpha = snapshot.opacity[url] ?? (snapshot.frames[url] == nil ? 0 : 1)
             if alpha < 1 {
                 let fade = CABasicAnimation(keyPath: "opacity")
                 fade.fromValue = alpha
                 fade.toValue = 1
-                fade.duration = change.inserted.contains(url) ? 0.24 : 0.15
+                let row = collection.indexPath(for: cell)?.item
+                fade.duration = row.map(change.inserted.contains) == true ? 0.24 : 0.15
                 fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                 animations.append(fade)
             }
@@ -159,6 +167,30 @@ final class GridFileTransition {
             moving.append(layer)
         }
         CATransaction.commit()
+    }
+
+    /// Keep adjacent tiles one pitch apart as they leave the old row. Change rows
+    /// only while transparent, then move at the same rate as the arriving neighbors.
+    private func batchWrap(from start: CGPoint, to end: CGPoint, opacity: Float,
+                           column: Int, layout: GridLayout) -> [CAAnimation] {
+        let forward = start.x > end.x
+        let pitch = layout.photoArea + layout.gap
+        let advance = max(pitch, CGFloat(layout.columns) * pitch - abs(start.x - end.x))
+        let entryDistance = (CGFloat(forward ? column : layout.columns - 1 - column) + 0.5) * pitch
+        let crossing = min(0.85, max(0.15, 1 - entryDistance / advance))
+        let leave = crossing - 0.05, enter = crossing + 0.05
+        let travel = forward ? advance : -advance
+        let slide = CAKeyframeAnimation(keyPath: "position")
+        slide.values = [start, CGPoint(x: start.x + travel * leave, y: start.y),
+                        CGPoint(x: end.x - travel * (1 - enter), y: end.y), end]
+        let fade = CAKeyframeAnimation(keyPath: "opacity")
+        fade.values = [opacity, 0, 0, 1]
+        for effect in [slide, fade] {
+            effect.keyTimes = [0, NSNumber(value: Double(leave)), NSNumber(value: Double(enter)), 1]
+            effect.timingFunction = Self.timing
+            effect.duration = Self.duration
+        }
+        return [slide, fade]
     }
 
     /// While cells move, hit test the photograph the pointer is actually over.

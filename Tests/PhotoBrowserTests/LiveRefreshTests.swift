@@ -1,5 +1,6 @@
 import XCTest
 import AppKit
+import CoreServices
 @testable import PhotoBrowser
 @testable import PhotoBrowserCore
 
@@ -13,6 +14,326 @@ final class LiveRefreshTests: WallTestCase {
         let folder = root.appendingPathComponent(name, isDirectory: true)
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         return folder
+    }
+
+    @MainActor
+    func testBulkUpdatesLimitMotionWithoutTruncatingTheListOrLosingSelection() throws {
+        var delta = BrowserSession.FileChange(oldCount: 500, removed: IndexSet(integersIn: 0..<50),
+                                               inserted: IndexSet(integersIn: 60..<110))
+        XCTAssertTrue(delta.canAnimate)
+        delta.updated.insert(300)
+        XCTAssertFalse(delta.canAnimate)
+        let dir = try makeFolder("batch")
+        for i in 0..<300 { try Data().write(to: dir.appendingPathComponent("B\(i).txt")) }
+        let browser = BrowserController()
+        let window = try XCTUnwrap(browser.window)
+        defer { window.orderOut(nil) }
+        window.setContentSize(CGSize(width: 1050, height: 680))
+        window.orderBack(nil)
+        browser.switchMode(.list)
+        browser.open(dir)
+        let list = browser.listController, session = browser.session
+        XCTAssertTrue(spin { !session.isLoading && list.table.numberOfRows == 300 })
+        window.layoutIfNeeded()
+        // The inset table style leaves a margin after the last row.
+        let margin = list.table.frame.height - list.table.rect(ofRow: 299).maxY
+        XCTAssertGreaterThanOrEqual(margin, 0)
+        list.scrollToOffsetForTesting(2000)
+        let offset = list.scrollOffsetForTesting
+        session.select(index: 90)
+        let original = try XCTUnwrap(session.current)
+        let existing = try XCTUnwrap(list.table.rowView(atRow: 90, makeIfNecessary: false))
+        let column = list.table.column(withIdentifier: NSUserInterfaceItemIdentifier("\(SortKey.name.rawValue)"))
+        let added = (0..<250).map { dir.appendingPathComponent("A\($0).txt", isDirectory: false) }
+        for insert in [true, false] {
+            for url in added {
+                if insert { try Data().write(to: url) } else { try fm.removeItem(at: url) }
+            }
+            session.reloadFromDisk()
+            let expected = insert ? 550 : 300
+            XCTAssertTrue(spin { !session.isLoading && list.table.numberOfRows == expected })
+            for _ in 0..<6 {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+                XCTAssertEqual(session.current, original)
+                XCTAssertEqual(list.table.selectedRowIndexes, session.selection)
+                XCTAssertEqual(list.scrollOffsetForTesting, offset, accuracy: 0.5)
+                XCTAssertEqual(list.table.rect(ofRow: expected - 1).maxY + margin, list.table.frame.height, accuracy: 1)
+                let row = try XCTUnwrap(list.table.rowView(atRow: 90, makeIfNecessary: false))
+                if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                    XCTAssertTrue(row === existing, "大批量变化应保留屏上行")
+                }
+                let cell = try XCTUnwrap(row.view(atColumn: column) as? NSTableCellView)
+                XCTAssertEqual(cell.textField?.stringValue, session.item(at: 90)?.name)
+                if let layer = row.layer, let visible = layer.presentation() {
+                    XCTAssertEqual(layer.position.y, visible.position.y, accuracy: 0.5)
+                }
+            }
+        }
+    }
+
+    func testOnlyCompletedSameDirectoryFileChangesProduceBatches() throws {
+        let s = BrowserSession()
+        let dir = try makeFolder("changes")
+        let a = dir.appendingPathComponent("A.txt")
+        let b = dir.appendingPathComponent("B.txt")
+        let c = dir.appendingPathComponent("C.txt")
+        let d = dir.appendingPathComponent("D.txt")
+        var changes: [BrowserSession.FileChange] = []
+        s.onWillChangeFiles = { changes.append($0) }
+        s.load(dir)
+        XCTAssertTrue(spin { !s.isLoading })
+        XCTAssertTrue(changes.isEmpty)
+        try Data([1]).write(to: a)
+        try Data([2]).write(to: b)
+        try Data([3]).write(to: c)
+        s.directoryDidChange()
+        XCTAssertTrue(spin { s.items.count == 3 && !s.isLoading })
+        XCTAssertEqual(changes.count, 1)
+        XCTAssertEqual(changes.first?.inserted, IndexSet(integersIn: 0..<3))
+        s.select(b)
+        try fm.removeItem(at: a)
+        try Data([4]).write(to: d)
+        try Data([5, 6]).write(to: c, options: .atomic)
+        s.directoryDidChange()
+        XCTAssertTrue(spin { !s.isLoading && s.currentURL == b && s.items.map(\.url) == [b, c, d] })
+        XCTAssertEqual(changes.count, 2)
+        let mixed = try XCTUnwrap(changes.last)
+        XCTAssertEqual(mixed.removed, IndexSet(integer: 0))
+        XCTAssertEqual(mixed.inserted, IndexSet(integer: 2))
+        XCTAssertEqual(mixed.updated, IndexSet(integer: 1))
+        s.setSort(key: .name, ascending: false)
+        s.searchText = "B."
+        s.searchText = ""
+        s.reloadFromDisk()
+        XCTAssertTrue(spin { !s.isLoading })
+        XCTAssertEqual(changes.count, 2, "排序、筛选、重复通知都不能伪装成文件增删")
+        try fm.removeItem(at: b)
+        s.directoryDidChange()
+        XCTAssertTrue(spin { !s.isLoading && s.selection.isEmpty })
+        XCTAssertEqual(changes.last?.removed, IndexSet(integer: 2))
+        s.load(library)
+        XCTAssertTrue(spin { !s.isLoading })
+        XCTAssertEqual(changes.count, 3, "跨目录不能让旧文件飞进新目录")
+        s.load(dir)
+        XCTAssertTrue(spin { !s.isLoading })
+        try fm.removeItem(at: dir)
+        s.directoryDidChange()
+        XCTAssertTrue(spin { !s.isLoading && s.loadError != nil })
+        XCTAssertEqual(changes.count, 3, "目录不可用不能当作全部删除")
+    }
+
+    @MainActor
+    func testExternalListInsertionAndRemovalAnimateRowsAndKeepLastRowReachable() throws {
+        try XCTSkipIf(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        let dir = try makeFolder("list")
+        for n in 1...50 {
+            try Data([UInt8(n)]).write(to: dir.appendingPathComponent("Photo\(n).txt"))
+        }
+        let browser = BrowserController()
+        let w = try XCTUnwrap(browser.window)
+        defer { w.orderOut(nil) }
+        w.setContentSize(NSSize(width: 1030, height: 650))
+        browser.showWindow(nil)
+        browser.switchMode(.list)
+        browser.open(dir)
+        let s = browser.session, list = browser.listController, table = list.table
+        XCTAssertTrue(spin { !s.isLoading && s.items.count == 50 })
+        w.layoutIfNeeded()
+        s.select(index: 4)
+        let selected = try XCTUnwrap(s.currentURL)
+        let offset = list.scrollOffsetForTesting
+        let originalRow = try XCTUnwrap(table.rowView(atRow: 4, makeIfNecessary: true))
+        let initialHeight = table.frame.height
+        let file = dir.appendingPathComponent("A.txt")
+        for adding in [true, false] {
+            if adding { try Data([8]).write(to: file) }
+            else { try fm.removeItem(at: file) }
+            let count = adding ? 51 : 50
+            XCTAssertTrue(spin(seconds: 6) { !s.isLoading && table.numberOfRows == count })
+            let row = try XCTUnwrap(table.rowView(atRow: adding ? 5 : 4, makeIfNecessary: false))
+            XCTAssertTrue(row === originalRow, "未改动的行不应拆掉后再创建")
+            XCTAssertEqual(s.currentURL, selected)
+            XCTAssertEqual(table.selectedRowIndexes, s.selection)
+            var travel = [CGFloat]()
+            let deadline = CACurrentMediaTime() + 0.36
+            while CACurrentMediaTime() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.008))
+                XCTAssertEqual(list.scrollOffsetForTesting, offset, accuracy: 0.5)
+                if let layer = row.layer, let shown = layer.presentation() {
+                    let dy = (shown.position.y - layer.position.y) * (adding ? -1 : 1)
+                    if dy > 0.25 && dy < table.rowHeight - 0.25 { travel.append(dy) }
+                }
+            }
+            XCTAssertGreaterThan(travel.count, 1, "实际行必须连续滑动")
+            XCTAssertTrue(zip(travel, travel.dropFirst()).allSatisfy { $0 + 0.6 >= $1 })
+            XCTAssertEqual(table.frame.height, initialHeight + (adding ? table.rowHeight : 0), accuracy: 1)
+            XCTAssertGreaterThanOrEqual(table.frame.height, table.rect(ofRow: count - 1).maxY)
+        }
+        for i in 0..<6 { try Data([9]).write(to: dir.appendingPathComponent("New\(i).txt")) }
+        browser.reloadFolder()
+        XCTAssertTrue(spin { !s.isLoading && table.numberOfRows == 56 })
+        RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+        list.scrollToOffsetForTesting(100_000)
+        w.layoutIfNeeded()
+        XCTAssertTrue(table.visibleRect.contains(NSPoint(x: 100, y: table.rect(ofRow: 55).midY)))
+        XCTAssertEqual(s.currentURL, selected)
+    }
+
+    func testNetworkThumbnailRecoveryFollowsTheNewViewport() throws {
+        let items = try MediaEnumerator.scan(library).filter(\.isPhoto)
+        let pixel = try PreviewDecoder.decode(url: items[0].url, maxPixelSize: 100)
+        let pipeline = ThumbnailPipeline(maxPixelSize: 100)
+        pipeline.configureMediaDecoding(volume: .network, tier: .large)
+        let lock = NSLock()
+        var attempts: [URL: Int] = [:]
+        pipeline.cancellableBoundedDecode = { url, _, _, _ in
+            let attempt = lock.withLock { attempts[url, default: 0] += 1; return attempts[url]! }
+            if url != items[2].url, attempt == 1 { throw POSIXError(.EIO) }
+            return ThumbnailResult(image: pixel.image, source: .full, bytesRead: 100,
+                                   sourceDimensions: (1200, 800), metadata: PhotoMetadata(inspected: true))
+        }
+        var reported = Set<URL>()
+        pipeline.onNetworkReadFailure = { url, error in
+            XCTAssertEqual((error as NSError).code, Int(EIO))
+            reported.insert(url)
+        }
+        pipeline.reset(items: items)
+        pipeline.request(indices: [0, 1, 2])
+        XCTAssertTrue(spin { reported.count == 2 && pipeline.preview(at: 2) != nil })
+        pipeline.request(indices: [1, 2])
+        pipeline.retryNetworkFailures(reported)
+        XCTAssertTrue(spin { pipeline.preview(at: 1) != nil })
+        XCTAssertEqual(lock.withLock { attempts[items[0].url] }, 1, "不重读滚出视口的文件")
+        XCTAssertEqual(lock.withLock { attempts[items[2].url] }, 1, "成功的格子无需重建")
+        pipeline.request(indices: [0])
+        XCTAssertTrue(spin { pipeline.preview(at: 0) != nil })
+        XCTAssertEqual(lock.withLock { attempts[items[0].url] }, 2)
+    }
+
+    func testMissingShareWaitsForItsMountAndRejectsStaleSelection() throws {
+        let session = BrowserSession()
+        let path = library.browsingPath
+        var mounted = [path]
+        session.mountedNetworkPaths = { mounted }
+        session.load(library)
+        XCTAssertTrue(spin { !session.isLoading })
+        session.selectFirst()
+        XCTAssertNotNil(session.current)
+        mounted = [path + "-other"]
+        // The underlying folder still exists. It must not be mistaken for the share.
+        session.refresh(trustingCache: false)
+        XCTAssertTrue(session.waitingForNetworkMount)
+        XCTAssertTrue(session.items.isEmpty)
+        XCTAssertTrue(session.selection.isEmpty)
+        XCTAssertNotNil(session.loadError)
+        session.suspendBrowsing()
+        mounted = [path]
+        session.resumeBrowsing()
+        XCTAssertTrue(spin { !session.isLoading && !session.items.isEmpty })
+        XCTAssertFalse(session.waitingForNetworkMount)
+        XCTAssertNil(session.loadError)
+        XCTAssertTrue(session.selection.isEmpty)
+    }
+
+    func testShareCanReturnWithoutMountNotification() throws {
+        let session = BrowserSession()
+        var mounted = [try XCTUnwrap(library).path]
+        session.mountedNetworkPaths = { mounted }
+        session.load(library)
+        XCTAssertTrue(spin { !session.isLoading })
+        mounted = []
+        session.refresh()
+        XCTAssertTrue(session.waitingForNetworkMount)
+        mounted = [library.path]
+        XCTAssertTrue(spin(seconds: 4) { !session.waitingForNetworkMount && !session.isLoading && !session.items.isEmpty })
+    }
+
+    func testOnlyLocalNavigationCanBorrowASlotFromAStalledShare() {
+        let share = "/Volumes/Archive"
+        let remote = URL(fileURLWithPath: share, isDirectory: true)
+        let next = remote.appendingPathComponent("Next", isDirectory: true)
+        let local = URL(fileURLWithPath: share + "-local", isDirectory: true)
+        let waiting = [remote, next]
+        XCTAssertTrue(BrowserSession.canStartScan(local, active: waiting, networkMounts: [share]))
+        XCTAssertFalse(BrowserSession.canStartScan(next, active: waiting, networkMounts: [share]))
+        XCTAssertFalse(BrowserSession.canStartScan(local, active: waiting + [local], networkMounts: [share]))
+        XCTAssertFalse(BrowserSession.canStartScan(local, active: waiting, networkMounts: []))
+    }
+
+    func testManualReloadDoesNotUseTheDirectoryUnderADetachedShare() throws {
+        let browser = BrowserController(commandWindow: { nil })
+        var mounts = [try XCTUnwrap(library).path]
+        browser.session.mountedNetworkPaths = { mounts }
+        browser.open(library)
+        XCTAssertTrue(spin { !browser.scanning && browser.session.totalUnfilteredCount > 0 })
+        mounts = []
+        browser.reloadFolder()
+        XCTAssertTrue(browser.session.waitingForNetworkMount)
+        XCTAssertFalse(browser.canAcceptFileDrop)
+        XCTAssertEqual(browser.session.totalUnfilteredCount, 0)
+        browser.reloadFolder()
+        XCTAssertTrue(browser.session.waitingForNetworkMount)
+        XCTAssertFalse(browser.scanning)
+        mounts = [library.path]
+        browser.reloadFolder()
+        XCTAssertTrue(spin { !browser.scanning && browser.session.totalUnfilteredCount > 0 })
+        XCTAssertFalse(browser.session.waitingForNetworkMount)
+        XCTAssertTrue(browser.session.selection.isEmpty)
+    }
+
+    func testNetworkRecoveryCoalescesFailedFilesAndStopsOnNavigation() throws {
+        let key = DirectoryIndexCache.freshnessKey
+        let saved = UserDefaults.standard.object(forKey: key)
+        UserDefaults.standard.set(60, forKey: key)
+        let cache = DirectoryIndexCache.shared
+        defer { UserDefaults.standard.set(saved, forKey: key); cache.invalidateDirectory(library) }
+        let files = try MediaEnumerator.scan(library)
+        cache.store(DirectoryIndexCache.prepareEntry(files, for: library, volume: .network))
+        let session = BrowserSession()
+        session.load(library)
+        XCTAssertEqual(session.volume, .network)
+        let a = files[0].url, b = files[1].url
+        var batches: [Set<URL>] = []
+        session.onNetworkRecovery = { batches.append($0) }
+        session.networkReadFailed(a, error: POSIXError(.EIO))
+        session.networkReadFailed(a, error: POSIXError(.EIO))
+        session.networkReadFailed(b, error: CocoaError(.fileReadCorruptFile))
+        session.refresh()
+        XCTAssertTrue(spin { !session.isLoading })
+        XCTAssertEqual(batches, [[a, b]])
+        session.networkReadFailed(a, error: POSIXError(.EIO))
+        session.networkReadFailed(b, error: CocoaError(.fileReadCorruptFile))
+        session.refresh()
+        XCTAssertTrue(spin { !session.isLoading })
+        XCTAssertEqual(batches, [[a, b], [a]], "目录可读后旧句柄仍可能 EIO，损坏的图片不能反复读取")
+        session.networkReadFailed(a, error: POSIXError(.EIO))
+        let other = try makeFolder("另一个目录")
+        session.load(other)
+        XCTAssertTrue(spin { !session.isLoading })
+        XCTAssertEqual(batches.count, 2)
+        XCTAssertEqual(session.directory, other)
+    }
+
+    func testRecoveringNetworkDetailRetriesOnlyTheActiveVersion() throws {
+        let items = try MediaEnumerator.scan(library).filter(\.isPhoto)
+        let frame = try PreviewDecoder.decode(url: items[0].url, maxPixelSize: 128)
+        let pipeline = PreviewPipeline()
+        let lock = NSLock()
+        var firstAttempt = true
+        pipeline.decodeNetwork = { _, _, _ in
+            if lock.withLock({ defer { firstAttempt = false }; return firstAttempt }) { throw POSIXError(.EIO) }
+            return frame
+        }
+        var failures: [URL] = []
+        pipeline.onNetworkReadFailure = { url, _ in failures.append(url) }
+        pipeline.reset(items: items, displayable: IndexSet(items.indices), volume: .network)
+        _ = pipeline.select(index: 0, pixels: 128, direction: 1, prefetchNeighbors: false)
+        XCTAssertTrue(spin { failures.count == 1 })
+        pipeline.retryNetworkFailures([items[1].url])
+        XCTAssertNotNil(pipeline.failure(index: 0, pixels: 128))
+        pipeline.retryNetworkFailures(Set(failures))
+        XCTAssertTrue(spin { pipeline.cachedPreview(index: 0) === frame })
+        XCTAssertNil(pipeline.failure(index: 0, pixels: 128))
     }
 
     // MARK: - 目录监听
@@ -48,6 +369,96 @@ final class LiveRefreshTests: WallTestCase {
 
         try writeJPEG(folder.appendingPathComponent("new.jpg"), width: 64, height: 64)
         wait(for: [reported], timeout: 8)
+    }
+
+    func testEventSentinelAndInvisibleWritesNeverTriggerAnExtraScan() {
+        func needs(_ path: String, _ bits: Int) -> Bool {
+            DirectoryWatcher.needsRefresh(base: "/test", path: path, flags: FSEventStreamEventFlags(bits))
+        }
+        XCTAssertFalse(needs("/test", kFSEventStreamEventFlagHistoryDone))
+        XCTAssertFalse(needs("/test/.DS_Store", kFSEventStreamEventFlagItemModified))
+        XCTAssertFalse(needs("/test/.download", kFSEventStreamEventFlagItemCreated))
+        XCTAssertFalse(needs("/test/image.jpg", kFSEventStreamEventFlagItemIsFile | kFSEventStreamEventFlagItemXattrMod))
+        XCTAssertTrue(needs("/test/.download", kFSEventStreamEventFlagItemRenamed))
+        XCTAssertTrue(needs("/test/photo.xmp", kFSEventStreamEventFlagItemModified))
+        XCTAssertTrue(needs("/test/photo.jpg", kFSEventStreamEventFlagItemInodeMetaMod))
+        XCTAssertTrue(needs("/test/child/", kFSEventStreamEventFlagItemIsDir | kFSEventStreamEventFlagItemCreated))
+        XCTAssertTrue(needs("/test", kFSEventStreamEventFlagRootChanged))
+        XCTAssertTrue(needs("", kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped))
+    }
+
+    func testUnchangedLargeRescanKeepsRevisionButLastFileReplacementIsPublished() throws {
+        let dir = try makeFolder("unchanged")
+        for n in 0..<2400 {
+            try Data([1]).write(to: dir.appendingPathComponent("row\(n).txt", isDirectory: false))
+        }
+        let session = BrowserSession()
+        session.load(dir)
+        XCTAssertTrue(spin { !session.isLoading && session.items.count == 2400 })
+        let original = session.listingRevision
+        session.select(index: 2399)
+        let previous = try XCTUnwrap(session.current)
+        session.reloadFromDisk()
+        XCTAssertTrue(spin { !session.isLoading })
+        XCTAssertEqual(session.current, previous)
+        XCTAssertEqual(session.listingRevision, original)
+        try Data([2, 3]).write(to: previous.url, options: .atomic)
+        session.reloadFromDisk()
+        XCTAssertTrue(spin { !session.isLoading })
+        XCTAssertEqual(session.replacements(since: original), [2399])
+        XCTAssertEqual(session.items.last?.size, 2)
+        XCTAssertTrue(session.selection.isEmpty, "同名替换文件不能继承删除或移动目标")
+    }
+
+    func testSelectionRemappingMatchesFileIdentitiesAcrossScatteredChanges() {
+        let original = Array(0..<1000)
+        for step in [3, 11, 41, 257] {
+            var rows = original
+            var change = BrowserSession.FileChange(oldCount: rows.count)
+            for first in stride(from: step - 1, to: original.count, by: step) {
+                change.removed.insert(integersIn: max(0, first-1)...first)
+            }
+            for index in change.removed.reversed() { rows.remove(at: index) }
+            for index in stride(from: 0, to: rows.count, by: 7) {
+                rows.insert(contentsOf: [-1, -2], at: index)
+                change.inserted.insert(integersIn: index..<(index + 2))
+            }
+            for index in rows.indices where index.isMultiple(of: 13) && rows[index] >= 0 {
+                rows[index] = -3
+                change.replaced.insert(index)
+            }
+            XCTAssertEqual(change.newCount, rows.count)
+            for selection in [IndexSet(original.indices), IndexSet(original.filter { $0 % 13 < 5 }), [0, 53, 999]] {
+                let expected = IndexSet(rows.indices.filter { rows[$0] >= 0 && selection.contains(rows[$0]) })
+                XCTAssertEqual(change.mapSelection(selection), expected)
+            }
+        }
+    }
+
+    func testLargeRefreshUpdatesMetadataForChangedFilesAndKeepsTheLatestSelection() throws {
+        let dir = try makeFolder("large-edits")
+        for n in 0..<2200 { try Data([1]).write(to: dir.appendingPathComponent("Photo\(n).jpg")) }
+        let s = BrowserSession(cache: ThumbnailCache(root: root.appendingPathComponent("cache"), byteLimit: 0))
+        s.load(dir)
+        XCTAssertTrue(spin { !s.isLoading && !s.photoCatalog.loadingCache })
+        let prior = s.items, kept = prior[10], replaced = prior[1000]
+        s.mergeMetadata(PhotoMetadata(camera: "kept"), for: kept)
+        s.mergeMetadata(PhotoMetadata(camera: "before"), for: replaced)
+        s.selectAll()
+        try fm.removeItem(at: prior[1].url)
+        try fm.removeItem(at: prior[3].url)
+        try Data([1,2,3]).write(to: replaced.url, options: .atomic)
+        for name in ["A.jpg", "B.jpg", "Photo7b.jpg"] { try Data([1]).write(to: dir.appendingPathComponent(name)) }
+        s.reloadFromDisk()
+        s.setSelection([0,1,3,10,1000,2100])
+        XCTAssertTrue(spin { !s.isLoading && !s.photoCatalog.loadingCache })
+        XCTAssertEqual(s.selectedItems, [prior[0], kept, prior[2100]])
+        XCTAssertEqual(s.metadata(for: kept)?.camera, "kept")
+        XCTAssertNil(s.photoCatalog.counts.cameras["before"])
+        let replacement = try XCTUnwrap(s.items.first { $0.url == replaced.url })
+        XCTAssertNil(s.metadata(for: replacement))
+        s.mergeMetadata(PhotoMetadata(camera: "after"), for: replacement)
+        XCTAssertEqual(s.photoCatalog.counts.cameras["after"], 1)
     }
 
     /// 子目录深处的变化不算：这一层的清单没变，重读只会让整面墙的文件夹拼贴白算一遍。
@@ -341,5 +752,34 @@ final class LiveRefreshTests: WallTestCase {
         XCTAssertFalse(identifiers.contains(.folderPath), "路径栏已下移至底栏")
         XCTAssertFalse(identifiers.contains(.zoomLabel), "顶部工具栏已去掉每行张数文字标签")
         XCTAssertTrue(browser.addressBarForTesting.window === window, "启动时底部路径栏已挂载到窗口底栏")
+    }
+}
+
+extension LiveRefreshTests {
+    @MainActor
+    func testSharedThumbnailArrivalRepairsTheLiveListRowWithoutReloadingIt() throws {
+        let dir = try makeFolder("late-shared")
+        let photo = dir.appendingPathComponent("image.jpg")
+        // Keep the row on its placeholder until another view supplies the shared preview.
+        try Data([1, 2, 3]).write(to: photo)
+        let browser = BrowserController()
+        let window = try XCTUnwrap(browser.window)
+        browser.showWindow(nil)
+        defer { window.orderOut(nil) }
+        browser.switchMode(.list)
+        let list = browser.listController
+        browser.open(dir)
+        XCTAssertTrue(spin { !browser.scanning && browser.session.items.count == 1 })
+        window.layoutIfNeeded()
+        let item = try XCTUnwrap(browser.session.items.first)
+        let row = try XCTUnwrap(list.table.rowView(atRow: 0, makeIfNecessary: true))
+        let host = try XCTUnwrap(window.contentView)
+        let image = try PreviewDecoder.decode(url: library.appendingPathComponent("Photo1.jpg"), maxPixelSize: 128)
+        XCTAssertNil(list.transitionSource(at: 0, in: host, fallback: nil))
+        ThumbnailMemoryStore.shared.store(image, url: item.url, version: item.version, edge: 512)
+        XCTAssertTrue(list.thumbnail(at: 0) === image.image)
+        list.requestVisibleThumbnails()
+        XCTAssertTrue(row === list.table.rowView(atRow: 0, makeIfNecessary: false))
+        XCTAssertTrue(list.transitionSource(at: 0, in: host, fallback: nil)?.image === image.image)
     }
 }

@@ -220,6 +220,12 @@ final class PhotoCatalogTests: WallTestCase {
         ]
         CGImageDestinationAddImage(destination, image.image, fields as CFDictionary)
         XCTAssertTrue(CGImageDestinationFinalize(destination))
+        // Exercise the system reader even on machines which have ExifTool installed.
+        let system = try XCTUnwrap(ThumbnailDecoder.metadataForInspection(of: path, shouldContinue: { true }))
+        XCTAssertTrue(system.inspected)
+        XCTAssertEqual(system.camera, "Camera Y")
+        XCTAssertEqual(system.lens, "Prime 50")
+        XCTAssertEqual(system.captureTimestamp, "2001-01-02 09:18:34")
         let items = try MediaEnumerator.scan(library)
         let target = try XCTUnwrap(items.first { $0.url == path })
         let missing = try XCTUnwrap(items.first { $0.name == "Photo2.JPEG" })

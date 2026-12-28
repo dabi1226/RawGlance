@@ -21,6 +21,7 @@ final class CacheSettingsModel: ObservableObject {
     }
 
     struct Confirmation {
+        let id = UUID()
         let operation: Operation
         let title: String
         let detail: String
@@ -194,7 +195,7 @@ final class CacheSettingsModel: ObservableObject {
         readTask?.cancel()
         dismissTask?.cancel()
         // 先停止可能回填磁盘的视图预热，再让后台写队列清空已提交的内容。
-        if case .clearSubtree(let path) = operation, let current = browser?.session.directory?.standardizedFileURL.path,
+        if case .clearSubtree(let path) = operation, let current = browser?.session.directory?.browsingPath,
            path == "/" || current == path || current.hasPrefix(path + "/") {
             browser?.session.photoCatalog.cancelInspection()
         }

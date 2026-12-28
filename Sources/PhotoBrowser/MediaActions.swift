@@ -6,9 +6,7 @@ import QuickLookUI
 
 /// The right-click menu, shared by both browsers and the detail view.
 ///
-/// It is built from the current selection every time it opens, so it can offer exactly the
-/// actions that make sense: "打开" for the pointed item, "重新命名" only for a single one, and
-/// the background menu (新建文件夹 / 粘贴项目) when the click missed every photo.
+/// 文件夹菜单里的粘贴指向该文件夹，空白菜单指向当前目录。多选没有唯一目标。
 ///
 /// 剪切／拷贝／粘贴／移到废纸篓／立即删除都由本应用自己实现，见 `FileClipboard` 与
 /// `FileOperations`，不走访达那套语义。
@@ -22,13 +20,17 @@ enum MediaContextMenu {
 
     private static func item(browser: BrowserController, target: MediaItem) -> NSMenu {
         let menu = NSMenu()
-        let selection = browser.session.selectedItems
-        let urls = selection.isEmpty ? [target.url] : selection.map(\.url)
+        let count = max(1, browser.session.selection.count)
+        let first = browser.session.current ?? target
 
-        func add(_ title: String, _ action: Selector, enabled: Bool = true, key: String = "") {
+        func add(_ title: String, _ action: Selector, enabled: Bool = true, key: String = "", symbol: String? = nil) {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
             item.target = browser
             item.isEnabled = enabled
+            if let symbol {
+                item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+                if #available(macOS 27, *) { item.preferredImageVisibility = .visible }
+            }
             menu.addItem(item)
         }
 
@@ -40,66 +42,107 @@ enum MediaContextMenu {
             menu.addItem(open)
         }
         let openWith = NSMenuItem(title: L("打开方式"), action: nil, keyEquivalent: "")
-        openWith.submenu = openWithMenu(urls: urls, browser: browser)
+        openWith.submenu = openWithMenu(for: first, browser: browser)
+        if target.isDirectory && !browser.singleControllerIsVisible {
+            // Keep the less common folder "Open With" available under Option.
+            openWith.isAlternate = true
+            openWith.keyEquivalentModifierMask = [.option]
+        }
         menu.addItem(openWith)
+
+        if target.isDirectory, browser.session.selection.count == 1, first == target {
+            addPasteItems(to: menu, browser: browser, folder: target)
+        }
         menu.addItem(.separator())
 
-        add(L("剪切"), #selector(BrowserController.cutSelection), enabled: !urls.isEmpty, key: "x")
-        add(L("拷贝"), #selector(BrowserController.copySelection), enabled: !urls.isEmpty, key: "c")
-        add(L("拷贝文件路径"), #selector(BrowserController.copyFilePaths), enabled: !urls.isEmpty)
-        menu.addItem(.separator())
-
-        add(L("重新命名…"), #selector(BrowserController.renameSelection), enabled: urls.count == 1)
-        let trashTitle = urls.count > 1 ? L("将 %@ 项移到废纸篓", String(urls.count)) : L("移到废纸篓")
-        add(trashTitle, #selector(BrowserController.moveToTrash), enabled: !urls.isEmpty)
+        let trashTitle = count > 1 ? L("将 %@ 项移到废纸篓", String(count)) : L("移到废纸篓")
+        add(trashTitle, #selector(BrowserController.moveToTrash), symbol: "trash")
         // 只有显式菜单操作才提供「立即删除…」，按键不触发永久删除。
-        let deleteTitle = urls.count > 1 ? L("立即删除 %@ 项…", String(urls.count)) : L("立即删除…")
+        let deleteTitle = count > 1 ? L("立即删除 %@ 项…", String(count)) : L("立即删除…")
         let wipe = NSMenuItem(title: deleteTitle, action: #selector(BrowserController.deletePermanently),
                               keyEquivalent: "")
         wipe.target = browser
-        wipe.isEnabled = !urls.isEmpty
+        wipe.image = NSImage(systemSymbolName: "trash.slash", accessibilityDescription: nil)
+        if #available(macOS 27, *) { wipe.preferredImageVisibility = .visible }
         wipe.isAlternate = true
         wipe.keyEquivalentModifierMask = [.option]
         menu.addItem(wipe)
         menu.addItem(.separator())
 
-        add(L("显示简介"), #selector(BrowserController.showFileInfo), enabled: !urls.isEmpty)
-        add(L("快速查看"), #selector(BrowserController.showQuickLook), enabled: !urls.isEmpty)
-        add(L("在访达中显示"), #selector(BrowserController.revealInFinder), enabled: !urls.isEmpty)
+        add(L("显示简介"), #selector(BrowserController.showFileInfo))
+        add(L("重新命名…"), #selector(BrowserController.renameSelection), enabled: count == 1)
+        add(L("快速查看"), #selector(BrowserController.showQuickLook))
         menu.addItem(.separator())
 
+        add(L("拷贝"), #selector(BrowserController.copySelection), key: "c")
+        add(L("剪切"), #selector(BrowserController.cutSelection), key: "x")
+        add(L("拷贝文件路径"), #selector(BrowserController.copyFilePaths))
+        menu.addItem(.separator())
+        add(L("在访达中显示"), #selector(BrowserController.revealInFinder))
+
         if !target.isDirectory {
-            add(L("重新读取元数据"), #selector(BrowserController.reloadExif), enabled: urls.count == 1)
-            add(L("复制全部 EXIF 元数据"), #selector(BrowserController.copyExif), enabled: urls.count == 1)
+            add(L("重新读取元数据"), #selector(BrowserController.reloadExif), enabled: count == 1)
+            add(L("复制全部 EXIF 元数据"), #selector(BrowserController.copyExif), enabled: count == 1)
         }
-        add(L("重新读取文件夹"), #selector(BrowserController.reloadFolder))
         return menu
     }
 
-    /// 打开方式：应用列表由 LaunchServices 给出（默认应用置顶并标「（默认）」），图标用系统图标，再补一个「其他…」。
-    private static func openWithMenu(urls: [URL], browser: BrowserController) -> NSMenu {
-        let menu = NSMenu(title: L("打开方式"))
-        guard let first = urls.first, !urls.isEmpty else { return menu }
-        let resolution = OpenWithResolver.resolve(for: first)
-        for (index, candidate) in resolution.candidates.enumerated() {
-            let title = candidate.isDefault ? L("%@（默认）", candidate.name) : candidate.name
-            let item = NSMenuItem(title: title,
-                                  action: #selector(BrowserController.openWithApplication(_:)),
-                                  keyEquivalent: "")
-            item.target = browser
-            item.representedObject = candidate.url
-            item.image = OpenWithResolver.applicationIcon(for: candidate.url)
-            menu.addItem(item)
-            if index == 0, candidate.isDefault, resolution.candidates.count > 1 {
-                menu.addItem(.separator())
-            }
-        }
-        if !menu.items.isEmpty { menu.addItem(.separator()) }
+    private final class ApplicationMenu: NSMenu, NSMenuDelegate {
+        var lookup: Operation?
+        var tracking = false
+        func menuWillOpen(_ menu: NSMenu) { tracking = true }
+        func menuDidClose(_ menu: NSMenu) { tracking = false }
+        deinit { lookup?.cancel() }
+    }
+
+    /// 右击时不等待 LaunchServices 或网络文件。若子菜单已展开，不能把鼠标下的
+    /// 「其他…」换成某个应用，否则松手会打开错误的程序。
+    private static func openWithMenu(for target: MediaItem, browser: BrowserController) -> NSMenu {
+        let menu = ApplicationMenu(title: L("打开方式"))
+        menu.delegate = menu
         let other = NSMenuItem(title: L("其他…"), action: #selector(BrowserController.openWithOtherApplication),
                                keyEquivalent: "")
         other.target = browser
         menu.addItem(other)
+        menu.lookup = OpenWithResolver.load(for: target.url, isDirectory: target.isDirectory) {
+            [weak menu, weak browser] candidates in
+            guard let menu, let browser, !candidates.isEmpty else { return }
+            let keepFirstItem = menu.tracking
+            if keepFirstItem { menu.addItem(.separator()) }
+            else { menu.removeItem(other) }
+            for (index, candidate) in candidates.enumerated() {
+                let title = candidate.isDefault ? L("%@（默认）", candidate.name) : candidate.name
+                let item = NSMenuItem(title: title, action: #selector(BrowserController.openWithApplication(_:)),
+                                      keyEquivalent: "")
+                item.target = browser
+                item.representedObject = candidate.url
+                item.image = candidate.icon
+                menu.addItem(item)
+                if index == 0, candidate.isDefault, candidates.count > 1 { menu.addItem(.separator()) }
+            }
+            if !keepFirstItem {
+                menu.addItem(.separator())
+                menu.addItem(other)
+            }
+        }
         return menu
+    }
+
+    private static func addPasteItems(to menu: NSMenu, browser: BrowserController, folder: MediaItem?) {
+        let context = browser.pasteContext(for: folder)
+        guard folder == nil || context != nil else { return }
+        for moving in [false, true] {
+            let action = moving ? #selector(BrowserController.movePastedItems(_:)) : #selector(BrowserController.pasteItems(_:))
+            let item = NSMenuItem(title: moving ? L("移动粘贴项目") : L("粘贴项目"), action: action, keyEquivalent: "")
+            item.target = browser
+            item.representedObject = context
+            item.isEnabled = context != nil
+            if moving {
+                item.isAlternate = true
+                item.keyEquivalentModifierMask = [.option]
+            }
+            menu.addItem(item)
+        }
     }
 
     // MARK: - 空白处
@@ -113,19 +156,7 @@ enum MediaContextMenu {
         folder.isEnabled = browser.session.directory != nil
         menu.addItem(folder)
 
-        // 粘贴项目：按住 ⌥ 就地换成「移动粘贴项目」。
-        let canPaste = !FileClipboard.shared.isEmpty && browser.session.directory != nil
-        let paste = NSMenuItem(title: L("粘贴项目"), action: #selector(BrowserController.pasteItems), keyEquivalent: "")
-        paste.target = browser
-        paste.isEnabled = canPaste
-        let move = NSMenuItem(title: L("移动粘贴项目"), action: #selector(BrowserController.movePastedItems),
-                              keyEquivalent: "")
-        move.target = browser
-        move.isEnabled = canPaste
-        move.isAlternate = true
-        move.keyEquivalentModifierMask = [.option]
-        menu.addItem(paste)
-        menu.addItem(move)
+        addPasteItems(to: menu, browser: browser, folder: nil)
 
         menu.addItem(.separator())
         let info = NSMenuItem(title: L("显示简介"), action: #selector(BrowserController.showCurrentFolderInfo),
@@ -327,7 +358,9 @@ final class FileClipboard {
 
     var isEmpty: Bool {
         if publishedChangeCount == pasteboard.changeCount { return urls.isEmpty }
-        return !pasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+        // Avoid asking AppKit to materialize remote/promised file objects during
+        // menu validation. Resolve the URLs only when Paste is invoked.
+        return pasteboard.availableType(from: MediaDrag.pasteboardTypes) == nil
     }
     var changeCount: Int { pasteboard.changeCount }
 
@@ -335,10 +368,10 @@ final class FileClipboard {
     func didMove(_ moved: [URL], from expectedChangeCount: Int) {
         guard !moved.isEmpty, pasteboard.changeCount == expectedChangeCount,
               publishedChangeCount == expectedChangeCount else { return }
-        let completed = Set(moved.map { $0.standardizedFileURL.path })
-        let remaining = urls.filter { !completed.contains($0.standardizedFileURL.path) }
+        let completed = Set(moved.map { $0.browsingPath })
+        let remaining = urls.filter { !completed.contains($0.browsingPath) }
         guard remaining.count != urls.count else { return }
-        let items = capturedItems.filter { !completed.contains($0.url.standardizedFileURL.path) }
+        let items = capturedItems.filter { !completed.contains($0.url.browsingPath) }
         guard pasteboard.changeCount == expectedChangeCount else { return }
         if remaining.isEmpty { clear() }
         else { _ = publish(remaining, items: items, cut: isCut) }
@@ -384,9 +417,19 @@ final class FileOperations {
         var destination: URL? { target?.url }
     }
 
+    /// Only a verified lack of a usable Trash can produce this result. Keep
+    /// the exact file and parent across the asynchronous confirmation sheet.
+    struct TrashCandidate: LocalizedError {
+        let item: MediaItem
+        fileprivate let parent: Stamp
+        fileprivate let version: Stamp
+        var errorDescription: String? { L("这个卷上没有可用的废纸篓") }
+    }
+
     struct Outcome {
         var done: [URL] = []
         var reversals: [Reversal] = []
+        var withoutTrash: [TrashCandidate] = []
         var failed: [String] = []
         var cancelled = false
         var requested = 0
@@ -411,16 +454,19 @@ final class FileOperations {
     enum Job {
         case transfer(destination: URL, move: Bool)
         case trash
-        case delete
+        case delete(afterTrashFailure: [TrashCandidate]?)
         case reverse([Reversal])
     }
 
     static let shared = FileOperations()
-    private let testTrash: URL?
+    typealias TrashLookup = (URL) throws -> URL?
+    private let testTrash: TrashLookup?
 
     init(trashDirectory: URL? = nil) {
-        testTrash = trashDirectory
+        testTrash = trashDirectory.map { directory in { _ in directory } }
     }
+
+    init(trashLookup: @escaping TrashLookup) { testTrash = trashLookup }
 
     func reverse(_ changes: [Reversal], progress: @escaping (String) -> Void,
                  completion: @escaping (Outcome) -> Void) {
@@ -527,7 +573,7 @@ final class FileOperations {
                         }
                     case .trash:
                         report(L("正在移到废纸篓 %@：%@", step, name))
-                        let inverse = try Self.trash(url, expected: expected, trashDirectory: self.testTrash,
+                        let inverse = try Self.trash(url, expected: expected, lookup: self.testTrash,
                                                      cancelled: shouldCancel)
                         outcome.reversals.append(inverse)
                     case .reverse(let changes):
@@ -538,9 +584,15 @@ final class FileOperations {
                         let inverse = try self.reverseItem(changes[offset], cancelled: shouldCancel,
                                                            onSourceRemoval: { removedPart = true })
                         outcome.reversals.append(inverse)
-                    case .delete:
+                    case .delete(let confirmed):
                         report(L("正在删除 %@：%@", step, name))
-                        try Self.remove(url, expected: expected, cancelled: shouldCancel, onRemoval: { removedPart = true }) { child in
+                        if let confirmed {
+                            guard confirmed.indices.contains(offset), confirmed[offset].item == expected else {
+                                throw Self.failure(L("文件路径无效，未执行操作"))
+                            }
+                        }
+                        try Self.remove(url, expected: expected, confirmation: confirmed?[offset],
+                                        cancelled: shouldCancel, onRemoval: { removedPart = true }) { child in
                             report(L("正在删除 %@：%@", step, child))
                         }
                     }
@@ -551,6 +603,9 @@ final class FileOperations {
                     break
                 } catch {
                     if removedPart { outcome.partialChanges = true }
+                    if case .trash = job, let candidate = error as? TrashCandidate {
+                        outcome.withoutTrash.append(candidate)
+                    }
                     outcome.failed.append("\(name)：\(error.localizedDescription)")
                 }
             }
@@ -579,8 +634,12 @@ final class FileOperations {
     private func complete(_ outcome: Outcome, _ completion: @escaping (Outcome) -> Void) {
         DispatchQueue.main.async {
             defer { self.pendingWrites.leave() }
-            self.lock.lock(); self.running = false; self.lock.unlock()
-            completion(outcome)
+            var result = outcome
+            self.lock.lock()
+            if self.cancelled, !result.withoutTrash.isEmpty { result.cancelled = true }
+            self.running = false
+            self.lock.unlock()
+            completion(result)
         }
     }
 
@@ -1050,12 +1109,20 @@ final class FileOperations {
     }
 
     /// 删除时固定目录句柄并先记下子项身份。删除期间替换的同名文件必须留下。
-    static func remove(_ url: URL, expected: MediaItem? = nil, cancelled: () -> Bool = { false },
+    static func remove(_ url: URL, expected: MediaItem? = nil, confirmation: TrashCandidate? = nil,
+                       cancelled: () -> Bool = { false },
                        onRemoval: () -> Void = {}, progress: (String) -> Void) throws {
         try checkpoint(cancelled)
         let parent = try Directory(url.deletingLastPathComponent())
         let stamp = try Stamp(url, in: parent)
         try stamp.checkSelection(expected, at: url)
+        if let confirmation {
+            guard confirmation.item == expected,
+                  confirmation.parent.matchesHistory(parent.stamp, parent: true),
+                  confirmation.version.matchesHistory(stamp) else {
+                throw failure(L("「%@」已变化，请重新读取文件夹后再操作", url.lastPathComponent))
+            }
+        }
         try validateRemoval(url, stamp: stamp, parent: parent)
         try removeEntry(url, in: parent, original: stamp, cancelled: cancelled, onRemoval: onRemoval, progress: progress)
     }
@@ -1116,7 +1183,7 @@ final class FileOperations {
         try Self.checkpoint(cancelled)
         guard let target = change.target else {
             // 撤销拷贝只把未改动的副本放进废纸篓。没有废纸篓时不允许改成永久删除。
-            return try Self.sendToTrash(url, in: parent, version: current, trashDirectory: testTrash,
+            return try Self.sendToTrash(url, in: parent, version: current, lookup: testTrash,
                                         descendants: change.descendants, reversing: true, cancelled: cancelled)
         }
         let folder = target.url.deletingLastPathComponent()
@@ -1172,24 +1239,43 @@ final class FileOperations {
     @discardableResult
     static func trash(_ url: URL, expected: MediaItem? = nil, trashDirectory: URL? = nil,
                       cancelled: () -> Bool = { false }) throws -> Reversal {
+        try trash(url, expected: expected, lookup: trashDirectory.map { directory in { _ in directory } },
+                  cancelled: cancelled)
+    }
+
+    private static func trash(_ url: URL, expected: MediaItem?, lookup: TrashLookup?,
+                              cancelled: () -> Bool) throws -> Reversal {
         let parent = try Directory(url.deletingLastPathComponent())
         let stamp = try Stamp(url, in: parent)
         try stamp.checkSelection(expected, at: url)
         try validateRemoval(url, stamp: stamp, parent: parent)
-        return try sendToTrash(url, in: parent, version: stamp, trashDirectory: trashDirectory,
+        return try sendToTrash(url, in: parent, version: stamp, lookup: lookup, expected: expected,
                                descendants: nil, reversing: false, cancelled: cancelled)
     }
 
     private static func sendToTrash(_ url: URL, in parent: Directory, version stamp: Stamp,
-                                    trashDirectory: URL?, descendants: [String: Stamp]?,
+                                    lookup: TrashLookup?, expected: MediaItem? = nil, descendants: [String: Stamp]?,
                                     reversing: Bool, cancelled: () -> Bool) throws -> Reversal {
-        let destination: Directory
-        if let trashDirectory {
-            destination = try Directory(trashDirectory, searchOnly: true)
-        } else if let trash = openTrash(for: url) {
-            destination = trash
+        let trash: Directory?
+        if let lookup {
+            trash = try lookup(url).map { try Directory($0, searchOnly: true) }
         } else {
-            throw failure(reversing ? L("没有可用的废纸篓，未移除副本") : L("这个卷上没有可用的废纸篓"))
+            trash = try openTrash(for: url)
+        }
+        guard let destination = trash else {
+            try checkpoint(cancelled)
+            if reversing { throw failure(L("没有可用的废纸篓，未移除副本")) }
+            guard let expected else { throw failure(L("这个卷上没有可用的废纸篓")) }
+            try parent.checkLocation()
+            let current = try Stamp(url, in: parent)
+            guard stamp.matchesHistory(current) else {
+                throw failure(L("「%@」已变化，请重新读取文件夹后再操作", expected.name))
+            }
+            guard faccessat(parent.fd, ".", W_OK | X_OK, 0) == 0 else { throw posixError(errno, at: parent.url) }
+            guard current.info.st_flags & UInt32(UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND) == 0 else {
+                throw posixError(EPERM, at: url)
+            }
+            throw TrashCandidate(item: expected, parent: parent.stamp, version: stamp)
         }
         guard destination.stamp.info.st_dev == stamp.info.st_dev,
               !parent.stamp.sameObject(as: destination.stamp) else { throw failure(L("废纸篓位置不可用")) }
@@ -1203,32 +1289,48 @@ final class FileOperations {
                         target: (url, parent.stamp), fromTrash: true, descendants: descendants)
     }
 
-    static func trashDirectory(for url: URL) -> URL? { openTrash(for: url)?.url }
+    static func trashDirectory(for url: URL) -> URL? { try? openTrash(for: url)?.url }
 
     /// Keep the verified handle through the exclusive rename. A path lookup after
     /// checking .Trashes would be able to land in a different user's directory.
-    private static func openTrash(for url: URL) -> Directory? {
-        func privateTrash(_ directory: Directory) -> Bool {
+    private static func openTrash(for url: URL) throws -> Directory? {
+        func privateTrash(_ directory: Directory) throws -> Directory? {
             let info = directory.stamp.info
-            return info.st_uid == geteuid() && info.st_mode & 0o077 == 0
+            guard faccessat(directory.fd, ".", W_OK | X_OK, 0) == 0 else {
+                throw posixError(errno, at: directory.url)
+            }
+            // Some writable shares cannot provide a private per-user directory.
+            return info.st_uid == geteuid() && info.st_mode & 0o077 == 0 ? directory : nil
+        }
+        func openOrCreate(_ folder: URL, in parent: Directory, mode: mode_t) throws -> Directory? {
+            if mkdirat(parent.fd, folder.lastPathComponent, mode) != 0 {
+                let code = errno
+                if code == ENOTSUP || code == EOPNOTSUPP || code == ENOSYS { return nil }
+                guard code == EEXIST else { throw posixError(code, at: folder) }
+            }
+            let directory = try Directory(folder, in: parent, searchOnly: true)
+            guard directory.stamp.info.st_dev == parent.stamp.info.st_dev else {
+                throw failure(L("废纸篓位置不可用"))
+            }
+            return directory
         }
         let parent = url.deletingLastPathComponent()
-        guard let root = (try? parent.resourceValues(forKeys: [.volumeURLKey]))?.volume else { return nil }
+        guard let root = try parent.resourceValues(forKeys: [.volumeURLKey]).volume else {
+            throw failure(L("废纸篓位置不可用"))
+        }
         if root.path == "/" {
             let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash", isDirectory: true)
-            guard let owned = try? Directory(folder, searchOnly: true), privateTrash(owned) else { return nil }
-            return owned
+            do { return try privateTrash(Directory(folder, searchOnly: true)) }
+            catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
+                return nil
+            }
         }
         let shared = root.appendingPathComponent(".Trashes", isDirectory: true)
         let folder = shared.appendingPathComponent(String(getuid()), isDirectory: true)
-        guard let volume = try? Directory(root, searchOnly: true),
-              mkdirat(volume.fd, shared.lastPathComponent, 0o1777) == 0 || errno == EEXIST,
-              let trash = try? Directory(shared, in: volume, searchOnly: true),
-              trash.stamp.info.st_dev == volume.stamp.info.st_dev,
-              mkdirat(trash.fd, folder.lastPathComponent, 0o700) == 0 || errno == EEXIST,
-              let owned = try? Directory(folder, in: trash, searchOnly: true),
-              owned.stamp.info.st_dev == volume.stamp.info.st_dev, privateTrash(owned) else { return nil }
-        return owned
+        let volume = try Directory(root, searchOnly: true)
+        guard let trash = try openOrCreate(shared, in: volume, mode: 0o1777),
+              let owned = try openOrCreate(folder, in: trash, mode: 0o700) else { return nil }
+        return try privateTrash(owned)
     }
 
     /// 同名追加序号。在已核对的目录内逐个查询，只有 ENOENT 表示名字空闲。
@@ -1254,6 +1356,19 @@ final class FileOperations {
             }
             candidate = ext.isEmpty ? "\(base) \(counter)" : "\(base) \(counter).\(ext)"
             counter += 1
+        }
+    }
+}
+
+/// NSWorkspace explicitly permits activateFileViewerSelecting on a background thread.
+/// Capture the selection at invocation time and build even large URL arrays there.
+enum FinderReveal {
+    private static let queue = DispatchQueue(label: "RawGlance.FinderReveal", qos: .userInitiated)
+
+    static func show(_ selection: @escaping () -> [URL]) {
+        queue.async {
+            let urls = selection()
+            if !urls.isEmpty { NSWorkspace.shared.activateFileViewerSelecting(urls) }
         }
     }
 }
@@ -1302,17 +1417,41 @@ enum MediaDrag {
         return mask.contains(.move) ? .move : []
     }
 
+    /// Index paths once per drag. Crossing to a different folder then costs
+    /// only the depth of the destination, independent of the file count.
+    struct Sources {
+        let urls: [URL]
+        private var sources = Set<String>()
+        private var parents = Set<String>()
+
+        init?(_ urls: [URL]) {
+            guard !urls.isEmpty else { return nil }
+            self.urls = urls
+            sources.reserveCapacity(urls.count)
+            for url in urls {
+                guard url.isFileURL else { return nil }
+                let path = url.browsingPath
+                guard path.hasPrefix("/"), path != "/" else { return nil }
+                sources.insert(path)
+                parents.insert((path as NSString).deletingLastPathComponent)
+            }
+        }
+
+        func plan(to destination: URL, mask: NSDragOperation) -> Drop? {
+            let operation = MediaDrag.operation(for: mask)
+            guard destination.isFileURL, !operation.isEmpty else { return nil }
+            var path = destination.browsingPath
+            guard path.hasPrefix("/"), !parents.contains(path) else { return nil }
+            while path != "/" && !path.isEmpty {
+                guard !sources.contains(path) else { return nil }
+                path = (path as NSString).deletingLastPathComponent
+            }
+            return Drop(urls: urls, destination: destination, operation: operation)
+        }
+    }
+
     static func plan(urls: [URL], to destination: URL, mask: NSDragOperation) -> Drop? {
-        let operation = operation(for: mask)
-        guard destination.isFileURL, !operation.isEmpty else { return nil }
-        let path = destination.standardizedFileURL.path
-        // 拖动时只看路径，真实目录和符号链接交给后台文件队列检查。
-        guard !urls.isEmpty, urls.allSatisfy({ url in
-            let source = url.standardizedFileURL
-            return source.isFileURL && source.path != "/" && source.deletingLastPathComponent().path != path
-                && source.path != path && !path.hasPrefix(source.path + "/")
-        }) else { return nil }
-        return Drop(urls: urls, destination: destination, operation: operation)
+        Sources(urls)?.plan(to: destination, mask: mask)
     }
 }
 
@@ -1329,11 +1468,13 @@ final class MediaDropReceiver {
         let sequence: Int
         let name: NSPasteboard.Name
         let generation: Int
+        let origin: ObjectIdentifier?
 
         @MainActor init(_ info: NSDraggingInfo) {
             sequence = info.draggingSequenceNumber
             name = info.draggingPasteboard.name
             generation = info.draggingPasteboard.changeCount
+            origin = (info.draggingSource as? MediaDragOrigin).map(ObjectIdentifier.init)
         }
     }
 
@@ -1341,11 +1482,21 @@ final class MediaDropReceiver {
         let input: Input
         let directory: URL
         let folder: MediaItem?
-        let drop: MediaDrag.Drop
+        let operation: NSDragOperation
+        let drop: MediaDrag.Drop?
     }
     private var proposal: Proposal?
+    private var payload: (input: Input, sources: MediaDrag.Sources?)?
+    private let read: (NSPasteboard) -> [URL]
 
-    func reset() { proposal = nil }
+    init(read: @escaping (NSPasteboard) -> [URL] = MediaDrag.read) {
+        self.read = read
+    }
+
+    func reset() {
+        proposal = nil
+        payload = nil
+    }
 
     func validate(_ info: NSDraggingInfo, browser: BrowserController?, over item: MediaItem?) -> NSDragOperation {
         guard let browser, browser.canAcceptFileDrop, info.draggingDestinationWindow === browser.window,
@@ -1353,27 +1504,32 @@ final class MediaDropReceiver {
         let folder = item?.isDirectory == true ? item : nil
         let mask = info.draggingSourceOperationMask
         let input = Input(info)
+        let operation = MediaDrag.operation(for: mask)
         if let proposal, proposal.input == input, proposal.directory == directory,
-           proposal.folder == folder, proposal.drop.operation == MediaDrag.operation(for: mask) {
-            return proposal.drop.operation
+           proposal.folder == folder, proposal.operation == operation {
+            return proposal.drop?.operation ?? []
         }
-        let urls = proposal?.input == input ? proposal?.drop.urls ?? [] : MediaDrag.read(info.draggingPasteboard)
-        guard let drop = MediaDrag.plan(urls: urls, to: folder?.url ?? directory, mask: mask),
-              Input(info) == input else { reset(); return [] }
-        proposal = Proposal(input: input, directory: directory, folder: folder, drop: drop)
-        return drop.operation
+        if payload?.input != input {
+            let urls = (info.draggingSource as? MediaDragOrigin)?.draggedMedia.map(\.url)
+                ?? read(info.draggingPasteboard)
+            guard Input(info) == input else { reset(); return [] }
+            payload = (input, MediaDrag.Sources(urls))
+        }
+        // An invalid target invalidates acceptance, not the drag's pasteboard.
+        let drop = payload?.sources?.plan(to: folder?.url ?? directory, mask: mask)
+        proposal = Proposal(input: input, directory: directory, folder: folder, operation: operation, drop: drop)
+        return drop?.operation ?? []
     }
 
     func accept(_ info: NSDraggingInfo, browser: BrowserController?, over item: MediaItem?) -> Bool {
         defer { reset() }
-        guard let proposal, let browser, browser.canAcceptFileDrop, info.draggingDestinationWindow === browser.window,
+        guard let proposal, let drop = proposal.drop, let browser, browser.canAcceptFileDrop, info.draggingDestinationWindow === browser.window,
               proposal.input == Input(info), proposal.directory == browser.session.directory,
               proposal.folder == (item?.isDirectory == true ? item : nil),
-              proposal.drop.operation == MediaDrag.operation(for: info.draggingSourceOperationMask) else { return false }
-        let drop = proposal.drop
+              drop.operation == MediaDrag.operation(for: info.draggingSourceOperationMask) else { return false }
         let originals = (info.draggingSource as? MediaDragOrigin)?.draggedMedia
         if let originals {
-            guard originals.count == drop.urls.count, Set(originals.map(\.url)) == Set(drop.urls) else { return false }
+            guard originals.map(\.url) == drop.urls else { return false }
         }
         return browser.transferFiles(drop.urls, to: drop.destination, move: drop.operation == .move,
                                      originals: originals, target: proposal.folder)

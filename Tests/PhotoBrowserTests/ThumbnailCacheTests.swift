@@ -350,6 +350,24 @@ final class ThumbnailCacheTests: XCTestCase {
         XCTAssertFalse(cache.contains(key), "坏死的那条登记应当被清掉")
     }
 
+    func testPartiallyWrittenJPEGIsAMissEvenWhenDimensionsMatch() throws {
+        let cache = ThumbnailCache(root: cacheRoot)
+        cache.store(try entry(pixelSize: 384))
+        cache.flush()
+        let key = ThumbnailCache.Key(url: photo, pixelSize: 384)
+        let folder = cacheRoot.appendingPathComponent("thumbs", isDirectory: true)
+        let blobs = try XCTUnwrap(FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil))
+        let url = try XCTUnwrap(blobs.compactMap { $0 as? URL }.first { $0.pathExtension == "jpg" })
+        let original = try Data(contentsOf: url)
+        XCTAssertTrue(original.suffix(2).elementsEqual([0xff, 0xd9]))
+        try original.dropLast(2).write(to: url)
+        XCTAssertNil(cache.image(for: key))
+        XCTAssertFalse(cache.contains(key))
+        cache.store(try entry(pixelSize: 384))
+        cache.flush()
+        XCTAssertNotNil(cache.image(for: key))
+    }
+
     func testMalformedThumbnailPathsNeverReachAnOriginalDuringReadReplacementOrPurge() throws {
         let cache = ThumbnailCache(root: cacheRoot)
         let original = try Data(contentsOf: photo)
@@ -528,6 +546,8 @@ extension ThumbnailCacheTests {
         XCTAssertNotEqual(next.fileID, old.fileID)
         XCTAssertFalse(DirectoryIndexCache.samplesStillMatch([old], in: root))
         XCTAssertFalse(old.version.matches(ThumbnailCache.stamp(of: photo)))
+        XCTAssertFalse(old.version.matchesEntry(at: photo))
+        XCTAssertTrue(next.version.matchesEntry(at: photo))
         XCTAssertNil(cache.image(for: .init(url: photo, pixelSize: 128)))
         XCTAssertNil(cache.image(for: .init(url: photo, pixelSize: 64)))
         XCTAssertNil(memory.preview(url: photo, version: next.version, edge: 128))
@@ -535,6 +555,31 @@ extension ThumbnailCacheTests {
         XCTAssertTrue(cache.photoMetadata(for: [next]).isEmpty)
         XCTAssertNil(pipeline.preview(at: 0, matching: next))
         XCTAssertEqual(try Data(contentsOf: photo), replacement)
+    }
+
+    func testThumbnailChecksTheCurrentEntryAndDoesNotFollowAnExchangedLink() throws {
+        let fm = FileManager.default
+        let link = root.appendingPathComponent("link.jpg")
+        try fm.createSymbolicLink(at: link, withDestinationURL: photo)
+        let files = try MediaEnumerator.scan(root)
+        let original = try XCTUnwrap(files.first { $0.url == photo })
+        let linked = try XCTUnwrap(files.first { $0.url == link })
+        let remote = try XCTUnwrap(MediaEnumerator.scan(root, volume: .network).first { $0.url == photo })
+        XCTAssertEqual(remote.fileID, 0)
+        XCTAssertTrue(original.version.matchesEntry(at: photo))
+        XCTAssertTrue(remote.version.matchesEntry(at: photo))
+        XCTAssertTrue(linked.version.matchesEntry(at: link))
+        XCTAssertFalse(original.version.matchesEntry(at: link))
+
+        try fm.setAttributes([.modificationDate: original.modified.addingTimeInterval(4)], ofItemAtPath: photo.path)
+        XCTAssertFalse(remote.version.matchesEntry(at: photo))
+        XCTAssertFalse(original.version.matchesEntry(at: photo))
+        try fm.removeItem(at: link)
+        XCTAssertFalse(linked.version.matchesEntry(at: link))
+        try fm.removeItem(at: photo)
+        XCTAssertFalse(remote.version.matchesEntry(at: photo))
+        try fm.createDirectory(at: photo, withIntermediateDirectories: false)
+        XCTAssertFalse(ThumbnailCache.stamp(of: photo).matchesEntry(at: photo))
     }
 
     func testNetworkVersionRetainsItsExistingCacheFormatAndMatchesWithoutFileID() throws {
@@ -730,6 +775,48 @@ extension ThumbnailCacheTests {
         XCTAssertEqual(cache.allocatedBytes, limit)
         XCTAssertEqual(result.bytes, before - limit)
         XCTAssertTrue(cache.contains(.init(url: photo, pixelSize: 80)))
+    }
+
+    func testInterruptedEvictionRollsBackAccountingAndCanBeRetried() throws {
+        let cache = ThumbnailCache(root: cacheRoot)
+        let original = try Data(contentsOf: photo)
+        for edge in [80, 120, 160] { cache.store(try entry(pixelSize: edge)) }
+        cache.flush()
+        let bytes = cache.allocatedBytes
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(cache.databasePath, &db, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let failSecond = "CREATE TRIGGER interrupt_cleanup BEFORE DELETE ON cached_images " +
+            "WHEN (SELECT COUNT(*) FROM cached_images) = 2 BEGIN SELECT RAISE(ABORT, 'stop'); END"
+        XCTAssertEqual(sqlite3_exec(db, failSecond, nil, nil, nil), SQLITE_OK)
+        let failure = cache.setByteLimit(1)
+        XCTAssertFalse(failure.succeeded)
+        XCTAssertEqual(failure.count, 0)
+        XCTAssertEqual(cache.entryCount, 3)
+        XCTAssertEqual(cache.allocatedBytes, bytes)
+        XCTAssertEqual(sqlite3_exec(db, "DROP TRIGGER interrupt_cleanup", nil, nil, nil), SQLITE_OK)
+        XCTAssertTrue(cache.setByteLimit(1).succeeded)
+        XCTAssertEqual(cache.entryCount, 0)
+        XCTAssertEqual(cache.allocatedBytes, 0)
+        XCTAssertEqual(try Data(contentsOf: photo), original)
+    }
+
+    func testOversizedCacheBlobIsRejectedBeforeLoadingAndCanBeRegenerated() throws {
+        let cache = ThumbnailCache(root: cacheRoot)
+        let picture = try entry(pixelSize: 128)
+        let key = ThumbnailCache.Key(url: photo, pixelSize: 128)
+        cache.store(picture)
+        cache.flush()
+        let paths = try XCTUnwrap(FileManager.default.enumerator(at: cache.thumbsRoot, includingPropertiesForKeys: nil))
+        let url = try XCTUnwrap(paths.compactMap { $0 as? URL }.first { $0.pathExtension == "jpg" })
+        let file = try FileHandle(forWritingTo: url)
+        try file.truncate(atOffset: 512 * 1024 * 1024)
+        try file.close()
+        XCTAssertNil(cache.image(for: key))
+        XCTAssertFalse(cache.contains(key))
+        cache.store(picture)
+        cache.flush()
+        XCTAssertNotNil(cache.image(for: key))
     }
 
     func testSubtreeRowsMatchWhatIsClearedAndPreserveSiblings() throws {

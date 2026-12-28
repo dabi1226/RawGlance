@@ -50,6 +50,28 @@ final class FileIntegrityTests: XCTestCase {
         XCTAssertFalse(clipboard.pending.move)
     }
 
+    func testCheckingPasteAvailabilityDoesNotFetchPromisedFileURLs() throws {
+        final class Provider: NSObject, NSPasteboardItemDataProvider {
+            var reads = 0
+            func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem,
+                            provideDataForType type: NSPasteboard.PasteboardType) {
+                reads += 1
+                item.setString("file:///example.jpg", forType: type)
+            }
+        }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let clipboard = FileClipboard(pasteboard: board)
+        let provider = Provider()
+        let item = NSPasteboardItem()
+        XCTAssertTrue(item.setDataProvider(provider, forTypes: [.fileURL]))
+        XCTAssertTrue(board.writeObjects([item]))
+        for _ in 0..<10 { XCTAssertFalse(clipboard.isEmpty) }
+        XCTAssertEqual(provider.reads, 0)
+        XCTAssertEqual(clipboard.pending.urls.first?.path, "/example.jpg")
+        XCTAssertEqual(provider.reads, 1)
+    }
+
     func testReplacedSelectionCannotBeDeletedMovedCopiedOrRenamed() throws {
         let source = try file("A.jpg")
         let selected = try selection(source)
@@ -921,6 +943,42 @@ final class FileHistoryIntegrationTests: WallTestCase {
     }
 
     @MainActor
+    func testInvalidDragDestinationsAndModifierChangesReuseOnlyTheCurrentPayload() throws {
+        try withBrowser { browser, _ in
+            let info = TestDrag()
+            defer { info.draggingPasteboard.releaseGlobally() }
+            info.draggingDestinationWindow = browser.window
+            var reads = 0
+            let receiver = MediaDropReceiver { board in
+                reads += 1
+                return MediaDrag.read(board)
+            }
+            let folder = try XCTUnwrap(browser.session.items.first(where: \.isDirectory))
+            let urls = (0..<2000).map { library.appendingPathComponent("\($0).jpg", isDirectory: false) }
+            XCTAssertTrue(MediaDrag.write(urls, to: info.draggingPasteboard))
+            for i in 0..<120 {
+                info.draggingSourceOperationMask = i.isMultiple(of: 3) ? .move : .copy
+                XCTAssertEqual(receiver.validate(info, browser: browser, over: folder), info.draggingSourceOperationMask)
+                XCTAssertEqual(receiver.validate(info, browser: browser, over: nil), [])
+                XCTAssertEqual(receiver.validate(info, browser: browser, over: browser.session.current), [])
+            }
+            XCTAssertEqual(reads, 1)
+            XCTAssertFalse(receiver.accept(info, browser: browser, over: folder))
+            XCTAssertEqual(receiver.validate(info, browser: browser, over: nil), [])
+            XCTAssertEqual(reads, 2)
+            info.draggingSequenceNumber += 1
+            XCTAssertEqual(receiver.validate(info, browser: browser, over: folder), .copy)
+            XCTAssertEqual(reads, 3)
+            info.draggingPasteboard.clearContents()
+            info.draggingPasteboard.setString("text", forType: .string)
+            XCTAssertEqual(receiver.validate(info, browser: browser, over: folder), [])
+            XCTAssertEqual(receiver.validate(info, browser: browser, over: nil), [])
+            XCTAssertEqual(reads, 4)
+            XCTAssertFalse(receiver.accept(info, browser: browser, over: folder))
+        }
+    }
+
+    @MainActor
     func testDropRequiresTheLastAdvertisedDestinationSourceOperationAndIdleWindow() throws {
         try withBrowser { browser, _ in
             let info = TestDrag()
@@ -1033,6 +1091,93 @@ final class FileHistoryIntegrationTests: WallTestCase {
     }
 
     @MainActor
+    func testFolderMenuPastesIntoClickedFolderWithMoveCutAndUndo() throws {
+        try withBrowser { browser, clipboard in
+            let session = browser.session
+            let folder = try XCTUnwrap(session.items.first(where: \.isDirectory))
+            let photo = try XCTUnwrap(session.currentURL)
+            let original = try Data(contentsOf: photo)
+            let placed = folder.url.appendingPathComponent(photo.lastPathComponent)
+            session.select(folder.url)
+            func menu() -> NSMenu {
+                MediaContextMenu.make(browser: browser, clickedItem: session.current)
+            }
+            XCTAssertNil(menu().item(withTitle: L("粘贴项目")))
+            for (mode, cut, move) in [(ViewMode.grid, false, false), (.list, false, true), (.grid, true, false)] {
+                let sender = NSMenuItem()
+                sender.representedObject = mode.rawValue
+                browser.setViewMode(sender)
+                let item = try XCTUnwrap(session.items.first { $0.url == photo })
+                XCTAssertTrue(cut ? clipboard.cut(items: [item]) : clipboard.copy(items: [item]))
+                session.select(folder.url)
+                let popup = menu()
+                popup.update()
+                let visible = popup.items.filter { !$0.isSeparatorItem && !$0.isAlternate }
+                XCTAssertEqual(visible.map(\.title), ["打开文件夹", "粘贴项目", "移到废纸篓", "显示简介",
+                                                    "重新命名…", "快速查看", "拷贝", "剪切", "拷贝文件路径", "在访达中显示"])
+                XCTAssertNotNil(popup.item(withTitle: "移到废纸篓")?.image)
+                XCTAssertTrue(popup.item(withTitle: "打开方式")?.hasSubmenu == true)
+                XCTAssertTrue(popup.item(withTitle: "立即删除…")?.isAlternate == true)
+                let index = try XCTUnwrap(popup.items.firstIndex { $0.title == (move ? "移动粘贴项目" : "粘贴项目") })
+                XCTAssertTrue(popup.items[index].isEnabled)
+                XCTAssertEqual(popup.items[index].isAlternate, move)
+                popup.performActionForItem(at: index)
+                XCTAssertTrue(spin { !self.operations.hasPendingWrites && !browser.scanning })
+                XCTAssertEqual(session.directory, self.library)
+                XCTAssertEqual(try Data(contentsOf: placed), original)
+                XCTAssertEqual(self.fm.fileExists(atPath: photo.path), !move && !cut)
+                XCTAssertEqual(clipboard.isEmpty, move || cut)
+                XCTAssertTrue(browser.hasFileFocus, "通过视图切换菜单后应能撤销刚刚的粘贴")
+                browser.undoFileOperation()
+                XCTAssertTrue(spin { !self.operations.hasPendingWrites && !browser.scanning })
+                XCTAssertEqual(try Data(contentsOf: photo), original)
+                XCTAssertFalse(self.fm.fileExists(atPath: placed.path))
+            }
+        }
+    }
+
+    @MainActor
+    func testContextPasteRejectsAmbiguousOrStaleTargetsAndKeepsBackgroundScope() throws {
+        try withBrowser { browser, clipboard in
+            let source = self.root.appendingPathComponent("external.txt")
+            try Data("test".utf8).write(to: source)
+            XCTAssertTrue(clipboard.copy([source]))
+            let session = browser.session
+            let folder = try XCTUnwrap(session.items.first(where: \.isDirectory))
+            let placed = folder.url.appendingPathComponent(source.lastPathComponent)
+            let inParent = self.library.appendingPathComponent(source.lastPathComponent)
+            func pasteCommand(_ target: MediaItem?) -> NSMenuItem? {
+                MediaContextMenu.make(browser: browser, clickedItem: target).item(withTitle: L("粘贴项目"))
+            }
+            XCTAssertNil(pasteCommand(session.current))
+            session.select(folder.url)
+            let stale = try XCTUnwrap(pasteCommand(folder))
+            session.select(index: try XCTUnwrap(session.items.firstIndex(where: \.isPhoto)), toggling: true)
+            XCTAssertNil(pasteCommand(folder))
+            XCTAssertFalse(browser.validateMenuItem(stale))
+            browser.pasteItems(stale)
+            session.select(folder.url)
+            XCTAssertTrue(clipboard.copy([source]))
+            XCTAssertFalse(browser.validateMenuItem(stale))
+            browser.pasteItems(stale)
+            XCTAssertFalse(self.operations.hasPendingWrites)
+            XCTAssertFalse(self.fm.fileExists(atPath: inParent.path))
+            let original = try XCTUnwrap(pasteCommand(folder))
+            try self.fm.moveItem(at: folder.url, to: self.root.appendingPathComponent("before"))
+            try self.fm.createDirectory(at: folder.url, withIntermediateDirectories: false)
+            browser.pasteItems(original)
+            XCTAssertTrue(spin { !self.operations.hasPendingWrites && !browser.scanning })
+            XCTAssertFalse(self.fm.fileExists(atPath: placed.path))
+            XCTAssertFalse(self.fm.fileExists(atPath: inParent.path))
+            XCTAssertTrue(self.fm.fileExists(atPath: source.path))
+            browser.pasteItems(try XCTUnwrap(pasteCommand(nil)))
+            XCTAssertTrue(spin { !self.operations.hasPendingWrites && !browser.scanning })
+            XCTAssertEqual(try Data(contentsOf: inParent), Data("test".utf8))
+            XCTAssertFalse(self.fm.fileExists(atPath: placed.path))
+        }
+    }
+
+    @MainActor
     func testCutCopyAndMovePasteKeysUndoInDestination() throws {
         let target = root.appendingPathComponent("Target", isDirectory: true)
         try fm.createDirectory(at: target, withIntermediateDirectories: false)
@@ -1065,6 +1210,128 @@ final class FileHistoryIntegrationTests: WallTestCase {
                 XCTAssertNil(browser.session.index(of: placed.standardizedFileURL))
                 XCTAssertTrue(fm.fileExists(atPath: sentinel.path))
             }
+        }
+    }
+}
+
+extension FileHistoryIntegrationTests {
+    @MainActor
+    private func unavailableSheet(_ browser: BrowserController) throws -> (NSWindow, NSButton, String) {
+        let window = try XCTUnwrap(browser.window)
+        XCTAssertTrue(spin(seconds: 3) { window.attachedSheet?.defaultButtonCell != nil })
+        let sheet = try XCTUnwrap(window.attachedSheet)
+        func views(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap { views($0) } }
+        let controls = views(try XCTUnwrap(sheet.contentView))
+        let text = controls.compactMap { ($0 as? NSTextField)?.stringValue }.joined(separator: "\n")
+        let remove = try XCTUnwrap(controls.compactMap { $0 as? NSButton }.first { $0.hasDestructiveAction })
+        XCTAssertEqual(sheet.defaultButtonCell?.title, L("取消"))
+        XCTAssertTrue(remove.keyEquivalent.isEmpty)
+        XCTAssertEqual(remove.title, L("永久删除"))
+        XCTAssertTrue(text.contains(L("此位置没有可用的废纸篓。删除后无法恢复。")))
+        return (sheet, remove, text)
+    }
+
+    @MainActor
+    func testMissingTrashRequiresExplicitApprovalEvenAfterReturnOrEscape() throws {
+        operations = FileOperations(trashLookup: { _ in nil })
+        try withBrowser { b, _ in
+            let photo = try XCTUnwrap(b.session.currentURL)
+            let bytes = try Data(contentsOf: photo)
+            for (code, key) in [(UInt16(36), "\r"), (UInt16(76), "\u{3}"), (UInt16(53), "\u{1b}")] {
+                try press("\u{8}", code: 51, in: b)
+                let (sheet, _, text) = try unavailableSheet(b)
+                XCTAssertTrue(text.contains(photo.lastPathComponent))
+                let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
+                    modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: sheet.windowNumber,
+                    context: nil, characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: code))
+                NSApp.sendEvent(event)
+                XCTAssertTrue(spin(seconds: 2) { b.window?.attachedSheet == nil && !operations.hasPendingWrites && !b.scanning })
+                XCTAssertEqual(try Data(contentsOf: photo), bytes)
+            }
+            b.openSelection()
+            XCTAssertTrue(spin { b.singleControllerIsVisible && b.detailTransitionForTesting == nil })
+            b.moveToTrash()
+            let (_, remove, text) = try unavailableSheet(b)
+            XCTAssertTrue(text.contains(photo.lastPathComponent))
+            remove.performClick(nil)
+            XCTAssertTrue(spin { !operations.hasPendingWrites && !fm.fileExists(atPath: photo.path) })
+            XCTAssertTrue(fm.fileExists(atPath: library.appendingPathComponent("Photo2.JPEG").path))
+        }
+    }
+
+    @MainActor
+    func testMixedTrashConfirmsOnlyUnavailableItemsAndKeepsSuccessfulUndo() throws {
+        let trash = fakeTrash
+        operations = FileOperations(trashLookup: { url in
+            switch url.lastPathComponent {
+            case "Photo1.jpg": return trash
+            case "Photo2.JPEG": throw POSIXError(.EACCES)
+            default: return nil
+            }
+        })
+        try withBrowser { b, _ in
+            let names = ["Photo1.jpg", "Photo2.JPEG", "Photo3.jpg", "folder.jpg"]
+            let urls = names.map { library.appendingPathComponent($0, isDirectory: $0 == "folder.jpg") }
+            let indices = try urls.map { try XCTUnwrap(b.session.index(of: $0)) }
+            b.session.setSelection(IndexSet(indices))
+            b.moveToTrash()
+            let (_, remove, text) = try unavailableSheet(b)
+            XCTAssertTrue(text.contains(L("这 %@ 项", "2")))
+            XCTAssertTrue(text.contains(L("所选文件夹中的所有内容都会一并删除，包括子文件夹和隐藏文件。")))
+            XCTAssertTrue(text.contains(names[2]) && text.contains(names[3]))
+            XCTAssertFalse(text.contains(names[0]) || text.contains(names[1]))
+            XCTAssertTrue(text.contains(L("另有 %@ 项操作失败，不会永久删除。", "1")))
+            XCTAssertTrue(fm.fileExists(atPath: trash.appendingPathComponent(names[0]).path))
+            XCTAssertTrue(urls.dropFirst().allSatisfy { fm.fileExists(atPath: $0.path) })
+            remove.performClick(nil)
+            XCTAssertTrue(spin { !operations.hasPendingWrites && !b.scanning && b.window?.attachedSheet == nil &&
+                !self.fm.fileExists(atPath: urls[2].path) })
+            XCTAssertFalse(fm.fileExists(atPath: urls[3].path))
+            XCTAssertTrue(fm.fileExists(atPath: urls[1].path))
+            XCTAssertTrue(fm.fileExists(atPath: trash.appendingPathComponent(names[0]).path))
+            b.putBackLastTrash()
+            XCTAssertTrue(spin { !operations.hasPendingWrites && self.fm.fileExists(atPath: urls[0].path) })
+        }
+    }
+
+    @MainActor
+    func testTrashErrorsCancellationAndSelectionChangeNeverOfferDeletion() throws {
+        let items = try MediaEnumerator.scan(library)
+        for code in [POSIXErrorCode.EACCES, .ENOTCONN, .EIO, .EROFS] {
+            let ops = FileOperations(trashLookup: { _ in throw POSIXError(code) })
+            var outcome: FileOperations.Outcome?
+            ops.run(.trash, urls: items.map(\.url), expectedItems: items, progress: { _ in }, completion: { outcome = $0 })
+            XCTAssertTrue(spin { outcome != nil })
+            XCTAssertEqual(outcome?.failed.count, items.count)
+            XCTAssertTrue(try XCTUnwrap(outcome).withoutTrash.isEmpty)
+        }
+        operations = FileOperations(trashLookup: { _ in nil })
+        try withBrowser { b, _ in
+            let original = try XCTUnwrap(b.session.currentURL)
+            b.moveToTrash()
+            operations.cancel()
+            XCTAssertTrue(spin { !operations.hasPendingWrites && !b.scanning })
+            XCTAssertNil(b.window?.attachedSheet)
+            b.moveToTrash()
+            b.session.select(index: try XCTUnwrap(b.session.items.firstIndex { $0.name == "Photo3.jpg" }))
+            XCTAssertTrue(spin { !operations.hasPendingWrites && !b.scanning })
+            XCTAssertNil(b.window?.attachedSheet)
+            XCTAssertTrue(fm.fileExists(atPath: original.path))
+        }
+    }
+
+    @MainActor
+    func testTrashApprovalCannotDeleteAReplacementAtTheSamePath() throws {
+        operations = FileOperations(trashLookup: { _ in nil })
+        try withBrowser { b, _ in
+            let photo = try XCTUnwrap(b.session.currentURL)
+            b.moveToTrash()
+            let (_, remove, _) = try unavailableSheet(b)
+            let replacement = Data("替换的文件".utf8)
+            try replacement.write(to: photo, options: .atomic)
+            remove.performClick(nil)
+            XCTAssertTrue(spin { b.window?.attachedSheet == nil && !operations.hasPendingWrites && !b.scanning })
+            XCTAssertEqual(try Data(contentsOf: photo), replacement)
         }
     }
 }
