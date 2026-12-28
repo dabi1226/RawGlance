@@ -700,10 +700,14 @@ final class FileOperations {
             info.st_dev == other.info.st_dev && info.st_ino == other.info.st_ino && type == other.type
         }
 
+        func sameCreation(as other: Stamp) -> Bool {
+            sameObject(as: other) && info.st_ino != 0 &&
+                info.st_birthtimespec.tv_sec == other.info.st_birthtimespec.tv_sec &&
+                info.st_birthtimespec.tv_nsec == other.info.st_birthtimespec.tv_nsec
+        }
+
         func matchesHistory(_ other: Stamp, parent: Bool = false) -> Bool {
-            guard sameObject(as: other), info.st_ino != 0,
-                  info.st_birthtimespec.tv_sec == other.info.st_birthtimespec.tv_sec,
-                  info.st_birthtimespec.tv_nsec == other.info.st_birthtimespec.tv_nsec else { return false }
+            guard sameCreation(as: other) else { return false }
             return parent || (info.st_size == other.info.st_size &&
                 info.st_mtimespec.tv_sec == other.info.st_mtimespec.tv_sec &&
                 info.st_mtimespec.tv_nsec == other.info.st_mtimespec.tv_nsec)
@@ -735,12 +739,43 @@ final class FileOperations {
         }
     }
 
+    /// SMB 可能允许独占创建，却无法排他改名。写入前按打开的目录判断，
+    /// 避免传完整个文件才发现无法提交，或改用可能覆盖他人文件的普通改名。
+    enum CopyPublication {
+        case staged, exclusiveCreate
+
+        private struct VolumeFeatures {
+            var length: UInt32 = 0
+            var fields = vol_capabilities_attr_t()
+        }
+
+        static func forDirectory(_ fd: Int32) -> Self {
+            var fs = statfs()
+            guard fstatfs(fd, &fs) == 0,
+                  withUnsafeBytes(of: fs.f_fstypename, { $0.starts(with: "smbfs\0".utf8) })
+            else { return .staged }
+
+            var request = attrlist()
+            request.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+            request.volattr = ATTR_VOL_INFO | UInt32(ATTR_VOL_CAPABILITIES)
+            var features = VolumeFeatures()
+            let size = MemoryLayout<VolumeFeatures>.size
+            guard fgetattrlist(fd, &request, &features, size, 0) == 0,
+                  features.length == size else { return .staged }
+            // VOL_CAPABILITIES_INTERFACES 是第二组。部分 SMB 挂载没有设置 valid 位。
+            let bit = UInt32(VOL_CAP_INT_RENAME_EXCL)
+            let supported = features.fields.valid.1 & features.fields.capabilities.1 & bit
+            return supported == 0 ? .exclusiveCreate : .staged
+        }
+    }
+
     /// 持有真实目录，不沿着操作途中被替换的路径继续写入或删除。
     fileprivate final class Directory {
         let url: URL
         let handle: FileHandle
         let stamp: Stamp
         var fd: Int32 { handle.fileDescriptor }
+        lazy var copyPublication = CopyPublication.forDirectory(fd)
 
         init(_ url: URL, in parent: Directory? = nil, searchOnly: Bool = false) throws {
             let flags = (searchOnly ? O_SEARCH : O_RDONLY) | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
@@ -901,13 +936,15 @@ final class FileOperations {
     }
 
     /// 跨卷移动先完整复制并核对整批，再逐项核对并删除。取消或失败后已经移动的内容留在目标。
-    static func copyTree(_ source: URL, to target: URL, removeSource: Bool,
+    static func copyTree(_ source: URL, to target: URL, removeSource: Bool, publication: CopyPublication? = nil,
                          cancelled: () -> Bool = { false }, onSourceRemoval: () -> Void = {},
                          progress: (String, Int64, Int64) -> Void) throws {
         let root = try Stamp(source)
         let directory = target.deletingLastPathComponent()
         try validateDestination(directory, for: source, stamp: root)
-        _ = try copyTree(source, to: target, original: root, destination: Directory(directory),
+        let destination = try Directory(directory)
+        if let publication { destination.copyPublication = publication }
+        _ = try copyTree(source, to: target, original: root, destination: destination,
                          removeSource: removeSource, cancelled: cancelled, onSourceRemoval: onSourceRemoval,
                          progress: progress)
     }
@@ -1003,7 +1040,7 @@ final class FileOperations {
             guard original.type == mode_t(S_IFREG) else { throw failure(L("无法拷贝特殊文件")) }
             progress(source.lastPathComponent, 0, original.info.st_size)
             let copy = try copyFile(source, to: target, in: destination, original: original,
-                                    verifyContents: moving, cancelled: cancelled) { done in
+                                    moving: moving, cancelled: cancelled) { done in
                 progress(source.lastPathComponent, done, original.info.st_size)
             }
             copies.append(CopiedItem(source: source, original: original, destination: target, copy: copy))
@@ -1016,6 +1053,27 @@ final class FileOperations {
         // 时间戳写不进去仍允许复制，绝不在关闭句柄后按路径修改可能已被替换的目标。
         let times = [original.info.st_atimespec, original.info.st_mtimespec]
         _ = times.withUnsafeBufferPointer { futimens(fd, $0.baseAddress) }
+    }
+
+    /// SMB 关闭写句柄时可能把修改时间改回写入时间，即使之前已经同步过。
+    /// 用固定目录重新打开只读句柄，核对身份和长度后才设置时间，不再写入内容。
+    private static func finishSMBCopy(_ target: URL, in destination: Directory,
+                                      written: Stamp, original: Stamp) throws -> Stamp {
+        let fd = Darwin.openat(destination.fd, target.lastPathComponent,
+                               O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
+            let code = errno
+            // 只允许投递的目录可能不准重新打开。保留原来的尽力恢复时间策略。
+            guard code == EACCES || code == EPERM else { throw posixError(code, at: target) }
+            return written
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        let current = try Stamp(handle, at: target)
+        guard written.sameCreation(as: current), written.info.st_size == current.info.st_size
+        else { throw failure(L("目标文件校验失败")) }
+        restoreTimestamp(original, on: fd)
+        return try Stamp(handle, at: target)
     }
 
     private static let transferChunkSize = 4 * 1024 * 1024
@@ -1045,9 +1103,10 @@ final class FileOperations {
         guard hash.finalize() == digest else { throw failure(L("目标文件校验失败")) }
     }
 
-    /// 在同一目录隐藏写入。目标名称只在完整写入、同步、关闭并核实源版本后才对外可见。
+    /// 移动必须先隐藏写入并回读校验。普通拷贝遇到不提供排他改名的 SMB
+    /// 才直接独占创建最终名称，写入期间其他客户端可能看到尚未完成的副本。
     private static func copyFile(_ source: URL, to target: URL, in destination: Directory, original: Stamp,
-                                 verifyContents: Bool, cancelled: () -> Bool, progress: (Int64) -> Void) throws -> Stamp {
+                                 moving: Bool, cancelled: () -> Bool, progress: (Int64) -> Void) throws -> Stamp {
         try checkpoint(cancelled)
         // 初次核对之后源路径仍可能被替换成命名管道，不能卡住写入队列和退出流程。
         let sourceFD = Darwin.open(source.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
@@ -1055,15 +1114,23 @@ final class FileOperations {
         let input = FileHandle(fileDescriptor: sourceFD, closeOnDealloc: true)
         defer { try? input.close() }
         guard original.sameObject(as: try Stamp(input, at: source)) else { throw failure(L("源文件已经变化")) }
-        let stage = destination.url.appendingPathComponent(".rawglance-\(UUID()).part", isDirectory: false)
+        let direct = !moving && destination.copyPublication == .exclusiveCreate
+        let stage = direct ? target :
+            destination.url.appendingPathComponent(".rawglance-\(UUID()).part", isDirectory: false)
+        try checkpoint(cancelled)
         let flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC
         let descriptor = Darwin.openat(destination.fd, stage.lastPathComponent, flags, original.info.st_mode & 0o777)
-        guard descriptor >= 0 else { throw posixError(errno, at: target) }
+        guard descriptor >= 0 else {
+            let code = errno
+            if direct && code == EEXIST { throw failure(L("「%@」已存在，未覆盖原文件", target.lastPathComponent)) }
+            throw posixError(code, at: target)
+        }
         let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         let created = try Stamp(output, at: stage)
+        var closedVersion: Stamp?
         do {
             var written: Int64 = 0
-            var hash = verifyContents ? SHA256() : nil
+            var hash = moving ? SHA256() : nil
             while true {
                 try checkpoint(cancelled)
                 guard let chunk = try input.read(upToCount: transferChunkSize), !chunk.isEmpty else { break }
@@ -1084,24 +1151,36 @@ final class FileOperations {
                 throw posixError(errno, at: target)
             }
             try checkpoint(cancelled)
-            restoreTimestamp(original, on: descriptor)
+            if !direct { restoreTimestamp(original, on: descriptor) }
             try output.synchronize()
-            let completed = try Stamp(output, at: stage)
+            var completed = try Stamp(output, at: stage)
+            closedVersion = completed
             try output.close()
-            try checkpoint(cancelled)
             guard completed.info.st_size == written else { throw failure(L("目标文件校验失败")) }
+            if direct {
+                completed = try finishSMBCopy(target, in: destination, written: completed, original: original)
+                closedVersion = completed
+            }
+            try checkpoint(cancelled)
             if let hash {
                 try verifyStage(stage, in: destination, completed: completed,
                                 digest: hash.finalize(), cancelled: cancelled)
             }
             try original.check(source)
-            try renameExclusive(stage, in: destination, original: completed, to: target, in: destination)
+            if !direct {
+                try renameExclusive(stage, in: destination, original: completed, to: target, in: destination)
+            }
             let final = try Stamp(target, in: destination)
-            guard created.sameObject(as: final), final.info.st_size == written else { throw failure(L("目标文件校验失败")) }
+            guard created.sameObject(as: final), final.info.st_size == written,
+                  !direct || completed.matchesHistory(final) else { throw failure(L("目标文件校验失败")) }
             return final
         } catch {
+            // 最终名称在写入时可见。清理前按原句柄的最后版本重新核对，
+            // 若路径已被替换，或断网后无法确认身份，绝不按名字删除。
+            let lastVersion = closedVersion ?? (try? Stamp(output, at: stage))
             try? output.close()
-            if let remaining = try? Stamp(stage, in: destination), created.sameObject(as: remaining) {
+            if let remaining = try? Stamp(stage, in: destination), created.sameObject(as: remaining),
+               !direct || lastVersion?.matchesHistory(remaining) == true {
                 _ = unlinkat(destination.fd, stage.lastPathComponent, 0)
             }
             throw error

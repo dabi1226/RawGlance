@@ -188,6 +188,128 @@ final class FileIntegrityTests: XCTestCase {
         XCTAssertEqual(try manager.contentsOfDirectory(atPath: target.path), ["A.jpg"])
     }
 
+    func testExclusiveCopyRejectsLateNamesAndDanglingLinks() throws {
+        let source = try file("风景.ARW")
+        let dest = target.appendingPathComponent(source.lastPathComponent)
+        for link in [false, true] {
+            var claimed = false
+            XCTAssertThrowsError(try FileOperations.copyTree(source, to: dest, removeSource: false,
+                                                             publication: .exclusiveCreate) { _, bytes, _ in
+                guard bytes == 0, !claimed else { return }
+                do {
+                    if link {
+                        try self.manager.createSymbolicLink(atPath: dest.path, withDestinationPath: "missing")
+                    } else {
+                        try Data("先到的文件".utf8).write(to: dest, options: .withoutOverwriting)
+                    }
+                    claimed = true
+                } catch { XCTFail(error.localizedDescription) }
+            })
+            XCTAssertTrue(claimed)
+            if link {
+                XCTAssertEqual(try manager.destinationOfSymbolicLink(atPath: dest.path), "missing")
+                XCTAssertFalse(manager.fileExists(atPath: target.appendingPathComponent("missing").path))
+            } else {
+                XCTAssertEqual(try Data(contentsOf: dest), Data("先到的文件".utf8))
+            }
+            try manager.removeItem(at: dest)
+        }
+        XCTAssertEqual(try Data(contentsOf: source), Data("source".utf8))
+    }
+
+    func testExclusiveCopyCancellationRemovesOwnPartialButNeverAReplacement() throws {
+        let source = try file("a.dng")
+        let bytes = Data(repeating: 0x25, count: 4 * 1024 * 1024 + 29)
+        try bytes.write(to: source)
+        let dest = target.appendingPathComponent(source.lastPathComponent)
+        let replacement = Data("keep".utf8)
+        for replace in [false, true] {
+            var stop = false
+            XCTAssertThrowsError(try FileOperations.copyTree(source, to: dest, removeSource: false,
+                publication: .exclusiveCreate, cancelled: { stop }) { _, done, total in
+                guard done > 0 else { return }
+                XCTAssertLessThan(done, total)
+                XCTAssertTrue(self.manager.fileExists(atPath: dest.path))
+                if replace {
+                    do { try replacement.write(to: dest, options: .atomic) }
+                    catch { XCTFail(error.localizedDescription) }
+                }
+                stop = true
+            }) { XCTAssertTrue($0 is CancellationError) }
+            XCTAssertTrue(stop)
+            XCTAssertEqual(try Data(contentsOf: source), bytes)
+            if replace {
+                XCTAssertEqual(try Data(contentsOf: dest), replacement)
+            } else {
+                XCTAssertEqual(try manager.contentsOfDirectory(atPath: target.path), [])
+            }
+        }
+    }
+
+    func testExclusiveCopyChecksBothNamesBeforeReportingSuccess() throws {
+        let source = try file("a.dng")
+        let dest = target.appendingPathComponent(source.lastPathComponent)
+        let replacement = Data("other!".utf8) // Same byte count as the original.
+        for changeSource in [true, false] {
+            try Data("source".utf8).write(to: source)
+            XCTAssertThrowsError(try FileOperations.copyTree(source, to: dest, removeSource: false,
+                                                             publication: .exclusiveCreate) { _, done, _ in
+                guard done > 0 else { return }
+                do { try replacement.write(to: changeSource ? source : dest, options: .atomic) }
+                catch { XCTFail(error.localizedDescription) }
+            })
+            XCTAssertEqual(try Data(contentsOf: source), changeSource ? replacement : Data("source".utf8))
+            if changeSource {
+                XCTAssertEqual(try manager.contentsOfDirectory(atPath: target.path), [])
+            } else {
+                XCTAssertEqual(try Data(contentsOf: dest), replacement)
+            }
+        }
+    }
+
+    func testExclusiveCopyPreservesDatesWithoutRestampingAnotherFile() throws {
+        let originalDate = Date(timeIntervalSince1970: 1_780_000_000.25)
+        let otherDate = originalDate.addingTimeInterval(3600)
+        let source = try file("lake.dng")
+        try manager.setAttributes([.modificationDate: originalDate], ofItemAtPath: source.path)
+        func modified(_ file: URL) throws -> Date {
+            try XCTUnwrap(manager.attributesOfItem(atPath: file.path)[.modificationDate] as? Date)
+        }
+        let normal = target.appendingPathComponent("normal.dng")
+        try FileOperations.copyTree(source, to: normal, removeSource: false,
+                                    publication: .exclusiveCreate) { _, _, _ in }
+        XCTAssertEqual(try Data(contentsOf: normal), Data("source".utf8))
+        XCTAssertEqual(try modified(normal), originalDate)
+
+        let changed = target.appendingPathComponent("changed.dng")
+        XCTAssertThrowsError(try FileOperations.copyTree(source, to: changed, removeSource: false,
+                                                         publication: .exclusiveCreate) { _, done, _ in
+            guard done > 0 else { return }
+            do {
+                try Data("other!".utf8).write(to: changed, options: .atomic)
+                try self.manager.setAttributes([.modificationDate: otherDate], ofItemAtPath: changed.path)
+            } catch { XCTFail(error.localizedDescription) }
+        })
+        XCTAssertEqual(try modified(changed), otherDate)
+        XCTAssertEqual(try modified(source), originalDate)
+    }
+
+    func testMoveNeverUsesTheVisibleExclusiveCopyPath() throws {
+        let source = try file("a.dng")
+        let dest = target.appendingPathComponent(source.lastPathComponent)
+        var checked = false
+        try FileOperations.copyTree(source, to: dest, removeSource: true,
+                                    publication: .exclusiveCreate) { _, done, _ in
+            if done > 0 {
+                checked = true
+                XCTAssertFalse(self.manager.fileExists(atPath: dest.path))
+            }
+        }
+        XCTAssertTrue(checked)
+        XCTAssertFalse(manager.fileExists(atPath: source.path))
+        XCTAssertEqual(try Data(contentsOf: dest), Data("source".utf8))
+    }
+
     func testSuccessfulCopyThenRemovalPublishesCompleteFile() throws {
         let source = try file("A.jpg")
         let final = target.appendingPathComponent("A.jpg")

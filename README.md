@@ -2,11 +2,11 @@
 
 **在 Mac 上直接浏览 NAS 和移动硬盘里的照片与 RAW。** 打开原来的文件夹就能选片，无需先导入图库，也不用把整批照片拷到 Mac 上。
 
-[**下载 RawGlance 1.3.0**](https://github.com/dabi1226/RawGlance/releases/download/v1.3.0/RawGlance-v1.3.0-macOS.zip) · [更新说明](https://github.com/dabi1226/RawGlance/releases/tag/v1.3.0) · [1.3.0 使用指南](https://github.com/dabi1226/RawGlance/blob/v1.3.0/docs/guide.md)
+[**下载 RawGlance 1.3.1**](https://github.com/dabi1226/RawGlance/releases/download/v1.3.1/RawGlance-v1.3.1-macOS.zip) · [更新说明](https://github.com/dabi1226/RawGlance/releases/tag/v1.3.1) · [1.3.1 使用指南](https://github.com/dabi1226/RawGlance/blob/v1.3.1/docs/guide.md)
 
 适用于搭载 Apple 芯片的 Mac，需 macOS 15 或更高版本。
 
-**1.3.0 改进了大型文件夹和 NAS 浏览。** 照片还没加载完，就可以继续翻页、搜索和切换目录。从照片墙切到列表，已经缓存的缩略图可以直接复用。[一分钟上手](docs/trackpad-check.md)
+**1.3.1 修复了向部分 NAS 共享拷贝照片时提示「此位置不支持安全改名」的问题。** 已有文件不会被覆盖。在这些共享上，请等拷贝完成后再使用副本。[文件管理说明](docs/guide.md#文件管理) · [一分钟上手](docs/trackpad-check.md)
 
 [主分支使用指南](docs/guide.md) · [常见问题](docs/guide.md#常见问题) · [支持范围](docs/guide.md#容量与预览上限) · [性能实测](docs/performance.md)
 
@@ -46,7 +46,7 @@ RawGlance 优先加载眼前这一屏。你往下翻，加载顺序就跟着变�
 
 ## 第一次使用
 
-1. [下载安装包](https://github.com/dabi1226/RawGlance/releases/download/v1.3.0/RawGlance-v1.3.0-macOS.zip)，解压后把 `RawGlance.app` 拖到「应用程序」。升级前请先完成文件操作并退出旧版。当前版本使用临时签名，未经 Apple 公证。若系统拦截，请先核对来源并参阅 [Apple 的说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。
+1. [下载安装包](https://github.com/dabi1226/RawGlance/releases/download/v1.3.1/RawGlance-v1.3.1-macOS.zip)，解压后把 `RawGlance.app` 拖到「应用程序」。升级前请先完成文件操作并退出旧版。当前版本使用临时签名，未经 Apple 公证。若系统拦截，请先核对来源并参阅 [Apple 的说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。
 2. 照片放在 NAS 上时，先用访达连接共享。打开 RawGlance，选择存放照片的文件夹。也可以在访达右键指定照片，选择「打开方式 → RawGlance」直接看大图。
 3. RAW 和 JPG 混在一起时，按文件后缀勾选需要的格式。若相机或镜头筛选中有「待补读」，点击「补读」即可读取剩下的拍摄信息。
 
