@@ -270,6 +270,43 @@ final class FolderCollageTests: WallTestCase {
 
 /// 换目录之后，墙上的文件夹格子不能还留着上一个目录的拼贴。
 final class FolderCollageRefreshTests: WallTestCase {
+    func testNewerFolderDateWinsOverFreshFullListingAndEmptyCollage() throws {
+        let cache = DirectoryIndexCache(root: root.appendingPathComponent("Index"), persistsToDisk: false)
+        let items = try MediaEnumerator.scan(library)
+        let entry = DirectoryIndexCache.prepareEntry(items, for: library, volume: .local)
+        cache.store(entry)
+        XCTAssertEqual(cache.cachedFolderSample(for: library, directoryModified: entry.directoryModified)?.count, 8)
+        XCTAssertNil(cache.cachedFolderSample(for: library, directoryModified: entry.directoryModified + 0.0005))
+
+        let provider = FolderPreviewProvider(diskCache: ThumbnailCache(root: root.appendingPathComponent("Cache")))
+        let folder = library.appendingPathComponent("folder.jpg", isDirectory: true)
+        var empty = false
+        provider.request(folder: folder, quadrant: 256, folderModified: 1) { empty = $0 == nil }
+        XCTAssertTrue(spin { empty })
+        try writeJPEG(folder.appendingPathComponent("new.jpg"), width: 90, height: 50)
+        var hasPhoto = false
+        provider.request(folder: folder, quadrant: 256, folderModified: 2) { hasPhoto = $0?.imageCount == 1 }
+        XCTAssertTrue(spin(seconds: 2) { hasPhoto })
+        XCTAssertNil(provider.cachedPreview(folder: folder, quadrant: 256, folderModified: 3))
+        XCTAssertEqual(provider.scans, 2)
+    }
+
+    func testFolderInvalidationWhileScanningRejectsOldCallback() throws {
+        let first = expectation(description: "started")
+        let resume = DispatchSemaphore(value: 0)
+        let folder = library!
+        let provider = FolderPreviewProvider(scan: { _ in
+            first.fulfill()
+            _ = resume.wait(timeout: .now() + 3)
+            return []
+        })
+        provider.request(folder: folder, quadrant: 256, folderModified: 1) { _ in XCTFail("旧读取不能交付") }
+        wait(for: [first], timeout: 2)
+        provider.invalidate([folder])
+        resume.signal()
+        XCTAssertTrue(spin { provider.scans == 1 })
+        XCTAssertEqual(provider.pendingCountForTesting, 0)
+    }
 
     private func makeParent(_ name: String, folderNames: [String], color: NSColor) throws -> URL {
         let parent = root.appendingPathComponent(name, isDirectory: true)

@@ -125,6 +125,50 @@ final class GridScrollAnchorTests: XCTestCase {
         XCTAssertEqual(frame.minY - clip.bounds.minY, before.top, accuracy: 1)
     }
 
+    @MainActor
+    func testMultiSelectionZoomAndShiftFollowLastClickedFileAcrossEditsAndInsertions() throws {
+        let (browser, window) = try makeWall()
+        let grid = browser.gridController, session = browser.session
+        let collection = grid.collection
+        let scroll = try XCTUnwrap(collection.enclosingScrollView)
+        grid.setZoom(.nine)
+        settle(grid)
+        let latest = session.items[20].url, edited = session.items[45].url
+        _ = collection.onClick?(0, [])
+        _ = collection.onClick?(20, .command)
+        XCTAssertEqual(session.selection, [0, 20])
+        for insert in [false, true] {
+            if insert {
+                let first = edited.deletingLastPathComponent().appendingPathComponent("AAA.jpg")
+                try FileManager.default.copyItem(at: edited, to: first)
+            } else {
+                let writer = try FileHandle(forWritingTo: edited)
+                try writer.seekToEnd()
+                try writer.write(contentsOf: Data([1]))
+                try writer.close()
+            }
+            browser.reloadFolder()
+            XCTAssertTrue(wait { !session.isLoading })
+            let row = try XCTUnwrap(session.index(of: latest))
+            XCTAssertEqual(row, insert ? 21 : 20)
+            XCTAssertTrue(session.selection.contains(row))
+            grid.setZoom(.three)
+            for _ in 0..<14 {
+                let cell = try XCTUnwrap(collection.item(at: IndexPath(item: row, section: 0)) as? MediaGridItem)
+                let shown = cell.view.layer?.presentation()?.frame ?? cell.view.frame
+                let viewport = BrowserTransitionSource.viewport(of: scroll, in: collection)
+                XCTAssertTrue(viewport.insetBy(dx: -1, dy: -1).contains(shown))
+                XCTAssertEqual(cell.representedURL, latest)
+                XCTAssertLessThanOrEqual(cell.view.convert(cell.view.bounds, to: nil).maxY, window.contentLayoutRect.maxY + 1)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.018))
+            }
+            grid.setZoom(.nine)
+            settle(grid)
+        }
+        _ = collection.onClick?(24, .shift)
+        XCTAssertEqual(session.selection, IndexSet(integersIn: 21...24))
+    }
+
     func testZoomKeepsFileOrderAndAnHonestPartialLastRow() throws {
         let (browser, _) = try makeWall()
         let grid = browser.gridController

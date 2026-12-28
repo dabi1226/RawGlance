@@ -47,6 +47,18 @@ enum MediaIcon {
     }
 
     private static var iconCache: [String: NSImage] = [:]
+    private static var symbolCache: [String: NSImage] = [:]
+
+    /// The resting cell and its pinch preview must agree even when the
+    /// item has no thumbnail. These lookups never ask for an individual file.
+    static func gridIcon(for item: MediaItem) -> (image: NSImage?, tint: NSColor?) {
+        if let icon = documentIcon(for: item) { return (icon, nil) }
+        let name = symbolName(for: item)
+        if symbolCache[name] == nil {
+            symbolCache[name] = NSImage(systemSymbolName: name, accessibilityDescription: item.kind.localizedName)
+        }
+        return (symbolCache[name], item.isDirectory ? Theme.accent : Theme.secondaryText)
+    }
 
     /// Text a tile prints under its icon: the file's own extension, so a wall of documents still
     /// says what each one is. `nil` when the kind shows a picture of itself instead.

@@ -100,7 +100,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private static var shared: AppDelegate?
     private var pendingOpen: Task<Void, Never>?
-    private var initialURL: URL?
+    private var initialURLs: [URL] = []
+    private enum OpenLocation: Sendable {
+        case folder(URL)
+        case files([URL])
+        case unavailable(String)
+    }
     private var waitingToQuit = false
 
     /// 用户主动导航后，慢盘返回的旧启动请求不得改变当前选择。
@@ -131,34 +136,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = AppMenus.make(browser: browser)
         browser.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
-        SettingsWindowController.shared.showOnboardingIfNeeded(browser: browser)
-        if let url = initialURL {
-            initialURL = nil
-            openExternalURL(url)
-        } else if let path = CommandLine.arguments.dropFirst().first, !path.hasPrefix("-") {
-            browser.open(URL(fileURLWithPath: path, isDirectory: true))
+        let paths = CommandLine.arguments.dropFirst().prefix { !$0.hasPrefix("-") }
+        SettingsWindowController.shared.showOnboardingIfNeeded(browser: browser,
+            openingItems: !initialURLs.isEmpty || !paths.isEmpty)
+        if !initialURLs.isEmpty {
+            let urls = initialURLs
+            initialURLs = []
+            openExternalURLs(urls)
+        } else if !paths.isEmpty {
+            openExternalURLs(paths.map { URL(fileURLWithPath: $0, isDirectory: false) })
         } else {
             let saved = AppPreferences.lastOpenedDirectoryPath
-            resolveFolder {
+            resolveLocation {
                 if let saved, Self.isQuicklyReachableDirectory(saved) {
-                    return URL(fileURLWithPath: saved, isDirectory: true)
+                    return .folder(URL(fileURLWithPath: saved, isDirectory: true))
                 }
                 guard let home = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first,
                       Self.isQuicklyReachableDirectory(home.path) else { return nil }
-                return home
+                return .folder(home)
             }
         }
     }
 
     /// 即使挂载点仍在，探测 SMB 路径也可能长时间等待。
-    private func resolveFolder(_ resolve: @escaping @Sendable () -> URL?) {
-        Self.cancelPendingOpen()
+    private func resolveLocation(_ resolve: @escaping @Sendable () -> OpenLocation?) {
+        pendingOpen?.cancel()
         let previous = browser.session.directory
+        let selection = browser.session.selection
         pendingOpen = Task { @MainActor [weak self] in
             let result = await Task.detached(priority: .userInitiated, operation: resolve).value
-            guard !Task.isCancelled, let self, self.browser.session.directory == previous else { return }
+            guard !Task.isCancelled, let self else { return }
             self.pendingOpen = nil
-            if let result { self.browser.open(result) }
+            guard self.browser.session.directory == previous, self.browser.session.selection == selection else { return }
+            switch result {
+            case .folder(let folder): self.browser.open(folder)
+            case .files(let urls): self.browser.openExternalFiles(urls)
+            case .unavailable(let name): self.browser.reportStatusFromAuxiliaryWindow(L("无法打开：%@", name))
+            case nil: break
+            }
         }
     }
 
@@ -217,18 +232,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        guard let url = urls.first else { return }
+        guard !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return }
         // Finder 可在 applicationDidFinishLaunching 前发来首次打开事件。
-        guard browser != nil else { initialURL = url; return }
+        guard browser != nil else { initialURLs.append(contentsOf: urls); return }
         browser.showMainWindow()
-        openExternalURL(url)
+        openExternalURLs(urls)
     }
 
-    private func openExternalURL(_ url: URL) {
-        resolveFolder {
+    private func openExternalURLs(_ urls: [URL]) {
+        guard let url = urls.first else { return }
+        browser.session.cancelAddressCheck()
+        resolveLocation {
             var isDirectory: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else { return nil }
-            return isDirectory.boolValue ? url : url.deletingLastPathComponent()
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else {
+                return .unavailable(url.lastPathComponent)
+            }
+            if isDirectory.boolValue { return .folder(URL(fileURLWithPath: url.path, isDirectory: true)) }
+            return .files(urls.map(\.standardizedFileURL))
         }
     }
 }

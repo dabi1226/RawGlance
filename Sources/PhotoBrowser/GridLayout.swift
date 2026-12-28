@@ -84,13 +84,25 @@ final class GridLayout: NSCollectionViewLayout {
 
     override var collectionViewContentSize: CGSize { contentSize }
 
+    /// 框选松手时也要覆盖已回收的行，不为它们创建格子或布局属性。
+    func candidateIndices(in rect: CGRect) -> Range<Int> {
+        let region = rect.intersection(CGRect(origin: .zero, size: contentSize))
+        guard itemCount > 0, pitchY > 0, !region.isEmpty else { return 0..<0 }
+        let firstRow = max(0, Int(floor((region.minY - sectionInset.top) / pitchY)))
+        let lastRow = min((itemCount - 1) / columnCount, Int(floor((region.maxY - sectionInset.top) / pitchY)))
+        guard firstRow <= lastRow else { return 0..<0 }
+        return firstRow * columnCount..<min(itemCount, (lastRow + 1) * columnCount)
+    }
+
+    func photoAreaFrame(at index: Int) -> CGRect {
+        CGRect(x: left + CGFloat(index % columnCount) * pitchX,
+               y: sectionInset.top + CGFloat(index / columnCount) * pitchY,
+               width: photoArea, height: photoArea)
+    }
+
     override func layoutAttributesForElements(in rect: CGRect) -> [NSCollectionViewLayoutAttributes] {
-        guard itemCount > 0, pitchY > 0, !rect.isEmpty else { return [] }
-        let firstRow = max(0, Int(floor((rect.minY - sectionInset.top) / pitchY)))
-        let lastRow = min((itemCount - 1) / columnCount, Int(floor((rect.maxY - sectionInset.top) / pitchY)))
-        guard firstRow <= lastRow else { return [] }
         // Only construct attributes for intersecting rows, even with 100,000 files.
-        return (firstRow * columnCount..<min(itemCount, (lastRow + 1) * columnCount)).compactMap {
+        candidateIndices(in: rect).compactMap {
             let attribute = layoutAttributesForItem(at: IndexPath(item: $0, section: 0))!
             return attribute.frame.intersects(rect) ? attribute : nil
         }
@@ -99,13 +111,15 @@ final class GridLayout: NSCollectionViewLayout {
     override func layoutAttributesForItem(at indexPath: IndexPath) -> NSCollectionViewLayoutAttributes? {
         guard indexPath.section == 0, indexPath.item >= 0, indexPath.item < itemCount else { return nil }
         let attribute = NSCollectionViewLayoutAttributes(forItemWith: indexPath)
-        attribute.frame = CGRect(x: left + CGFloat(indexPath.item % columnCount) * pitchX,
-            y: sectionInset.top + CGFloat(indexPath.item / columnCount) * pitchY,
-            width: photoArea, height: tileHeight)
+        var frame = photoAreaFrame(at: indexPath.item)
+        frame.size.height = tileHeight
+        attribute.frame = frame
         return attribute
     }
 
     override func shouldInvalidateLayout(forBoundsChange newBounds: CGRect) -> Bool {
-        newBounds.width != collectionView?.bounds.width
+        // AppKit may already have written collectionView.bounds by the time
+        // it asks. Compare against the width that actually produced the rows.
+        abs(newBounds.width - contentSize.width) > 0.05
     }
 }

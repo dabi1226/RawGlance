@@ -269,6 +269,40 @@ final class WindowAndSingleViewTests: NavigationTestCase {
                         "改变窗口大小应当在重建预览时保留可见图片")
     }
 
+    func testPreviewWarmsBothDirectionsAcrossMultipleSidecarsAndRefilters() throws {
+        let folder = root.appendingPathComponent("Burst", isDirectory: true)
+        try fm.createDirectory(at: folder.appendingPathComponent("Folder.jpg", isDirectory: true),
+                               withIntermediateDirectories: true)
+        for i in 1...6 {
+            try writeJPEG(folder.appendingPathComponent("\(i)-a.jpg"), width: 500, height: 300, number: i)
+            for ext in ["xmp", "aae", "txt"] {
+                try Data().write(to: folder.appendingPathComponent("\(i)-b.\(ext)"))
+            }
+        }
+        let browser = try makeSingle(showing: folder)
+        defer { browser.window?.orderOut(nil) }
+        let session = browser.session
+        let rows = Array(session.displayableIndices)
+        XCTAssertEqual(rows, [1, 5, 9, 13, 17, 21])
+        session.select(index: rows[2])
+        XCTAssertTrue(spin(seconds: 3) {
+            [5, 9, 13, 17].allSatisfy { browser.pipeline.cachedPreview(index: $0) != nil }
+        })
+        XCTAssertNil(browser.pipeline.cachedPreview(index: 0))
+        XCTAssertNil(browser.pipeline.cachedPreview(index: 21))
+        let hits = browser.pipeline.cacheHits
+        press(124, on: browser)
+        XCTAssertEqual(browser.canvas.displayedURL, session.currentURL)
+        XCTAssertGreaterThan(browser.pipeline.cacheHits, hits)
+        session.selectedExtensions = ["jpg"]
+        XCTAssertEqual(session.displayableIndices, IndexSet(integersIn: 1...6))
+        XCTAssertEqual(session.current?.name, "4-a.jpg")
+        session.step(0)
+        XCTAssertEqual(session.current?.name, "4-a.jpg")
+        session.step(-1)
+        XCTAssertEqual(session.current?.name, "3-a.jpg")
+    }
+
     func testArrowKeysNavigateAcrossRawPhotosAndSkipSidecars() throws {
         let rawFolder = root.appendingPathComponent("RawShoot", isDirectory: true)
         try fm.createDirectory(at: rawFolder, withIntermediateDirectories: true)
@@ -398,6 +432,37 @@ final class ViewModeTests: NavigationTestCase {
 
 /// Filtering, sorting and search.
 final class ListingRulesTests: NavigationTestCase {
+    func testChangingFiltersDuringScanAndAfterSortingPreservesCompleteOrder() throws {
+        let session = BrowserSession()
+        session.load(library)
+        // The scan already captured the initial name order. Change it before
+        // the main queue accepts the result, then exercise both filter indexes.
+        session.setSort(key: .name, ascending: false)
+        session.selectedExtensions = ["jpg"]
+        session.searchText = "photo1"
+        XCTAssertTrue(spin { !session.isLoading })
+        XCTAssertEqual(session.items.map(\.name), ["Photo12.jpg", "Photo11.jpg", "Photo10.jpg", "Photo1.jpg"])
+        session.select(index: 1)
+        let wanted = session.currentURL
+        session.searchText = ""
+        session.selectedExtensions = []
+        XCTAssertEqual(session.currentURL, wanted)
+        for key in SortKey.allCases {
+            for ascending in [true, false] {
+                session.setSort(key: key, ascending: ascending)
+                let ordered = session.items
+                session.selectedExtensions = ["jpeg"]
+                XCTAssertEqual(session.items, ordered.filter { $0.isDirectory || $0.name.hasSuffix(".JPEG") })
+                session.searchText = "Photo"
+                XCTAssertEqual(session.items.map(\.name), ["Photo2.JPEG"])
+                session.selectedExtensions = []
+                XCTAssertEqual(session.items, ordered.filter { $0.name.hasPrefix("Photo") })
+                session.searchText = ""
+                XCTAssertEqual(session.items, ordered)
+            }
+        }
+    }
+
 
     func testFilteringSortingAndSearch() throws {
         let browser = try makeSingle()
@@ -497,6 +562,107 @@ final class ListingRulesTests: NavigationTestCase {
 
 /// Opening folders and photos, and the navigation history.
 final class DirectoryNavigationTests: NavigationTestCase {
+    @MainActor
+    func testFinderOpensJustExportedPhotoEvenWhenOldFiltersHideIt() throws {
+        let b = BrowserController()
+        b.showWindow(nil)
+        defer { b.window?.orderOut(nil) }
+        let folder = root.appendingPathComponent("新拍 一组", isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        let other = try writeJPEG(folder.appendingPathComponent("Other.jpeg"))
+        DirectoryIndexCache.shared.store(try MediaEnumerator.scan(folder), for: folder)
+        b.open(library)
+        XCTAssertTrue(spin { !b.scanning })
+        b.session.selectedExtensions = ["jpeg"]
+        b.session.searchText = "Other"
+        let selected = try writeJPEG(folder.appendingPathComponent("新片 #50%.jpg"))
+        b.openExternalFiles([selected])
+        XCTAssertTrue(spin { b.singleControllerIsVisible && b.canvas.displayedURL == selected })
+        XCTAssertEqual(b.deletionTargets, [selected])
+        XCTAssertTrue(b.session.searchText.isEmpty)
+        XCTAssertTrue(b.session.filters.isEmpty)
+        XCTAssertTrue(b.files.contains(other))
+        b.goBack()
+        XCTAssertEqual(b.session.currentURL, selected)
+        XCTAssertTrue(b.gridController.visibleIndexes.contains(b.index))
+        b.goBack()
+        XCTAssertTrue(spin { !b.scanning && b.session.directory == self.library })
+        XCTAssertTrue(b.session.selection.isEmpty)
+    }
+
+    @MainActor
+    func testFinderBatchSelectsOnlySuppliedFilesInTheFirstDirectoryAndPreservesCompatibleFilters() throws {
+        let b = BrowserController()
+        b.showWindow(nil)
+        defer { b.window?.orderOut(nil) }
+        b.switchMode(.list)
+        b.session.selectedExtensions = ["jpg"]
+        let a = library.appendingPathComponent("Photo1.jpg")
+        let c = library.appendingPathComponent("Photo3.jpg")
+        let outside = try writeJPEG(root.appendingPathComponent("Photo1.jpg"))
+        b.openExternalFiles([c, a, outside])
+        XCTAssertTrue(spin { b.session.selection.count == 2 })
+        XCTAssertTrue(b.listControllerIsVisible)
+        XCTAssertEqual(b.session.selectedExtensions, ["jpg"])
+        XCTAssertEqual(Set(b.deletionTargets), [a, c])
+        XCTAssertEqual(b.listController.table.selectedRowIndexes, b.session.selection)
+        XCTAssertEqual(b.statusTextForTesting, L("仅选中当前文件夹内可用的 %@ 项", "2"))
+        b.openExternalFiles([library.appendingPathComponent("ignored.txt")])
+        XCTAssertTrue(spin { b.session.current?.name == "ignored.txt" })
+        XCTAssertTrue(b.listControllerIsVisible, "不应将系统交来的文件再次交给默认应用")
+    }
+
+    @MainActor
+    func testLateFinderRequestCannotReplaceAUserSelectionOrNavigation() throws {
+        let b = BrowserController()
+        b.showWindow(nil)
+        defer { b.window?.orderOut(nil) }
+        b.open(library)
+        XCTAssertTrue(spin { !b.scanning })
+        let outside = try writeJPEG(root.appendingPathComponent("new.jpg"))
+        b.openExternalFiles([outside])
+        b.session.selectFirst()
+        let choice = try XCTUnwrap(b.session.currentURL)
+        XCTAssertTrue(spin { b.statusTextForTesting.isEmpty })
+        XCTAssertEqual(b.session.currentURL, choice)
+        XCTAssertEqual(b.session.directory, library)
+        b.openExternalFiles([outside])
+        let child = library.appendingPathComponent("folder.jpg", isDirectory: true)
+        b.open(child)
+        XCTAssertTrue(spin { !b.scanning })
+        XCTAssertEqual(b.session.directory, child)
+        XCTAssertTrue(b.session.selection.isEmpty)
+    }
+
+    func testDocumentTypesOnlyAdvertiseAlternateViewers() throws {
+        let types = try XCTUnwrap(Bundle.main.object(forInfoDictionaryKey: "CFBundleDocumentTypes") as? [[String: Any]])
+        let identifiers = Set(types.flatMap { $0["LSItemContentTypes"] as? [String] ?? [] })
+        XCTAssertTrue(identifiers.isSuperset(of: ["public.jpeg", "public.camera-raw-image", "public.heic",
+                                                  "com.apple.quicktime-movie", "public.mpeg-4"]))
+        for type in types {
+            XCTAssertEqual(type["LSHandlerRank"] as? String, "Alternate")
+            XCTAssertEqual(type["CFBundleTypeRole"] as? String, "Viewer")
+        }
+    }
+
+    @MainActor
+    func testFinderOpenEventReplacesAnEarlierRequestAndDoesNotLaunchAnExternalViewer() throws {
+        let delegate = AppDelegate()
+        let b = BrowserController()
+        delegate.browser = b
+        defer { b.window?.orderOut(nil) }
+        let first = library.appendingPathComponent("Photo1.jpg")
+        let target = library.appendingPathComponent("Photo12.jpg")
+        delegate.application(NSApp, open: [first])
+        delegate.application(NSApp, open: [target])
+        XCTAssertTrue(spin { b.singleControllerIsVisible && b.canvas.displayedURL == target })
+        XCTAssertEqual(b.deletionTargets, [target])
+        delegate.application(NSApp, open: [first, target])
+        XCTAssertTrue(spin { b.gridControllerIsVisible && b.session.selection.count == 2 })
+        XCTAssertEqual(b.deletionTargets, [first, target])
+        delegate.application(NSApp, open: [try XCTUnwrap(URL(string: "https://example.invalid/something.jpg"))])
+        XCTAssertEqual(b.deletionTargets, [first, target])
+    }
 
     func testGridDoubleClickKeepsTheFolderAndReturnsToThePhotoVisitedInDetail() throws {
         let browser = BrowserController()
@@ -979,5 +1145,125 @@ final class FileOperationSafetyTests: XCTestCase {
         session.searchText = "未匹配"
         XCTAssertTrue(session.items.isEmpty)
         XCTAssertEqual(Set(session.unfilteredItems.map(\.name)), ["二.jpg", "新目录"])
+    }
+}
+
+/// Filtering changes row numbers. Verify each file in window coordinates as
+/// well as in the model so preserving only the old pixel offset cannot pass.
+final class ListFilterViewportTests: WallTestCase {
+    @MainActor
+    private func middleList() throws -> BrowserController {
+        let folder = root.appendingPathComponent("ListFilter", isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        let sample = try writeJPEG(root.appendingPathComponent("sample.jpg"), width: 72, height: 48)
+        for i in 0..<160 {
+            let suffix = i.isMultiple(of: 2) ? "keep.jpg" : "skip.jpeg"
+            try fm.copyItem(at: sample, to: folder.appendingPathComponent(String(format: "%03d-", i) + suffix))
+        }
+        let browser = BrowserController()
+        browser.showWindow(nil)
+        let window = try XCTUnwrap(browser.window)
+        window.setContentSize(NSSize(width: 1120, height: 640))
+        browser.switchMode(.list)
+        browser.open(folder)
+        let list = browser.listController
+        XCTAssertTrue(spin { !browser.scanning && list.table.numberOfRows == 160 })
+        window.layoutIfNeeded()
+        let row = list.table.rect(ofRow: 72)
+        list.scrollToOffsetForTesting(row.minY + 5 + list.topScrollOffsetForTesting)
+        window.layoutIfNeeded()
+        XCTAssertEqual(try firstRow(in: list.table), 72)
+        return browser
+    }
+
+    @MainActor
+    private func firstRow(in table: NSTableView) throws -> Int {
+        let scroll = try XCTUnwrap(table.enclosingScrollView)
+        let visible = BrowserTransitionSource.viewport(of: scroll, in: table)
+        let rows = table.rows(in: visible)
+        return try XCTUnwrap(rows.length > 0 ? rows.location : nil)
+    }
+
+    @MainActor
+    func testVisibleSelectedFileKeepsItsWindowPositionAcrossExtensionChanges() throws {
+        let browser = try middleList()
+        defer { browser.window?.orderOut(nil) }
+        let session = browser.session
+        let table = browser.listController.table
+        session.select(index: 78)
+        let photo = try XCTUnwrap(session.currentURL)
+        let before = table.convert(table.rect(ofRow: 78), to: nil).midY
+        for filtered in [true, false] {
+            session.selectedExtensions = filtered ? ["jpg"] : []
+            browser.window?.layoutIfNeeded()
+            let index = try XCTUnwrap(session.index(of: photo))
+            XCTAssertEqual(index, filtered ? 39 : 78)
+            XCTAssertEqual(session.currentURL, photo)
+            XCTAssertEqual(table.selectedRowIndexes, IndexSet(integer: index))
+            XCTAssertEqual(table.convert(table.rect(ofRow: index), to: nil).midY, before, accuracy: 1)
+        }
+    }
+
+    @MainActor
+    func testAnchorPriorityForMissingOffscreenAndFilteredOutSelection() throws {
+        let browser = try middleList()
+        defer { browser.window?.orderOut(nil) }
+        let session = browser.session
+        let table = browser.listController.table
+        let top = try XCTUnwrap(session.item(at: 72)?.url)
+        let distant = try XCTUnwrap(session.item(at: 4)?.url)
+        for choice: Int? in [nil, 4] {
+            if let choice { session.select(index: choice) } else { session.clearSelection() }
+            for filtered in [true, false] {
+                session.selectedExtensions = filtered ? ["jpg"] : []
+                browser.window?.layoutIfNeeded()
+                let anchor = try XCTUnwrap(session.index(of: top))
+                XCTAssertLessThanOrEqual(abs(try firstRow(in: table) - anchor), 1)
+                XCTAssertEqual(session.currentURL, choice == 4 ? distant : nil)
+                XCTAssertEqual(table.selectedRowIndexes, session.selection)
+            }
+        }
+
+        // The selected JPEG disappears. Its immediate neighbours both survive
+        // as JPGs. One should fill the original on-screen row without becoming
+        // a target for a subsequent file operation.
+        session.select(index: 77)
+        let before = table.convert(table.rect(ofRow: 77), to: nil).midY
+        let neighbours = try [76, 78].map { try XCTUnwrap(session.item(at: $0)?.url) }
+        session.selectedExtensions = ["jpg"]
+        browser.window?.layoutIfNeeded()
+        let distances = try neighbours.map { url in
+            let index = try XCTUnwrap(session.index(of: url))
+            return abs(table.convert(table.rect(ofRow: index), to: nil).midY - before)
+        }
+        XCTAssertLessThanOrEqual(try XCTUnwrap(distances.min()), 1)
+        XCTAssertTrue(session.selection.isEmpty)
+        XCTAssertTrue(table.selectedRowIndexes.isEmpty)
+    }
+
+    @MainActor
+    func testClearingEmptyFilenameSearchRestoresTheLastBrowsedFile() throws {
+        let browser = try middleList()
+        defer { browser.window?.orderOut(nil) }
+        let session = browser.session
+        let list = browser.listController
+        session.searchText = "-keep"
+        browser.window?.layoutIfNeeded()
+        XCTAssertEqual(list.table.numberOfRows, 80)
+        // Move within the results, so restoring the position before the first
+        // search would jump to a different file.
+        let row = list.table.rect(ofRow: 21)
+        list.scrollToOffsetForTesting(row.minY + 5 + list.topScrollOffsetForTesting)
+        let top = try XCTUnwrap(session.item(at: firstRow(in: list.table))?.url)
+        session.searchText = "-keep-missing"
+        browser.window?.layoutIfNeeded()
+        XCTAssertEqual(list.table.numberOfRows, 0)
+        session.searchText = ""
+        browser.window?.layoutIfNeeded()
+        XCTAssertEqual(list.table.numberOfRows, 160)
+        let restored = try XCTUnwrap(session.index(of: top))
+        XCTAssertLessThanOrEqual(abs(try firstRow(in: list.table) - restored), 1)
+        XCTAssertTrue(session.selection.isEmpty)
+        XCTAssertTrue(list.table.selectedRowIndexes.isEmpty)
     }
 }

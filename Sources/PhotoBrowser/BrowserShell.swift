@@ -1,6 +1,30 @@
 import AppKit
 import PhotoBrowserCore
 
+extension NSAlert {
+    /// 高影响操作只有明确点选第二个按钮才执行。AppKit 设置默认按钮时会清掉
+    /// 它原来的 Esc 等效键，因此只在当前确认框显示期间接管该窗口的 Esc。
+    func beginConfirmation(for parent: NSWindow, action: String, destructive: Bool = false,
+                           completion: @escaping (Bool) -> Void) {
+        let cancel = addButton(withTitle: L("取消"))
+        let proceed = addButton(withTitle: action)
+        proceed.hasDestructiveAction = destructive
+        proceed.keyEquivalent = ""
+        let sheet = window
+        sheet.defaultButtonCell = cancel.cell as? NSButtonCell
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak parent, weak sheet] event in
+            guard event.keyCode == 53, let parent, let sheet, event.window === sheet,
+                  parent.attachedSheet === sheet else { return event }
+            parent.endSheet(sheet, returnCode: .alertFirstButtonReturn)
+            return nil
+        }
+        beginSheetModal(for: parent) { response in
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            completion(response == .alertSecondButtonReturn)
+        }
+    }
+}
+
 /// Wraps an existing view so it can be an item in an `NSSplitViewController`.
 ///
 /// The app already owns its panes as plain views; this adapter lets AppKit's split controller

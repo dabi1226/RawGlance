@@ -51,6 +51,7 @@ final class MediaDisplayTests: WallTestCase {
         defer { window.orderOut(nil) }
         browser.open(library)
         let grid = browser.gridController
+        grid.setShowsFilenames(true)
         XCTAssertTrue(spin { !browser.scanning && !browser.session.items.isEmpty })
         let index = try XCTUnwrap(browser.session.items.firstIndex(where: \.isPhoto))
         browser.session.select(index: index)
@@ -63,25 +64,64 @@ final class MediaDisplayTests: WallTestCase {
         let offset = grid.collection.visibleRect.origin
         XCTAssertTrue(cell.isSelected)
         XCTAssertEqual(cell.selectionBorderWidthForTesting, 3)
+        let highlight = cell.fileCaptionBackgroundFrameForTesting
+        let text = try XCTUnwrap(cell.view.layer?.sublayers?.compactMap { $0 as? CATextLayer }
+            .first { ($0.string as? String) == cell.fileCaptionTextForTesting })
+        XCTAssertEqual(text.alignmentMode, .center)
+        XCTAssertEqual(text.frame.midX, cell.view.bounds.midX, accuracy: 0.5)
+        XCTAssertEqual(highlight.midX, text.frame.midX, accuracy: 0.5)
+        XCTAssertEqual(highlight.midY, text.frame.midY, accuracy: 0.5)
+        XCTAssertGreaterThan(highlight.width, 0)
+        XCTAssertLessThan(highlight.width, cell.view.bounds.width - 4, "短文件名只高亮文字附近")
+        XCTAssertLessThanOrEqual(highlight.maxY, cell.thumbFrameForTesting.minY)
+        let center = NSPoint(x: highlight.midX, y: highlight.midY)
+        let blank = NSPoint(x: highlight.minX / 2, y: highlight.midY)
+        XCTAssertEqual(grid.collection.photoHitTest?(cell.view.convert(center, to: grid.collection)), index)
+        XCTAssertFalse(cell.containsPhoto(atCellPoint: blank), "文件名左右的留白仍可起框")
         if window.isKeyWindow {
             cell.view.effectiveAppearance.performAsCurrentDrawingAppearance {
                 XCTAssertEqual(cell.selectionBorderColorForTesting, NSColor.selectedContentBackgroundColor.cgColor)
-                XCTAssertEqual(cell.fileCaptionColorForTesting, NSColor.controlAccentColor.cgColor)
+                XCTAssertEqual(cell.fileCaptionBackgroundForTesting, NSColor.selectedContentBackgroundColor.cgColor)
+                XCTAssertEqual(cell.fileCaptionColorForTesting, NSColor.alternateSelectedControlTextColor.cgColor)
             }
         }
         XCTAssertTrue(window.makeFirstResponder(nil))
         cell.view.effectiveAppearance.performAsCurrentDrawingAppearance {
             XCTAssertEqual(cell.selectionBorderColorForTesting, NSColor.unemphasizedSelectedContentBackgroundColor.cgColor)
+            XCTAssertEqual(cell.fileCaptionBackgroundForTesting, NSColor.unemphasizedSelectedContentBackgroundColor.cgColor)
             XCTAssertEqual(cell.fileCaptionColorForTesting, NSColor.labelColor.cgColor)
         }
+        XCTAssertEqual(cell.fileCaptionBackgroundFrameForTesting, highlight)
         XCTAssertEqual(cell.photoFrameInCollection, frame)
         XCTAssertEqual(grid.collection.visibleRect.origin, offset)
         XCTAssertEqual(browser.session.selection, IndexSet(integer: index))
         browser.session.clearSelection()
         XCTAssertEqual(cell.selectionBorderWidthForTesting, 0)
+        XCTAssertNil(cell.fileCaptionBackgroundForTesting)
+        XCTAssertTrue(cell.containsPhoto(atCellPoint: center))
+        XCTAssertFalse(cell.containsPhoto(atCellPoint: blank))
+        XCTAssertEqual(cell.photoFrameInCollection, frame)
         cell.view.effectiveAppearance.performAsCurrentDrawingAppearance {
             XCTAssertEqual(cell.fileCaptionColorForTesting, NSColor.secondaryLabelColor.cgColor)
         }
+    }
+
+    @MainActor
+    func testHidingSelectedFilenameClearsItsHighlightButKeepsThePhotoOutline() throws {
+        let photo = try XCTUnwrap(MediaEnumerator.scan(library).first(where: \.isPhoto))
+        let cell = MediaGridItem()
+        cell.loadView()
+        cell.view.frame = NSRect(x: 0, y: 0, width: 160, height: 160 + GridZoom.five.captionHeight + 4)
+        cell.applyMetrics(.five, style: .fit, photoArea: 160)
+        cell.configure(item: photo, thumbnail: try PreviewDecoder.decode(url: photo.url, maxPixelSize: 160).image)
+        cell.isSelected = true
+        XCTAssertNotNil(cell.fileCaptionBackgroundForTesting)
+        cell.applyMetrics(.five, style: .fit, photoArea: 160, showsFilenames: false)
+        XCTAssertTrue(cell.fileCaptionTextForTesting.isEmpty)
+        XCTAssertNil(cell.fileCaptionBackgroundForTesting)
+        XCTAssertEqual(cell.selectionBorderWidthForTesting, 3)
+        cell.applyMetrics(.five, style: .fit, photoArea: 160, showsFilenames: true)
+        XCTAssertNotNil(cell.fileCaptionBackgroundForTesting)
     }
 
     // MARK: - Kinds
@@ -149,6 +189,42 @@ final class MediaDisplayTests: WallTestCase {
     }
 
     // MARK: - Video posters
+
+    func testMalformedDurationDoesNotOverflowTheTimeLabel() {
+        for value in [Double.greatestFiniteMagnitude, Double(Int.max), .infinity, .nan, -1] {
+            let info = VideoPosterInfo(duration: value, pixelSize: .zero)
+            XCTAssertFalse(info.hasDuration)
+            XCTAssertEqual(info.durationText, "")
+        }
+        XCTAssertEqual(VideoPosterInfo.durationText(of: 3705), "1:01:45")
+    }
+
+    @MainActor
+    func testBrokenMovieWithCachedPosterReportsFailureAndDoesNotLeakIntoNextPhoto() throws {
+        let movie = library.appendingPathComponent("damaged.mov")
+        try Data("not a movie".utf8).write(to: movie)
+        let session = BrowserSession()
+        let controller = SinglePhotoViewController(session: session)
+        _ = controller.view
+        controller.setThumbnailsAllowed(true)
+        defer { controller.setThumbnailsAllowed(false) }
+        session.load(library)
+        XCTAssertTrue(spin { !session.isLoading })
+        let photo = try XCTUnwrap(session.items.first { $0.isPhoto })
+        let poster = try PreviewDecoder.decode(url: photo.url, maxPixelSize: 160).image
+        controller.backdropProvider = { _, item in item.url == movie ? poster : nil }
+        session.select(movie)
+        controller.showSelection()
+        XCTAssertTrue(controller.canvas.displayedImage === poster)
+        XCTAssertTrue(spin { controller.visibleNoticeForTesting?.hasPrefix(L("无法播放：")) == true })
+        XCTAssertNil(controller.playerForTesting)
+        XCTAssertNil(controller.canvas.displayedURL)
+        XCTAssertTrue(controller.playbackControlsForTesting.bar.isHidden)
+        session.select(photo.url)
+        controller.showSelection()
+        XCTAssertTrue(spin { controller.canvas.displayedURL == photo.url })
+        XCTAssertNil(controller.visibleNoticeForTesting)
+    }
 
     @MainActor
     func testActivatingNativeVideoStaysInBrowserAndReturnsToList() throws {
@@ -403,5 +479,194 @@ final class MediaDisplayTests: WallTestCase {
         wait(for: [done], timeout: 30)
         XCTAssertEqual(writer.status, .completed)
         return url
+    }
+}
+
+extension MediaDisplayTests {
+    @MainActor
+    private func displayedTile(_ index: Int, in plane: GridPinchPreview) throws -> CALayer {
+        let box = try XCTUnwrap(plane.displayedFrame(at: index))
+        let shown = try XCTUnwrap(plane.layer.presentation())
+        let slot = try XCTUnwrap(shown.sublayers?.first {
+            abs($0.frame.midX + shown.frame.minX - box.midX) < 1 &&
+            abs($0.frame.midY + shown.frame.minY - box.midY) < 1
+        })
+        let content = try XCTUnwrap(slot.sublayers?.first)
+        XCTAssertEqual(content.frame, slot.bounds)
+        return content
+    }
+
+    /// Check actual drawing in the middle of the photo area. A solid grey
+    /// rounded rectangle with a perfectly valid frame must fail this test.
+    @MainActor
+    private func iconContrast(in tile: CALayer) throws -> Int {
+        let side = 96
+        var pixels = [UInt8](repeating: 0, count: side * side * 4)
+        try pixels.withUnsafeMutableBytes { raw in
+            let cg = try XCTUnwrap(CGContext(data: raw.baseAddress, width: side, height: side,
+                bitsPerComponent: 8, bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            cg.scaleBy(x: CGFloat(side) / tile.bounds.width, y: CGFloat(side) / tile.bounds.height)
+            tile.render(in: cg)
+        }
+        var low = 255, high = 0
+        for y in 21..<75 {
+            for x in 21..<75 {
+                let alpha = Int(pixels[(y * side + x) * 4 + 3])
+                low = min(low, alpha)
+                high = max(high, alpha)
+            }
+        }
+        return high - low
+    }
+
+    @MainActor
+    func testPinchKeepsSystemIconsSymbolsAndTypeLabelsWithFilenamesHidden() throws {
+        let folder = root.appendingPathComponent("Mixed", isDirectory: true)
+        try fm.createDirectory(at: folder.appendingPathComponent("Empty"), withIntermediateDirectories: true)
+        for name in ["01.wav", "02.txt", "03.mkv", "04.jpg", "05.arw", "06", "07.aiff"] {
+            try Data([1,2,3]).write(to: folder.appendingPathComponent(name))
+        }
+        let b = BrowserController()
+        let w = try XCTUnwrap(b.window)
+        w.setFrame(NSRect(x: 40, y: 70, width: 1110, height: 730), display: false)
+        w.makeKeyAndOrderFront(nil)
+        defer { w.orderOut(nil) }
+        b.open(folder)
+        let g = b.gridController
+        XCTAssertTrue(spin { !b.scanning && b.session.items.count == 8 })
+        g.setShowsFilenames(false)
+        let cv = g.collection
+        let clip = try XCTUnwrap(cv.enclosingScrollView?.contentView)
+        let viewport = clip.bounds
+        let sequence = b.session.items
+        let audio = try XCTUnwrap(sequence.firstIndex { $0.name == "01.wav" })
+        b.session.select(index: audio)
+        let event = SampleGesture()
+        event.kind = .magnify
+        event.point = g.view.convert(CGPoint(x: 410, y: 245), to: nil)
+        let loads = g.fullReloadCountForTesting
+        event.stagePhase = .began
+        event.scale = -0.42
+        w.sendEvent(event)
+        let plane = try XCTUnwrap(g.pinch.preview)
+        XCTAssertTrue(spin { plane.isReady && cv.layer?.presentation()?.opacity == 0 })
+        for (i,item) in sequence.enumerated() {
+            let tile = try displayedTile(i, in: plane)
+            XCTAssertGreaterThan(try iconContrast(in: tile), 45, "\(item.name) 不能只剩灰块")
+            let words = tile.sublayers?.compactMap { ($0 as? CATextLayer)?.string as? String } ?? []
+            if let kind = MediaIcon.badgeText(for: item) {
+                XCTAssertTrue(words.contains(kind), "隐藏文件名仍需显示 \(kind)")
+            }
+            if !item.isDirectory { XCTAssertFalse(words.contains(item.name)) }
+        }
+        event.stagePhase = .changed
+        event.scale = -0.39
+        w.sendEvent(event)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(plane.arrangement, .nine)
+        XCTAssertGreaterThan(try iconContrast(in: displayedTile(audio, in: plane)), 45)
+        XCTAssertEqual(g.fullReloadCountForTesting, loads)
+        XCTAssertEqual(clip.bounds, viewport)
+        event.stagePhase = .cancelled
+        event.scale = 0
+        w.sendEvent(event)
+        XCTAssertTrue(spin { !g.pinch.isSettling })
+        XCTAssertEqual(g.zoom, .five)
+        XCTAssertEqual(g.fullReloadCountForTesting, loads)
+        XCTAssertEqual(cv.layer?.opacity, 1)
+        XCTAssertNil(plane.layer.superlayer)
+        XCTAssertEqual(b.session.selection, [audio])
+        XCTAssertEqual(b.session.items, sequence)
+    }
+}
+
+extension MediaDisplayTests {
+    @MainActor
+    func testPinchRetainsVideoDurationLiveMarkerAndFolderContrast() throws {
+        let directory = root.appendingPathComponent("Artwork", isDirectory: true)
+        let album = directory.appendingPathComponent("Album", isDirectory: true)
+        try fm.createDirectory(at: album, withIntermediateDirectories: true)
+        try writeJPEG(album.appendingPathComponent("cover.jpg"))
+        let still = try writeJPEG(directory.appendingPathComponent("Still.jpg"), width: 480, height: 320)
+        let movie = try makeVideo(in: directory, named: "Movie.mov", seconds: 2)
+        let b = BrowserController()
+        let w = try XCTUnwrap(b.window)
+        w.setFrame(NSRect(x: 40, y: 70, width: 1260, height: 800), display: false)
+        w.makeKeyAndOrderFront(nil)
+        defer { w.orderOut(nil) }
+        b.open(directory)
+        let g = b.gridController
+        XCTAssertTrue(spin { !b.scanning && b.session.items.count == 3 })
+        let video = try XCTUnwrap(b.session.items.firstIndex { $0.url == movie })
+        let photo = try XCTUnwrap(b.session.items.firstIndex { $0.url == still })
+        let folder = try XCTUnwrap(b.session.items.firstIndex { $0.isDirectory })
+        XCTAssertTrue(spin(seconds: 8) {
+            g.durationTextForTesting(at: video) == "0:02" && g.folderPreviewForTesting(at: folder) != nil &&
+                g.thumbnail(at: video) != nil && g.thumbnail(at: photo) != nil
+        })
+        for i in [video, photo] {
+            b.session.mergeMetadata(PhotoMetadata(liveID: "pair"), for: b.session.items[i])
+        }
+        let e = SampleGesture()
+        e.kind = .magnify
+        e.point = g.view.convert(NSPoint(x: 100, y: 200), to: nil)
+        let demand = g.thumbnails.wantedIndicesForTesting
+        for style in [GridStyle.fit, .square] {
+            g.setStyle(style)
+            e.stagePhase = .began
+            e.scale = -0.4
+            w.sendEvent(e)
+            let plane = try XCTUnwrap(g.pinch.preview)
+            XCTAssertTrue(spin { plane.layer.presentation()?.sublayers?.count == 3 })
+            for i in [video, photo] {
+                let tile = try displayedTile(i, in: plane)
+                let children = try XCTUnwrap(tile.sublayers)
+                let picture = try XCTUnwrap(children.first)
+                let badge = try XCTUnwrap(children.first { $0.contents != nil && $0.bounds.width == 20 })
+                XCTAssertTrue(picture.frame.contains(badge.frame), "实况标记需要落在可见照片中")
+                XCTAssertEqual(badge.frame.minX - picture.frame.minX, picture.frame.maxY - badge.frame.maxY, accuracy: 1)
+                if i == video {
+                    let duration = try XCTUnwrap(children.first { $0.anchorPoint == CGPoint(x: 1, y: 0) })
+                    XCTAssertNotNil(duration.contents)
+                    XCTAssertEqual(duration.frame.maxX, tile.bounds.maxX - 8, accuracy: 1)
+                    XCTAssertEqual(duration.frame.minY, 10, accuracy: 1)
+                }
+            }
+            let cover = try displayedTile(folder, in: plane)
+            let name = try XCTUnwrap(cover.sublayers?.compactMap { $0 as? CATextLayer }.first)
+            XCTAssertEqual(name.string as? String, "Album")
+            XCTAssertEqual(name.foregroundColor, NSColor.white.cgColor)
+            XCTAssertTrue(cover.sublayers?.first?.sublayers?.contains { $0 is CAGradientLayer } == true)
+            e.stagePhase = .cancelled
+            e.scale = 0
+            w.sendEvent(e)
+            XCTAssertTrue(spin { !g.pinch.isSettling })
+            XCTAssertNil(plane.layer.superlayer)
+            XCTAssertEqual(g.durationTextForTesting(at: video), "0:02")
+            XCTAssertEqual(g.thumbnails.wantedIndicesForTesting, demand)
+        }
+    }
+}
+
+extension MediaDisplayTests {
+    @MainActor
+    func testPinchBorrowsOnlyTheCurrentVersionOfDisplayedArtwork() throws {
+        let url = library.appendingPathComponent("Photo1.jpg")
+        func item(_ id: UInt64) -> MediaItem {
+            MediaItem(url: url, name: url.lastPathComponent, kind: .image, isDirectory: false,
+                      size: 64, modified: .distantPast, created: .distantPast, fileID: id)
+        }
+        let cell = MediaGridItem()
+        cell.loadView()
+        cell.view.frame = CGRect(x: 0, y: 0, width: 150, height: 172)
+        cell.applyMetrics(.seven, style: .fit, photoArea: 150)
+        let image = try PreviewDecoder.decode(url: url, maxPixelSize: 160).image
+        cell.configure(item: item(1), thumbnail: image)
+        XCTAssertTrue(cell.pinchContent(for: item(1))?.image === image)
+        XCTAssertNil(cell.pinchContent(for: item(2)), "路径相同的替换文件不能借旧图")
+        cell.configure(item: item(2), thumbnail: nil)
+        XCTAssertNil(cell.pinchContent(for: item(1)))
+        XCTAssertNil(cell.pinchContent(for: item(2))?.image)
     }
 }

@@ -72,10 +72,96 @@ final class CoreTests: XCTestCase {
         XCTAssertGreaterThan(image.size, 0, "枚举必须带回文件大小")
     }
 
+    func testSpecialEntriesCannotOccupyMediaWorkersOrCollageSlots() throws {
+        let photo = try writeJPEG("real.JPG")
+        let link = root.appendingPathComponent("linked.jpg")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: photo)
+        let pipe = root.appendingPathComponent("channel.JPG")
+        for name in ["channel.JPG", "stream.dng", "sound.wav", "clip.MOV"] {
+            XCTAssertEqual(mkfifo(root.appendingPathComponent(name).path, 0o600), 0)
+        }
+        let indirect = root.appendingPathComponent("link-to-pipe.jpg")
+        try FileManager.default.createSymbolicLink(at: indirect, withDestinationURL: pipe)
+        XCTAssertFalse(MediaEnumerator.isRegularFile(pipe))
+        XCTAssertFalse(MediaEnumerator.isRegularFile(indirect))
+        XCTAssertTrue(MediaEnumerator.isRegularFile(link))
+        let fallback: MediaEnumerator.BatchReader = { _, _, _, _ in errno = ENOTSUP; return -1 }
+        let normal = Set(["real.JPG", "linked.jpg"])
+        for items in [try MediaEnumerator.scan(root, volume: .local),
+                      try MediaEnumerator.read(root, volume: .network, readBatch: fallback)] {
+            XCTAssertEqual(items.count, 7)
+            XCTAssertEqual(Set(items.filter { $0.kind.isMedia }.map(\.name)), normal)
+        }
+        XCTAssertEqual(Set(try MediaEnumerator.sample(root, count: 8).map(\.name)), normal)
+        XCTAssertEqual(Set(try MediaEnumerator.read(root, volume: .network, sampleLimit: 8,
+                                                    readBatch: fallback).map(\.name)), normal)
+        XCTAssertNoThrow(try PreviewDecoder.decode(url: link, maxPixelSize: 120))
+    }
+
     func testScanRejectsMissingDirectoryInsteadOfReturningEmptyList() {
         let missing = root.appendingPathComponent("does-not-exist", isDirectory: true)
         XCTAssertThrowsError(try MediaEnumerator.scan(missing),
                              "目录不可访问必须抛错，不能返回空列表冒充空目录")
+    }
+
+    func testInterruptedEnumerationRetriesButIOFailureDoesNotPublishPartialResults() throws {
+        try writeJPEG("1.jpg")
+        var calls = 0
+        XCTAssertThrowsError(try MediaEnumerator.read(root, volume: .network) { fd, attrs, buffer, capacity in
+            calls += 1
+            if calls == 1 { errno = EINTR; return -1 }
+            if calls == 2 { return getattrlistbulk(fd, &attrs, buffer, capacity, 0) }
+            errno = EIO
+            return -1
+        }) { XCTAssertEqual(($0 as NSError).code, Int(EIO)) }
+        XCTAssertEqual(calls, 3)
+    }
+
+    func testBrokenBatchLengthsAndNameReferencesStopTheScan() throws {
+        try writeJPEG("1.jpg")
+        for corruptName in [false, true] {
+            XCTAssertThrowsError(try MediaEnumerator.read(root, volume: .network) { fd, attrs, buffer, capacity in
+                let count = getattrlistbulk(fd, &attrs, buffer, capacity, 0)
+                if corruptName {
+                    buffer.storeBytes(of: Int32.max, toByteOffset: 4 + MemoryLayout<attribute_set_t>.size, as: Int32.self)
+                } else {
+                    buffer.storeBytes(of: UInt32(capacity + 1), as: UInt32.self)
+                }
+                return count
+            }) { XCTAssertEqual(($0 as NSError).code, Int(EIO)) }
+        }
+    }
+
+    func testNonBulkSampleSkipsSidecarsAndNestedFoldersAndCanBeCancelled() throws {
+        let folder = root.appendingPathComponent("album.jpg", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        for name in ["a.xmp", "b.txt", "c.MOV", ".hidden.jpg", "real.dng", "real.JPG", "album.jpg/child.jpg"] {
+            try Data([1]).write(to: root.appendingPathComponent(name))
+        }
+        let unsupported: MediaEnumerator.BatchReader = { _, _, _, _ in errno = ENOTSUP; return -1 }
+        let sample = try MediaEnumerator.read(root, volume: .network, sampleLimit: 2, readBatch: unsupported)
+        XCTAssertEqual(Set(sample.map(\.name)), ["real.dng", "real.JPG"])
+        let all = try MediaEnumerator.read(root, volume: .network, readBatch: unsupported)
+        XCTAssertEqual(all.count, 6)
+        XCTAssertEqual(all.filter(\.isDirectory).map(\.name), ["album.jpg"])
+        var remainingChecks = 6
+        XCTAssertThrowsError(try MediaEnumerator.read(root, volume: .network, shouldContinue: {
+            remainingChecks -= 1
+            return remainingChecks > 0
+        }, readBatch: unsupported)) { XCTAssertTrue($0 is CancellationError) }
+    }
+
+    func testLocalFlagsPassCanBeCancelledAndNetworkUsesOnePass() throws {
+        try writeJPEG("1.jpg")
+        var flagsReads = 0
+        let reader: MediaEnumerator.BatchReader = { fd, attrs, buffer, capacity in
+            if attrs.commonattr & attrgroup_t(ATTR_CMN_FLAGS) != 0 { flagsReads += 1 }
+            return getattrlistbulk(fd, &attrs, buffer, capacity, 0)
+        }
+        XCTAssertEqual(try MediaEnumerator.read(root, volume: .network, readBatch: reader).count, 1)
+        XCTAssertEqual(flagsReads, 0)
+        XCTAssertThrowsError(try MediaEnumerator.read(root, volume: .local,
+            shouldContinue: { flagsReads == 0 }, readBatch: reader)) { XCTAssertTrue($0 is CancellationError) }
     }
 
     func testMediaKindClassification() {
@@ -95,5 +181,10 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(PhotoLibrary.neighbors(index: 0, count: 10, direction: 1, ahead: 1, behind: 1), [0, 1])
         XCTAssertEqual(PhotoLibrary.neighbors(index: 9, count: 10, direction: 1, ahead: 1, behind: 1), [9, 8])
         XCTAssertEqual(PhotoLibrary.neighbors(index: 5, count: 0, direction: 1, ahead: 1, behind: 1), [])
+        let rows: IndexSet = [3, 7, 200, 400, 90_002]
+        XCTAssertEqual(PhotoLibrary.neighbors(index: 200, count: 100_000, direction: -1, ahead: 2, behind: 1,
+                                              displayable: rows), [200, 7, 400, 3])
+        XCTAssertEqual(PhotoLibrary.neighbors(index: 200, count: 100_000, direction: 1, ahead: 2, behind: 1,
+                                              displayable: rows), [200, 400, 7, 90_002])
     }
 }

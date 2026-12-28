@@ -597,3 +597,144 @@ extension GridMotionRegressionTests {
         print(String(format: "GRID_100K 1000 layout+viewport queries MS=%.2f", (CACurrentMediaTime() - start) * 1000))
     }
 }
+
+final class FilterViewportTests: WallTestCase {
+    /// 小图只作排列夹具。五列 48 行，筛选后剩 24 行，沿用旧偏移会直接落到底部。
+    private func pairedWall(first: Int = 155) throws -> BrowserController {
+        let folder = root.appendingPathComponent("Pairs", isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let bytes = try Data(contentsOf: writeJPEG(root.appendingPathComponent("seed.jpg"), width: 96, height: 64))
+        for i in 0..<120 {
+            for ext in ["DNG", "JPG"] {
+                try bytes.write(to: folder.appendingPathComponent("Frame\(i).\(ext)"))
+            }
+        }
+        let browser = BrowserController()
+        let window = try XCTUnwrap(browser.window)
+        window.setFrame(NSRect(x: 0, y: 0, width: 1110, height: 650), display: false)
+        window.makeKeyAndOrderFront(nil)
+        addTeardownBlock { window.orderOut(nil) }
+        browser.open(folder)
+        XCTAssertTrue(spin { !browser.scanning && browser.session.items.count == 240 })
+        window.layoutIfNeeded()
+        XCTAssertEqual(browser.gridController.zoom.columns, 5)
+        try scroll(browser, first: first)
+        return browser
+    }
+
+    private func scroll(_ browser: BrowserController, first: Int) throws {
+        let grid = browser.gridController
+        let path = IndexPath(item: first, section: 0)
+        let row = try XCTUnwrap(grid.collection.collectionViewLayout?.layoutAttributesForItem(at: path))
+        grid.collection.scrollToItems(at: [path], scrollPosition: .top)
+        grid.scrollToOffsetForTesting(row.frame.minY + 18)
+        XCTAssertTrue(spin {
+            grid.visibleIndexes.first == first && grid.collection.item(at: path) != nil
+        }, "用户滚动后必须先到达目标行")
+    }
+
+    private func screenY(_ browser: BrowserController, at index: Int) throws -> CGFloat {
+        let collection = browser.gridController.collection
+        let path = IndexPath(item: index, section: 0)
+        let row = try XCTUnwrap(collection.collectionViewLayout?.layoutAttributesForItem(at: path))
+        let clip = try XCTUnwrap(collection.enclosingScrollView?.contentView)
+        return row.frame.minY - clip.bounds.minY - clip.contentInsets.top
+    }
+
+    private func checkAnchor(_ browser: BrowserController, url: URL, y: CGFloat) throws {
+        let grid = browser.gridController
+        let index = try XCTUnwrap(browser.session.index(of: url))
+        let path = IndexPath(item: index, section: 0)
+        // 同步检查位置，再抽查中途和落定后的真实格子，防止只挪动布局留下旧缩略图。
+        for delay in [0.0, 0.025, 0.06, 0.18] {
+            if delay > 0 { RunLoop.main.run(until: Date().addingTimeInterval(delay)) }
+            browser.window?.layoutIfNeeded()
+            XCTAssertEqual(try screenY(browser, at: index), y, accuracy: 1, url.lastPathComponent)
+            XCTAssertTrue(grid.visibleIndexes.contains(index))
+            if delay == 0 { continue }
+            let cell = try XCTUnwrap(grid.collection.item(at: path) as? MediaGridItem)
+            XCTAssertEqual(cell.representedURL, url)
+            let shown = cell.view.layer?.presentation()?.frame ?? cell.view.frame
+            let expected = try XCTUnwrap(grid.collection.collectionViewLayout?.layoutAttributesForItem(at: path))
+            XCTAssertEqual(shown.minY, expected.frame.minY, accuracy: 1)
+        }
+    }
+
+    func testVisibleSelectionStaysPutAndUserScrollOverridesItWhenClearing() throws {
+        let browser = try pairedWall()
+        let session = browser.session
+        // 原图在顶行下方两行，筛完只隔一行，可以区分选中项和顶行两种锚定。
+        session.select(index: 167)
+        let selected = try XCTUnwrap(session.currentURL)
+        XCTAssertEqual(selected.pathExtension, "JPG")
+        let y = try screenY(browser, at: 167)
+        session.selectedExtensions = ["jpg"]
+        XCTAssertEqual(session.items.count, 120)
+        try checkAnchor(browser, url: selected, y: y)
+        XCTAssertEqual(session.currentURL, selected)
+
+        try scroll(browser, first: 35)
+        let top = session.items[35].url
+        let movedY = try screenY(browser, at: 35)
+        session.selectedExtensions = []
+        try checkAnchor(browser, url: top, y: movedY)
+        XCTAssertEqual(session.currentURL, selected)
+    }
+
+    func testRemovedSelectionUsesSameStemWithoutSelectingIt() throws {
+        let browser = try pairedWall(first: 150)
+        let session = browser.session
+        session.select(index: 160)
+        let raw = try XCTUnwrap(session.currentURL)
+        XCTAssertEqual(raw.pathExtension, "DNG")
+        let y = try screenY(browser, at: 160)
+        session.selectedExtensions = ["jpg"]
+        try checkAnchor(browser, url: raw.deletingPathExtension().appendingPathExtension("JPG"), y: y)
+        XCTAssertTrue(session.selection.isEmpty)
+    }
+
+    func testSearchWithEmptyResultRestoresUnselectedTopRow() throws {
+        let browser = try pairedWall()
+        let session = browser.session
+        XCTAssertTrue(session.selection.isEmpty)
+        let top = session.items[155].url
+        let y = try screenY(browser, at: 155)
+        session.searchText = "no-such-photo"
+        XCTAssertTrue(session.items.isEmpty)
+        browser.window?.layoutIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+        session.searchText = ""
+        try checkAnchor(browser, url: top, y: y)
+        session.searchText = ".JPG"
+        XCTAssertEqual(session.items.count, 120)
+        try checkAnchor(browser, url: top, y: y)
+        session.searchText = ""
+        try checkAnchor(browser, url: top, y: y)
+        XCTAssertTrue(session.selection.isEmpty)
+    }
+
+    func testMetadataFilterAndLaterMatchesKeepTheSelectedFileInPlace() throws {
+        let browser = try pairedWall()
+        let session = browser.session
+        XCTAssertTrue(spin { !session.photoCatalog.loadingCache })
+        let photos = session.items
+        let info = PhotoMetadata(camera: "Alpha", lens: "35 mm", date: "2026-07-25", inspected: true)
+        for i in photos.indices where !i.isMultiple(of: 2) && i > 20 {
+            session.mergeMetadata(info, for: photos[i])
+        }
+        session.select(index: 167)
+        let selected = photos[167].url
+        let y = try screenY(browser, at: 167)
+        session.filters = PhotoFilters(cameras: ["Alpha"], lenses: ["35 mm"], dates: ["2026-07-25"])
+        XCTAssertEqual(session.items.count, 110)
+        try checkAnchor(browser, url: selected, y: y)
+
+        // 补读找到排在当前照片之前的项目，文件位置保持不变。
+        for i in stride(from: 1, through: 19, by: 2) {
+            session.mergeMetadata(info, for: photos[i])
+        }
+        XCTAssertTrue(spin { session.items.count == 120 })
+        try checkAnchor(browser, url: selected, y: y)
+        XCTAssertEqual(session.currentURL, selected)
+    }
+}

@@ -1,5 +1,6 @@
 import XCTest
 import AppKit
+import SQLite3
 @testable import PhotoBrowserCore
 
 /// 缩略图落盘缓存：第二次打开同一个目录不必再解码。
@@ -76,7 +77,72 @@ final class ThumbnailCacheTests: XCTestCase {
     private func entry(pixelSize: Int) throws -> ThumbnailCache.Entry {
         let stamp = ThumbnailCache.stamp(of: photo)
         return ThumbnailCache.Entry(url: photo, pixelSize: pixelSize, image: try makeImage(pixelSize),
-                                    fileSize: stamp.size, modified: stamp.modified)
+                                    stamp: stamp)
+    }
+
+    func testInterruptedSchemaUpgradeKeepsExistingRowsAndFillsOnlyMissingColumns() throws {
+        try FileManager.default.createDirectory(at: cacheRoot, withIntermediateDirectories: true)
+        let path = cacheRoot.appendingPathComponent("thumbnails.sqlite").path
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path, &db), SQLITE_OK)
+        let schema = """
+            CREATE TABLE cached_images (
+                file_key TEXT PRIMARY KEY, source_path_hash TEXT NOT NULL, source_version TEXT NOT NULL,
+                purpose TEXT NOT NULL, pixel_width INTEGER NOT NULL, pixel_height INTEGER NOT NULL,
+                cache_path TEXT NOT NULL, renderer_version INTEGER NOT NULL, allocated_bytes INTEGER NOT NULL,
+                last_used REAL NOT NULL, source_width INTEGER, origin TEXT);
+            INSERT INTO cached_images VALUES ('abc','old','v','small',20,20,'old.jpg',
+                \(ThumbnailCache.rendererVersion),123,0,4000,'full');
+            """
+        XCTAssertEqual(sqlite3_exec(db, schema, nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_close(db), SQLITE_OK)
+        db = nil
+        let cache = ThumbnailCache(root: cacheRoot)
+        cache.flush()
+        XCTAssertEqual(cache.allocatedBytes, 123)
+        cache.store(try entry(pixelSize: 75))
+        cache.flush()
+        XCTAssertEqual(cache.storeWrites, 1)
+        let reopened = ThumbnailCache(root: cacheRoot)
+        defer { reopened.flush() }
+        XCTAssertNotNil(reopened.image(for: .init(url: photo, pixelSize: 75)))
+        XCTAssertEqual(reopened.allocatedBytes, cache.allocatedBytes)
+        XCTAssertEqual(sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        var statement: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(db, "SELECT source_width,source_height,origin,source_path FROM cached_images WHERE file_key='abc'",
+                                         -1, &statement, nil), SQLITE_OK)
+        defer { sqlite3_finalize(statement) }
+        XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW)
+        XCTAssertEqual(sqlite3_column_int(statement, 0), 4000)
+        XCTAssertEqual(sqlite3_column_type(statement, 1), SQLITE_NULL)
+        XCTAssertEqual(sqlite3_column_type(statement, 3), SQLITE_NULL)
+    }
+
+    func testOpaqueColorAndPartiallyTransparentPixelPickDifferentFormats() throws {
+        let context = try XCTUnwrap(CGContext(data: nil, width: 37, height: 19, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setBlendMode(.copy)
+        context.setFillColor(CGColor(gray: 0, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 37, height: 19))
+        for alpha: CGFloat in [1, 0.5] {
+            context.setFillColor(CGColor(gray: 1, alpha: alpha))
+            context.fill(CGRect(x: 36, y: 0, width: 1, height: 1))
+            let data = try XCTUnwrap(ThumbnailCache.encode(try XCTUnwrap(context.makeImage())))
+            let source = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil))
+            XCTAssertEqual(CGImageSourceGetType(source) as String?, alpha == 1 ? "public.jpeg" : "public.png")
+        }
+    }
+
+    func testOversizedDiskPreferenceCannotOverflowTheByteBudget() {
+        let defaults = UserDefaults.standard
+        let key = ThumbnailCache.limitDefaultsKey
+        let old = defaults.object(forKey: key)
+        defer { defaults.set(old, forKey: key) }
+        defaults.set(Int.max, forKey: key)
+        XCTAssertEqual(ThumbnailCache.preferredByteLimit, Int64(ThumbnailCache.defaultLimitGiB) << 30)
+        defaults.set(0, forKey: key)
+        XCTAssertEqual(ThumbnailCache.preferredByteLimit, 0)
     }
 
     func testRoundTripSurvivesAFreshInstance() throws {
@@ -86,6 +152,7 @@ final class ThumbnailCacheTests: XCTestCase {
 
         // 换一个实例，模拟"关掉应用再打开"。
         let second = ThumbnailCache(root: cacheRoot)
+        defer { second.flush() } // 等待读取命中后的 last_used 更新，再清理临时库。
         let key = ThumbnailCache.Key(url: photo, pixelSize: 384)
         XCTAssertTrue(second.contains(key), "重启之后必须命中")
 
@@ -93,6 +160,118 @@ final class ThumbnailCacheTests: XCTestCase {
         XCTAssertEqual(hit.image.width, 384, "取回的尺寸必须和存进去的一致")
         XCTAssertEqual(hit.image.height, 384)
         XCTAssertFalse(hit.isQuick, "整文件解码存进去的，取回来不该被当成快捷预览")
+    }
+
+    func testListingEvictionKeepsRecentFoldersAndPendingDiskWrites() throws {
+        let cache = DirectoryIndexCache(root: cacheRoot)
+        let folders = (0...64).map { root.appendingPathComponent("Roll\($0)", isDirectory: true) }
+        for folder in folders.dropLast() { cache.store([], for: folder) }
+        XCTAssertNotNil(cache.memorySnapshot(for: folders[0]))
+        cache.store([], for: folders[64])
+        XCTAssertNotNil(cache.memorySnapshot(for: folders[0]))
+        XCTAssertNil(cache.memorySnapshot(for: folders[1]))
+        cache.releaseHistory(keeping: folders[64])
+        XCTAssertNil(cache.memorySnapshot(for: folders[0]))
+        XCTAssertNotNil(cache.memorySnapshot(for: folders[64]))
+        XCTAssertEqual(cache.entryCount, 65, "回收内存不能丢弃已入队的清单")
+        XCTAssertNotNil(cache.localSnapshot(for: folders[1]))
+        cache.invalidateDirectory(folders[1])
+        XCTAssertNil(cache.localSnapshot(for: folders[1]))
+    }
+
+    func testOversizedActiveListingIsNeverTruncatedAndDoesNotRetainHistory() throws {
+        let cache = DirectoryIndexCache(root: cacheRoot, persistsToDisk: false)
+        let other = root.appendingPathComponent("Old", isDirectory: true)
+        cache.store([], for: other)
+        let media = try XCTUnwrap(MediaEnumerator.scan(root).first)
+        cache.store(Array(repeating: media, count: 100_001), for: root)
+        XCTAssertNil(cache.memorySnapshot(for: other))
+        XCTAssertEqual(cache.memorySnapshot(for: root)?.items.count, 100_001)
+        cache.releaseHistory(keeping: root)
+        XCTAssertEqual(cache.memorySnapshot(for: root)?.items.count, 100_001)
+        cache.store([], for: other)
+        XCTAssertNil(cache.memorySnapshot(for: root))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cacheRoot.path))
+    }
+
+    func testIndexCleanupLeavesUnrelatedPlistsAndDirectoriesWithCacheLikeNames() throws {
+        let fm = FileManager.default
+        let preserved = ["Work.plist", "Notes.plist.sb-backup/Trip.jpg",
+                         "abc123.plist/Still.jpg", "123abc.plist.sb-XXXXXX/Hidden.jpg"]
+        let bytes = try Data(contentsOf: photo)
+        for relative in preserved {
+            let url = cacheRoot.appendingPathComponent(relative)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try bytes.write(to: url)
+        }
+        let stray = cacheRoot.appendingPathComponent("abc123.plist.sb-8d12Ef")
+        try Data([1, 2]).write(to: stray)
+        let index = DirectoryIndexCache(root: cacheRoot)
+        index.store([], for: root)
+        XCTAssertEqual(index.entryCount, 1)
+        XCTAssertFalse(fm.fileExists(atPath: stray.path))
+        let foreign = cacheRoot.appendingPathComponent("face.plist")
+        try bytes.write(to: foreign)
+        let removed = index.removeAll()
+        XCTAssertEqual(removed.count, 1)
+        XCTAssertFalse(removed.succeeded, "不能确认归属的同名文件必须保留并报告")
+        for relative in preserved + ["face.plist"] {
+            XCTAssertEqual(try Data(contentsOf: cacheRoot.appendingPathComponent(relative)), bytes)
+        }
+    }
+
+    func testRedirectedIndexRootRejectsReadsWritesAndPurge() throws {
+        let fm = FileManager.default
+        let outside = root.appendingPathComponent("Other", isDirectory: true)
+        let original = DirectoryIndexCache(root: outside)
+        original.store([], for: root)
+        XCTAssertEqual(original.entryCount, 1)
+        try fm.createSymbolicLink(at: cacheRoot, withDestinationURL: outside)
+        let redirected = DirectoryIndexCache(root: cacheRoot)
+        XCTAssertNil(redirected.localSnapshot(for: root))
+        redirected.store([], for: outside)
+        XCTAssertEqual(redirected.entryCount, 0)
+        redirected.invalidateDirectory(root)
+        XCTAssertFalse(redirected.removeAll().succeeded)
+        XCTAssertEqual(original.entryCount, 1)
+        XCTAssertNotNil(DirectoryIndexCache(root: outside).localSnapshot(for: root))
+    }
+
+    func testCollageSampleCannotPointIntoAnotherDirectory() throws {
+        let index = DirectoryIndexCache(root: cacheRoot)
+        let folder = root.appendingPathComponent("Another", isDirectory: true)
+        let outside = try XCTUnwrap(MediaEnumerator.scan(root).first { $0.url == photo })
+        index.storeFolderSample([outside], for: folder, directoryModified: 123)
+        XCTAssertNil(index.cachedFolderSample(for: folder, directoryModified: 123))
+        index.storeFolderSample([outside], for: root, directoryModified: 123)
+        XCTAssertEqual(index.cachedFolderSample(for: root, directoryModified: 123), [outside])
+    }
+
+    func testListingFromAnotherFolderIsNotAnActionTargetAfterReopening() throws {
+        let index = DirectoryIndexCache(root: cacheRoot)
+        let folder = root.appendingPathComponent("Expected", isDirectory: true)
+        let outside = try XCTUnwrap(MediaEnumerator.scan(root).first { $0.url == photo })
+        // A bad record can have a valid header but point at a different parent.
+        index.store([outside], for: folder)
+        XCTAssertEqual(index.entryCount, 1)
+        let reopened = DirectoryIndexCache(root: cacheRoot)
+        XCTAssertNil(reopened.localSnapshot(for: folder))
+        let original = try Data(contentsOf: photo)
+        XCTAssertFalse(original.isEmpty)
+        index.store([outside], for: root)
+        XCTAssertEqual(index.entryCount, 2)
+        XCTAssertEqual(reopened.localSnapshot(for: root)?.items, [outside])
+    }
+
+    func testConcurrentListingCountersAndClockRollback() {
+        let cache = DirectoryIndexCache(root: cacheRoot, persistsToDisk: false)
+        let entry = DirectoryIndexCache.prepareEntry([], for: root, volume: .local)
+        XCTAssertFalse(DirectoryIndexCache.isFresh(entry, now: entry.scannedAt.addingTimeInterval(-60)))
+        let missing = root.appendingPathComponent("NoRecord", isDirectory: true)
+        DispatchQueue.concurrentPerform(iterations: 500) { _ in
+            _ = cache.listing(for: missing)
+        }
+        XCTAssertEqual(cache.misses, 500)
     }
 
     func testEditedFileMissesByConstruction() throws {
@@ -120,8 +299,8 @@ final class ThumbnailCacheTests: XCTestCase {
         Thread.sleep(forTimeInterval: 1.1)
         // 注意用 stamp 而不是 `URL.resourceValues`：后者会缓存，改写之后仍报旧值。
         let afterModified = ThumbnailCache.stamp(of: photo).modified
-        XCTAssertNotEqual(before.modified, afterModified,
-                          "改写之后 mtime 必须变（before=\(before.modified) after=\(afterModified)）")
+        XCTAssertNotEqual(before.stamp.modified, afterModified,
+                          "改写之后 mtime 必须变（before=\(before.stamp.modified) after=\(afterModified)）")
 
         let rewrittenKey = ThumbnailCache.Key(url: photo, pixelSize: 384)
         XCTAssertNotEqual(before, rewrittenKey, "改写过的文件必须算出不同的键")
@@ -132,10 +311,10 @@ final class ThumbnailCacheTests: XCTestCase {
     /// 快捷预览，否则下一次启动会以为解码已经完成、不再升级，照片墙就一直是糊的。
     func testQuickPassIsCachedAndStillMarkedQuick() throws {
         let cache = ThumbnailCache(root: cacheRoot)
+        defer { cache.flush() }
         let stamp = ThumbnailCache.stamp(of: photo)
         cache.store(ThumbnailCache.Entry(url: photo, pixelSize: 384, image: try makeImage(160),
-                                         source: .embedded, fileSize: stamp.size,
-                                         modified: stamp.modified))
+                                         source: .embedded, stamp: stamp))
         cache.flush()
 
         let key = ThumbnailCache.Key(url: photo, pixelSize: 384)
@@ -171,6 +350,120 @@ final class ThumbnailCacheTests: XCTestCase {
         XCTAssertFalse(cache.contains(key), "坏死的那条登记应当被清掉")
     }
 
+    func testMalformedThumbnailPathsNeverReachAnOriginalDuringReadReplacementOrPurge() throws {
+        let cache = ThumbnailCache(root: cacheRoot)
+        let original = try Data(contentsOf: photo)
+        let key = ThumbnailCache.Key(url: photo, pixelSize: 128)
+        func badRecord() throws {
+            cache.store(try entry(pixelSize: 128))
+            cache.flush()
+            var db: OpaquePointer?
+            XCTAssertEqual(sqlite3_open_v2(cache.databasePath, &db, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+            defer { sqlite3_close(db) }
+            XCTAssertEqual(sqlite3_exec(db, "UPDATE cached_images SET cache_path='../../photo.jpg'",
+                                        nil, nil, nil), SQLITE_OK)
+            XCTAssertEqual(sqlite3_changes(db), 1)
+        }
+        try badRecord()
+        XCTAssertNil(cache.image(for: key))
+        XCTAssertFalse(cache.contains(key))
+        XCTAssertEqual(try Data(contentsOf: photo), original)
+        try badRecord()
+        cache.store(try entry(pixelSize: 128))
+        cache.flush()
+        XCTAssertNotNil(cache.image(for: key))
+        XCTAssertEqual(try Data(contentsOf: photo), original)
+        try badRecord()
+        XCTAssertEqual(cache.purgeSubtree(of: root).count, 1)
+        XCTAssertEqual(try Data(contentsOf: photo), original)
+    }
+
+    func testPendingClearNotificationDoesNotKeepTheDatabaseOpen() {
+        weak var remaining: ThumbnailCache?
+        autoreleasepool {
+            let cache = ThumbnailCache(root: cacheRoot)
+            cache.flush()
+            remaining = cache
+            XCTAssertTrue(cache.purgeAll().succeeded)
+        }
+        XCTAssertNil(remaining, "临时缓存生命周期结束时 SQLite 句柄必须能立即释放")
+    }
+
+    func testFullPurgeRemovesOnlyGeneratedTilesAndLeavesOtherContents() throws {
+        let fm = FileManager.default
+        let cache = ThumbnailCache(root: cacheRoot)
+        cache.store(try entry(pixelSize: 128))
+        cache.flush()
+        let bucket = cache.thumbsRoot.appendingPathComponent("ab/cd", isDirectory: true)
+        try fm.createDirectory(at: bucket, withIntermediateDirectories: true)
+        let orphan = bucket.appendingPathComponent("abcdef.jpg")
+        let part = bucket.appendingPathComponent(".\(UUID()).part")
+        let unexpected = ["Untouched.jpg", "00bbccdd.png", ".keep.part"].map { bucket.appendingPathComponent($0) }
+        let contents = try Data(contentsOf: photo)
+        for url in unexpected + [orphan, part] { try contents.write(to: url) }
+        let result = cache.purgeAll()
+        XCTAssertTrue(result.succeeded, result.failures.joined())
+        XCTAssertEqual(cache.entryCount, 0)
+        XCTAssertFalse(fm.fileExists(atPath: orphan.path))
+        XCTAssertFalse(fm.fileExists(atPath: part.path))
+        for url in unexpected { XCTAssertEqual(try Data(contentsOf: url), contents) }
+    }
+
+    func testRedirectedRootAndDatabaseCannotBeUsedOrEmptied() throws {
+        let fm = FileManager.default
+        let other = root.appendingPathComponent("Other", isDirectory: true)
+        let untouched = other.appendingPathComponent("thumbs/ab/cd/abcdef.jpg")
+        try fm.createDirectory(at: untouched.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.copyItem(at: photo, to: untouched)
+        try fm.createSymbolicLink(at: cacheRoot, withDestinationURL: other)
+        let cache = ThumbnailCache(root: cacheRoot, byteLimit: 0)
+        XCTAssertFalse(cache.setByteLimit(1_073_741_824).succeeded)
+        XCTAssertFalse(cache.purgeAll().succeeded)
+        XCTAssertFalse(fm.fileExists(atPath: other.appendingPathComponent("thumbnails.sqlite").path))
+        XCTAssertEqual(try Data(contentsOf: untouched), try Data(contentsOf: photo))
+        try fm.removeItem(at: cacheRoot)
+        try fm.createDirectory(at: cacheRoot, withIntermediateDirectories: false)
+        let outside = other.appendingPathComponent("empty.sqlite")
+        try Data().write(to: outside)
+        try fm.createSymbolicLink(at: URL(fileURLWithPath: cache.databasePath), withDestinationURL: outside)
+        XCTAssertFalse(cache.setByteLimit(1_073_741_824).succeeded)
+        XCTAssertEqual(try Data(contentsOf: outside), Data())
+    }
+
+    func testCacheWillNotFollowRedirectedBucketOrRemoveDirectoryAsAThumbnail() throws {
+        let cache = ThumbnailCache(root: cacheRoot)
+        let fm = FileManager.default
+        let entry = try entry(pixelSize: 200)
+        cache.store(entry)
+        cache.flush()
+        let paths = try XCTUnwrap(fm.enumerator(at: cache.thumbsRoot, includingPropertiesForKeys: nil))
+        let blob = try XCTUnwrap(paths.compactMap { $0 as? URL }.first { $0.pathExtension == "jpg" })
+        let bucket = blob.deletingLastPathComponent()
+        let outside = root.appendingPathComponent("Keep", isDirectory: true)
+        try fm.moveItem(at: bucket, to: outside)
+        let untouched = outside.appendingPathComponent(blob.lastPathComponent)
+        let attributes = try fm.attributesOfItem(atPath: untouched.path)
+        try fm.createSymbolicLink(at: bucket, withDestinationURL: outside)
+        cache.store(entry)
+        cache.flush()
+        XCTAssertEqual(try fm.attributesOfItem(atPath: untouched.path)[.systemFileNumber] as? NSNumber,
+                       attributes[.systemFileNumber] as? NSNumber)
+        XCTAssertFalse(cache.purgeSubtree(of: root).succeeded)
+        XCTAssertNil(cache.image(for: .init(url: photo, pixelSize: 200)))
+        XCTAssertEqual(cache.entryCount, 0)
+        XCTAssertTrue(fm.fileExists(atPath: untouched.path))
+
+        try fm.removeItem(at: bucket)
+        cache.store(entry)
+        cache.flush()
+        try fm.removeItem(at: blob)
+        try fm.createDirectory(at: blob, withIntermediateDirectories: false)
+        let child = blob.appendingPathComponent("keep.txt")
+        try Data([42]).write(to: child)
+        XCTAssertFalse(cache.purgeSubtree(of: root).succeeded)
+        XCTAssertEqual(try Data(contentsOf: child), Data([42]))
+    }
+
     /// 超限时按"最久没用"回收，而且只走登记表，不碰源目录。
     func testReclaimDropsTheLeastRecentlyUsed() throws {
         // 纯色图压缩率极高（2048² 才几 KB），所以这里把上限压到 512 KB 来驱动回收，
@@ -185,7 +478,7 @@ final class ThumbnailCacheTests: XCTestCase {
             urls.append(url)
             let stamp = ThumbnailCache.stamp(of: url)
             cache.store(ThumbnailCache.Entry(url: url, pixelSize: 512, image: noise,
-                                             fileSize: stamp.size, modified: stamp.modified))
+                                             stamp: stamp))
             cache.flush()
         }
 
@@ -203,6 +496,57 @@ final class ThumbnailCacheTests: XCTestCase {
 }
 
 extension ThumbnailCacheTests {
+    func testAtomicReplacementWithIdenticalSizeAndTimeMissesAllPriorVersions() throws {
+        let fm = FileManager.default
+        let timestamp = Date(timeIntervalSince1970: 1_700_000_000)
+        try fm.setAttributes([.modificationDate: timestamp], ofItemAtPath: photo.path)
+        func current() throws -> MediaItem {
+            try XCTUnwrap(MediaEnumerator.scan(root).first { $0.url == photo })
+        }
+        let old = try current()
+        let cache = ThumbnailCache(root: cacheRoot)
+        let memory = ThumbnailMemoryStore(budget: 1_048_576)
+        let frame = DecodedPreview(image: try makeImage(128))
+        let pipeline = ThumbnailPipeline(maxPixelSize: 128)
+        pipeline.reset(items: [old])
+        ThumbnailMemoryStore.shared.store(frame, url: photo, version: old.version, edge: 128)
+        XCTAssertTrue(pipeline.preview(at: 0, matching: old) === frame)
+        cache.store(.init(url: photo, pixelSize: 128, image: frame.image, stamp: old.version))
+        memory.store(frame, url: photo, version: old.version, edge: 128)
+        cache.mergePhotoMetadata([(old, .init(camera: "old", liveID: "previous"))])
+        cache.flush()
+        XCTAssertNotNil(cache.image(for: .init(url: photo, pixelSize: 128)))
+        XCTAssertNotNil(memory.preview(url: photo, version: old.version, edge: 128))
+        XCTAssertEqual(cache.photoMetadata(for: [old])[photo]?.camera, "old")
+
+        let replacement = Data(repeating: 42, count: Int(old.size))
+        try replacement.write(to: photo, options: .atomic)
+        try fm.setAttributes([.modificationDate: timestamp], ofItemAtPath: photo.path)
+        let next = try current()
+        XCTAssertEqual(next.size, old.size)
+        XCTAssertEqual(next.modified, old.modified)
+        XCTAssertNotEqual(next.fileID, old.fileID)
+        XCTAssertFalse(DirectoryIndexCache.samplesStillMatch([old], in: root))
+        XCTAssertFalse(old.version.matches(ThumbnailCache.stamp(of: photo)))
+        XCTAssertNil(cache.image(for: .init(url: photo, pixelSize: 128)))
+        XCTAssertNil(cache.image(for: .init(url: photo, pixelSize: 64)))
+        XCTAssertNil(memory.preview(url: photo, version: next.version, edge: 128))
+        XCTAssertNil(ThumbnailCache(root: cacheRoot).photoMetadata(for: [next])[photo])
+        XCTAssertTrue(cache.photoMetadata(for: [next]).isEmpty)
+        XCTAssertNil(pipeline.preview(at: 0, matching: next))
+        XCTAssertEqual(try Data(contentsOf: photo), replacement)
+    }
+
+    func testNetworkVersionRetainsItsExistingCacheFormatAndMatchesWithoutFileID() throws {
+        let remote = try XCTUnwrap(MediaEnumerator.scan(root, volume: .network).first { $0.url == photo })
+        XCTAssertEqual(remote.fileID, 0)
+        XCTAssertEqual(remote.version.cacheKey, "\(remote.size)|\(remote.modifiedInterval.bitPattern)")
+        XCTAssertTrue(remote.version.matches(ThumbnailCache.stamp(of: photo)))
+        let local = try XCTUnwrap(MediaEnumerator.scan(root, volume: .local).first { $0.url == photo })
+        XCTAssertEqual(local.version, ThumbnailCache.stamp(of: photo))
+        XCTAssertNotEqual(remote.version.cacheKey, local.version.cacheKey)
+    }
+
     func testLargerCompletedThumbnailServesSmallerRequests() throws {
         let cache = ThumbnailCache(root: cacheRoot)
         cache.store(try entry(pixelSize: 1536)); cache.flush()
@@ -286,6 +630,42 @@ extension ThumbnailCacheTests {
         XCTAssertEqual(indexCache.entryCount, 0, "仅内存模式下浏览新目录不得在磁盘生成 .plist")
     }
 
+    func testSampleHistoryKeepsRecentlyViewedFoldersAndNeverEvictsTheFullListing() throws {
+        let cache = DirectoryIndexCache(root: cacheRoot)
+        func album(_ i: Int) -> URL { root.appendingPathComponent("Album\(i)", isDirectory: true) }
+        let media = try MediaEnumerator.scan(root).filter { $0.kind == .image }
+        cache.store(media, for: root)
+        for i in 0..<DirectoryIndexCache.sampleLimit {
+            cache.storeFolderSample([], for: album(i), directoryModified: 1)
+        }
+        XCTAssertNotNil(cache.cachedFolderSample(for: album(0), directoryModified: 1))
+        cache.storeFolderSample([], for: album(10_001), directoryModified: 1)
+        XCTAssertNil(cache.cachedFolderSample(for: album(1), directoryModified: 1))
+        XCTAssertEqual(cache.memorySnapshot(for: root)?.items, media)
+        XCTAssertTrue(cache.purgeSubtree(of: album(10_001)).succeeded)
+        let next = DirectoryIndexCache(root: cacheRoot)
+        XCTAssertNotNil(next.cachedFolderSample(for: album(0), directoryModified: 1))
+        XCTAssertNil(next.cachedFolderSample(for: album(1), directoryModified: 1))
+        XCTAssertNotNil(next.cachedFolderSample(for: album(DirectoryIndexCache.sampleLimit - 1), directoryModified: 1))
+        XCTAssertNil(next.cachedFolderSample(for: album(10_001), directoryModified: 1))
+        XCTAssertEqual(next.localSnapshot(for: root)?.items, media)
+    }
+
+    func testSampleArchiveWithoutAccessDatesRemainsReadable() throws {
+        struct LegacySample: Encodable {
+            var directoryModified: TimeInterval
+            var items: [MediaItem]
+        }
+        let image = try XCTUnwrap(MediaEnumerator.scan(root).first { $0.url == photo })
+        let sample = LegacySample(directoryModified: 100, items: [image])
+        try FileManager.default.createDirectory(at: cacheRoot, withIntermediateDirectories: true)
+        let archive = cacheRoot.appendingPathComponent("folder_samples.bin")
+        try PropertyListEncoder().encode([root.standardizedFileURL.path: sample]).write(to: archive)
+        let cache = DirectoryIndexCache(root: cacheRoot)
+        XCTAssertEqual(cache.cachedFolderSample(for: root, directoryModified: 100), [image])
+        XCTAssertNil(cache.cachedFolderSample(for: root, directoryModified: 200))
+    }
+
     func testReenablingDiskKeepsEarlierFolderSamplesInMemoryOnly() {
         let index = DirectoryIndexCache(root: cacheRoot)
         let before = root.appendingPathComponent("before", isDirectory: true)
@@ -337,7 +717,7 @@ extension ThumbnailCacheTests {
         let stamp = ThumbnailCache.stamp(of: photo)
         for edge in 1...80 {
             cache.store(.init(url: photo, pixelSize: edge, image: image,
-                              fileSize: stamp.size, modified: stamp.modified))
+                              stamp: stamp))
         }
         cache.flush()
         XCTAssertEqual(cache.entryCount, 80)
@@ -360,7 +740,7 @@ extension ThumbnailCacheTests {
         for name in names {
             let directory = root.appendingPathComponent(name, isDirectory: true)
             cache.store(.init(url: directory.appendingPathComponent("photo.jpg"), pixelSize: 64,
-                              image: image, fileSize: 42, modified: 1))
+                              image: image, stamp: .init(size: 42, modified: 1)))
             indexes.store([], for: directory)
         }
         cache.flush()

@@ -27,10 +27,16 @@ struct PhotoFilters: Equatable {
 /// 当前目录的拍摄信息视图。缓存跨目录复用，这里只保留当前文件版本，索引与排序无关。
 final class PhotoCatalog {
     struct Files {
-        let items: [MediaItem]
-        let positions: [URL: Int]
-        let photoCount: Int
-        let liveCatalog: LivePhotoCatalog
+        private(set) var items: [MediaItem]
+        private(set) var photoCount: Int
+        private(set) var liveCatalog: LivePhotoCatalog
+
+        /// 从本次枚举到下一份完整清单之间复用位置索引。下标只指向原始快照，
+        /// 不用它访问移除后已压紧的 items。
+        private let indexedItems: [MediaItem]
+        private let positions: [URL: Int]
+        private var removed = Set<URL>()
+        var hasMetadataTargets: Bool { positions.count > removed.count }
 
         init(_ all: [MediaItem]) {
             var positions = [URL: Int]()
@@ -39,15 +45,34 @@ final class PhotoCatalog {
                 positions[item.url] = index
                 if item.isPhoto { count += 1 }
             }
-            self.items = all
+            items = all
+            indexedItems = all
             liveCatalog = LivePhotoCatalog(all)
             self.positions = positions
-            self.photoCount = count
+            photoCount = count
+        }
+
+        func removing(_ dropped: [MediaItem], remaining: [MediaItem]) -> Files {
+            var next = self
+            next.items = remaining
+            var changedMovies = false
+            for item in dropped where item.canHavePhotoMetadata && next.removed.insert(item.url).inserted {
+                if item.isPhoto { next.photoCount -= 1 }
+                else { changedMovies = true }
+            }
+            if changedMovies {
+                next.liveCatalog = LivePhotoCatalog(liveCatalog.movies.filter { !next.removed.contains($0.url) })
+            }
+            return next
+        }
+
+        func item(for url: URL) -> MediaItem? {
+            guard !removed.contains(url), let i = positions[url] else { return nil }
+            return indexedItems[i]
         }
 
         func contains(_ item: MediaItem) -> Bool {
-            guard let i = positions[item.url] else { return false }
-            return items[i].size == item.size && items[i].modifiedInterval == item.modifiedInterval
+            self.item(for: item.url)?.version == item.version
         }
     }
 
@@ -165,7 +190,7 @@ final class PhotoCatalog {
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
     }
 
-    private func reset() {
+    private func reset(keepingMetadata: Bool = false) {
         revision &+= 1
         liveRevision &+= 1
         membershipChanged = true
@@ -181,29 +206,45 @@ final class PhotoCatalog {
         loadingCache = false
         progress = nil
         failure = nil
-        counts = Counts()
-        values.removeAll(keepingCapacity: false)
+        if !keepingMetadata {
+            counts = Counts()
+            values.removeAll(keepingCapacity: false)
+        }
     }
 
-    func replace(with next: Files, directory: URL?, provisional: Bool = false) {
+    func replace(with next: Files, directory: URL?, provisional: Bool = false,
+                 removing dropped: [MediaItem]? = nil) {
         let sameFolder = self.directory == directory
         let changed = !sameFolder || files.items != next.items
-        if changed {
+        let incremental = sameFolder && dropped != nil
+        if sameFolder, let dropped {
+            // 已知仅有删除时，同步扣除少数命中项；未完成的查询仍按新清单续读。
+            let resume = loadingCache || deferredRead
+            reset(keepingMetadata: true)
+            for item in dropped {
+                if let old = values.removeValue(forKey: item.url) { counts.add(old, item: item, by: -1) }
+            }
+            files = next
+            deferredRead = resume
+        } else if changed {
             let prior = files
             let known = values
             reset()
             files = next
             self.directory = directory
             // 同一目录变更时保留版本未变的摘要。避免选中的照片短暂消失又跳回第一张。
-            if sameFolder && !next.positions.isEmpty {
+            if sameFolder && next.hasMetadataTargets {
                 for (url, info) in known {
-                    guard let i = prior.positions[url], next.contains(prior.items[i]) else { continue }
-                    _ = apply(info, to: prior.items[i])
+                    guard let item = prior.item(for: url), next.contains(item) else { continue }
+                    _ = apply(info, to: item)
                 }
             }
+        } else {
+            // 重扫确认了同一份结果，归还删除前保留的索引。
+            files = next
         }
         guard !provisional else { deferredRead = true; return }
-        guard (changed || deferredRead), !next.positions.isEmpty else { return }
+        guard (changed && !incremental || deferredRead), next.hasMetadataTargets else { return }
         deferredRead = false
         let read = Job()
         cacheRead?.cancel()
@@ -216,7 +257,7 @@ final class PhotoCatalog {
             guard !read.cancelled else { return }
             var totals = Counts()
             for (url, info) in cached {
-                if let i = next.positions[url] { totals.add(info, item: next.items[i], by: 1) }
+                if let item = next.item(for: url) { totals.add(info, item: item, by: 1) }
             }
             DispatchQueue.main.async {
                 guard let self, self.cacheRead === read, !read.cancelled else { return }
@@ -228,7 +269,7 @@ final class PhotoCatalog {
                 self.liveRevision &+= 1
                 self.membershipChanged = true
                 for (url, info) in arrived where cached[url] != info {
-                    if let i = next.positions[url] { _ = self.apply(info, to: next.items[i]) }
+                    if let item = next.item(for: url) { _ = self.apply(info, to: item) }
                 }
                 self.loadingCache = false
                 self.onChange?()

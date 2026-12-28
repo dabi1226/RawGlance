@@ -1,7 +1,7 @@
 import Foundation
 
 /// What a directory entry is, decided by extension only: never by opening the file.
-public enum MediaKind: String, CaseIterable, Codable {
+public enum MediaKind: String, CaseIterable, Codable, Sendable {
     case image
     case raw
     case video
@@ -58,8 +58,32 @@ public enum MediaKind: String, CaseIterable, Codable {
     }
 }
 
+/// The attributes shared by thumbnail, poster and metadata caches. Keep the
+/// existing key where a network listing cannot supply a stable file ID.
+public struct MediaVersion: Hashable, Sendable {
+    public let size: Int64
+    public let modified: TimeInterval
+    public let fileID: UInt64
+
+    public init(size: Int64, modified: TimeInterval, fileID: UInt64 = 0) {
+        self.size = size
+        self.modified = modified
+        self.fileID = fileID
+    }
+
+    var cacheKey: String {
+        let base = "\(size)|\(modified.bitPattern)"
+        return fileID == 0 ? base : base + "|id\(fileID)"
+    }
+
+    public func matches(_ current: MediaVersion) -> Bool {
+        size == current.size && abs(modified - current.modified) < 0.000001 &&
+            (fileID == 0 || fileID == current.fileID)
+    }
+}
+
 /// One directory entry, filled from a single bulk attribute call.
-public struct MediaItem: Equatable, Codable {
+public struct MediaItem: Equatable, Codable, Sendable {
     public let url: URL
     public let name: String
     public let kind: MediaKind
@@ -71,6 +95,7 @@ public struct MediaItem: Equatable, Codable {
     public let fileID: UInt64
 
     public var modifiedInterval: TimeInterval { modified.timeIntervalSince1970 }
+    public var version: MediaVersion { MediaVersion(size: size, modified: modifiedInterval, fileID: fileID) }
     /// A directory or an unsupported kind cannot be shown by the preview pipeline.
     public var isDisplayable: Bool { !isDirectory && kind.isDisplayable }
     /// Pictures, video and audio: what the canvas is able to put on screen.
@@ -101,6 +126,17 @@ public struct MediaItem: Equatable, Codable {
 /// with a few thousand photos stalls. `getattrlistbulk` returns up to hundreds of entries,
 /// with all attributes already filled in, per single call.
 public enum MediaEnumerator {
+    /// 仅供后台读取路径使用。命名管道以 .jpg 结尾时，阻塞式打开会一直等写入端。
+    static func isRegularFile(_ url: URL) -> Bool {
+        var info = stat()
+        return url.isFileURL && stat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
+    }
+
+    private static func checkedKind(_ kind: MediaKind, url: URL, regular: Bool, link: Bool) -> MediaKind {
+        // 普通条目不再 stat。仅媒体符号链接需要区分普通目标和特殊设备。
+        if regular || (link && kind.isMedia && isRegularFile(url)) { return kind }
+        return .other
+    }
     /// Ordered as requested: `ATTR_CMN_RETURNED_ATTRS` is always first so the parser can
     /// tell which attributes are actually present.
     /// On local disks the file ID lets a later edit detect a replacement with the
@@ -141,20 +177,13 @@ public enum MediaEnumerator {
     /// 32 KiB (~300 entries) is plenty for folder-collage head sampling without 256 KiB per-folder allocations.
     private static let sampleBufferSize = 32 * 1024
 
-    /// Size of the object-tag field inside a returned entry.
-    ///
-    /// This was measured, not assumed: with four bytes, size and modification time match `stat`
-    /// for every entry on APFS *and* on SMB (the entry's own byte layout agrees — the name
-    /// reference resolves, and the scalar fields land exactly where the kernel wrote them).
-    private static let objTagSize = 4
-
     /// Checks that a directory can still be opened before using its cached listing.
     public static func verifyReadableDirectory(_ directory: URL) throws {
         close(try openDirectory(directory))
     }
 
     private static func openDirectory(_ directory: URL) throws -> Int32 {
-        let fd = open(directory.path, O_RDONLY | O_DIRECTORY, 0)
+        let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0)
         guard fd >= 0 else {
             let code = errno
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [
@@ -179,241 +208,208 @@ public enum MediaEnumerator {
                                      firstBatchSize: Int = 96,
                                      shouldContinue: () -> Bool = { true },
                                      onPartial: (([MediaItem]) -> Void)? = nil) throws -> [MediaItem] {
-        let fd = try openDirectory(directory)
-        defer { close(fd) }
-
-        let resolvedVolume = volume ?? VolumeKind.of(directory)
-        var attrs = makeAttrList(includeID: resolvedVolume == .local || resolvedVolume == .removable)
-        let buffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 8)
-        defer { buffer.deallocate() }
-        var items: [MediaItem] = []
-        items.reserveCapacity(512)
-        let startedAt = CFAbsoluteTimeGetCurrent()
-        var lastPartialAt = startedAt
-        var sentFirstPartial = false
-
-        while true {
-            guard shouldContinue() else { throw CancellationError() }
-            let count = getattrlistbulk(fd, &attrs, buffer, bufferSize, 0)
-            if count == 0 { break }
-            if count < 0 {
-                // Some network filesystems reject bulk enumeration; fall back to Foundation.
-                if items.isEmpty { return try fallbackScan(directory) }
-                break
-            }
-            var entry = buffer
-            for _ in 0..<count {
-                let length = Int(entry.loadUnaligned(fromByteOffset: 0, as: UInt32.self))
-                if length <= 0 { break }
-                if let item = parse(entry: entry, length: length, directory: directory) { items.append(item) }
-                entry += length
-            }
-            if let onPartial, shouldContinue() {
-                let now = CFAbsoluteTimeGetCurrent()
-                let elapsed = now - startedAt
-                if !sentFirstPartial, items.count >= firstBatchSize, elapsed >= 0.035 {
-                    sentFirstPartial = true
-                    lastPartialAt = now
-                    onPartial(items)
-                } else if sentFirstPartial, now - lastPartialAt >= 0.25 {
-                    lastPartialAt = now
-                    onPartial(items)
-                }
-            }
-        }
-        guard shouldContinue() else { throw CancellationError() }
-        if resolvedVolume == .network {
-            return items
-        }
-        return try filterHidden(items, directory: directory)
+        try read(directory, volume: volume, firstBatchSize: firstBatchSize, shouldContinue: shouldContinue,
+                 onPartial: onPartial, readBatch: systemRead)
     }
 
-    /// 只为"挑几张图"而读目录：拿够 `count` 个要的条目就**立刻停手**，不把目录读完。
-    ///
-    /// 文件夹格子的四宫格只要 4 张图，而日期目录动辄上千个文件——整目录扫完实测一个目录要
-    /// 3.1 秒，18 个可见格子就是 12.7 秒。`getattrlistbulk` 本来就是一批一批返回的，所以这里
-    /// 边读边挑，代价从"整个目录"降到"够用的那几批"。
-    ///
-    /// 两点取舍：
-    /// * 选出来的是**文件系统顺序的前几个**候选，不是全目录里最稳定的那几个。拼贴只要求
-    ///   稳定（同一目录每次同样的四张），不要求穷举，所以这个偏差是划算的。
-    /// * 默认不查隐藏位：查隐藏位要再开一次目录、把整个目录重读一遍（`filterHidden`），
-    ///   那就把早停省下来的时间全花回去了。点开头的文件在解析阶段已经被丢掉。
-    public static func sample(_ directory: URL, count: Int,
+    /// 拼贴只取文件系统顺序的前几张静态图。默认跳过额外的隐藏位扫描，点文件始终排除。
+    public static func sample(_ directory: URL, count: Int, volume: VolumeKind = .unknown,
                               skippingHidden: Bool = true,
                               shouldContinue: () -> Bool = { true }) throws -> [MediaItem] {
         guard count > 0 else { return [] }
+        return try read(directory, volume: volume, sampleLimit: count, skipFlags: skippingHidden,
+                        shouldContinue: shouldContinue, readBatch: systemRead)
+    }
+
+    typealias BatchReader = (Int32, inout attrlist, UnsafeMutableRawPointer, Int) -> Int32
+
+    private static func systemRead(_ fd: Int32, _ attrs: inout attrlist,
+                                   _ buffer: UnsafeMutableRawPointer, _ capacity: Int) -> Int32 {
+        getattrlistbulk(fd, &attrs, buffer, capacity, 0)
+    }
+
+    /// 清单和拼贴共用相同的错误、取消与边界检查。读取中断绝不能把半份清单写进缓存。
+    static func read(_ directory: URL, volume: VolumeKind?, sampleLimit: Int? = nil,
+                     skipFlags: Bool = false, firstBatchSize: Int = 96,
+                     shouldContinue: () -> Bool = { true }, onPartial: (([MediaItem]) -> Void)? = nil,
+                     readBatch: BatchReader) throws -> [MediaItem] {
         guard shouldContinue() else { throw CancellationError() }
-        let fd = open(directory.path, O_RDONLY | O_DIRECTORY, 0)
-        guard fd >= 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [
-                NSLocalizedDescriptionKey: L("无法打开目录（%@）", String(cString: strerror(errno)))
-            ])
-        }
-        defer { close(fd) }
-
-        var attrs = makeAttrList()
-        let buffer = UnsafeMutableRawPointer.allocate(byteCount: sampleBufferSize, alignment: 8)
-        defer { buffer.deallocate() }
-        var found: [MediaItem] = []
-        found.reserveCapacity(count)
-
-        while found.count < count {
-            guard shouldContinue() else { throw CancellationError() }
-            let batch = getattrlistbulk(fd, &attrs, buffer, sampleBufferSize, 0)
-            if batch == 0 { break }
-            if batch < 0 {
-                // 批量枚举不被支持的网络文件系统：退回 Foundation，仍然只取前 count 个。
-                if found.isEmpty { return Array(try fallbackScan(directory).prefix(count)) }
-                break
+        let resolved = volume ?? VolumeKind.of(directory)
+        let attrs = makeAttrList(includeID: resolved == .local || resolved == .removable)
+        var items = [MediaItem]()
+        items.reserveCapacity(min(512, max(0, sampleLimit ?? 512)))
+        var lastPartial = CFAbsoluteTimeGetCurrent()
+        var first = true
+        let supported = try batches(in: directory, attributes: attrs,
+                                    capacity: sampleLimit == nil ? bufferSize : sampleBufferSize,
+                                    shouldContinue: shouldContinue, readBatch: readBatch, afterBatch: {
+            guard let onPartial, items.count >= firstBatchSize, shouldContinue() else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            guard now - lastPartial >= (first ? 0.035 : 0.25) else { return }
+            first = false
+            lastPartial = now
+            onPartial(items)
+        }) { record in
+            guard let item = try record.item(in: directory) else { return true }
+            if let limit = sampleLimit {
+                guard item.kind == .image || item.kind == .raw else { return true }
+                items.append(item)
+                return items.count < limit
             }
-            var entry = buffer
-            for _ in 0..<batch {
-                let length = Int(entry.loadUnaligned(fromByteOffset: 0, as: UInt32.self))
-                if length <= 0 { break }
-                if let item = parse(entry: entry, length: length, directory: directory),
-                   !item.isDirectory, item.kind == .image || item.kind == .raw {
-                    found.append(item)
-                    if found.count >= count { break }
-                }
-                entry += length
-            }
+            items.append(item)
+            return true
         }
-        guard !skippingHidden else { return found }
-        return try filterHidden(found, directory: directory)
-    }
+        guard shouldContinue() else { throw CancellationError() }
+        guard supported else {
+            return try fallbackScan(directory, sampleLimit: sampleLimit, shouldContinue: shouldContinue)
+        }
+        guard !skipFlags, resolved != .network, !items.isEmpty else { return items }
 
-    /// Second pass over the directory, asking only for `ATTR_CMN_FLAGS`.
-    ///
-    /// A separate call is the whole point: `FILEID` and `FLAGS` are each correct alone but the
-    /// macOS SMB client returns both wrong when they share one `getattrlistbulk` request, which
-    /// silently hid half the files on a network volume. Hidden entries are matched by name, and
-    /// the pass is skipped entirely when nothing needs dropping.
-    private static func filterHidden(_ items: [MediaItem], directory: URL) throws -> [MediaItem] {
-        let fd = open(directory.path, O_RDONLY | O_DIRECTORY, 0)
-        guard fd >= 0 else { return items }
-        defer { close(fd) }
-        var attrs = makeFlagAttrList()
-        let buffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 8)
-        defer { buffer.deallocate() }
+        // FILEID 和 FLAGS 在部分 SMB 上合并请求会导致两者都错。网络卷不额外重扫。
         var hidden = Set<String>()
+        let flagsAvailable = try batches(in: directory, attributes: makeFlagAttrList(), capacity: bufferSize,
+                                         shouldContinue: shouldContinue, readBatch: readBatch) { record in
+            guard let name = try record.name(), record.has(ATTR_CMN_FLAGS) else { return true }
+            if try record.take(UInt32.self) & UInt32(UF_HIDDEN) != 0 { hidden.insert(name) }
+            return true
+        }
+        guard flagsAvailable else {
+            return try fallbackScan(directory, sampleLimit: sampleLimit, shouldContinue: shouldContinue)
+        }
+        return hidden.isEmpty ? items : items.filter { !hidden.contains($0.name) }
+    }
+
+    /// false 仅表示文件系统不支持首个请求。已经开始枚举的目录在出错时不能当作正常 EOF。
+    private static func batches(in directory: URL, attributes: attrlist, capacity: Int,
+                                shouldContinue: () -> Bool, readBatch: BatchReader,
+                                afterBatch: () -> Void = {}, visit: (inout Record) throws -> Bool) throws -> Bool {
+        guard shouldContinue() else { throw CancellationError() }
+        let fd = try openDirectory(directory)
+        defer { close(fd) }
+        var attrs = attributes
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: capacity, alignment: 8)
+        defer { buffer.deallocate() }
+        var started = false
         while true {
-            let count = getattrlistbulk(fd, &attrs, buffer, bufferSize, 0)
-            if count <= 0 { break }
-            var entry = buffer
-            for _ in 0..<count {
-                let length = Int(entry.loadUnaligned(fromByteOffset: 0, as: UInt32.self))
-                if length <= 0 { break }
-                let cursor = entry + 4 + MemoryLayout<attribute_set_t>.size
-                let returned = (entry + 4).loadUnaligned(as: attribute_set_t.self)
-                var offset = 0
-                var name: String?
-                if returned.commonattr & attrgroup_t(ATTR_CMN_NAME) != 0 {
-                    let reference = cursor.loadUnaligned(fromByteOffset: offset, as: attrreference_t.self)
-                    let base = cursor + offset + Int(reference.attr_dataoffset)
-                    name = String(cString: base.assumingMemoryBound(to: CChar.self))
-                    offset += MemoryLayout<attrreference_t>.size
-                }
-                if returned.commonattr & attrgroup_t(ATTR_CMN_FLAGS) != 0, let name,
-                   cursor.loadUnaligned(fromByteOffset: offset, as: UInt32.self) & UInt32(UF_HIDDEN) != 0 {
-                    hidden.insert(name)
-                }
-                entry += length
+            guard shouldContinue() else { throw CancellationError() }
+            let count = readBatch(fd, &attrs, buffer, capacity)
+            if count == 0 { return true }
+            if count < 0 {
+                let code = errno
+                if code == EINTR { continue }
+                if !started && [ENOTSUP, EOPNOTSUPP, EINVAL, ENOSYS, ENOTTY].contains(code) { return false }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [NSFilePathErrorKey: directory.path])
             }
+            started = true
+            var offset = 0
+            for _ in 0..<count {
+                var entry = try Record(buffer + offset, available: capacity - offset)
+                if try !visit(&entry) { return true }
+                offset += entry.length
+            }
+            afterBatch()
         }
-        guard !hidden.isEmpty else { return items }
-        return items.filter { !hidden.contains($0.name) }
     }
 
-    /// Walks one raw entry: the 4-byte entry length, then an `attribute_set_t` with the returned
-    /// bitmaps, then every requested attribute in request order, already naturally aligned.
-    ///
-    /// Two layout traps, both verified against `stat` on a real directory:
-    /// * `MemoryLayout<attribute_set_t>.size` is 20 here (three 32-bit bitmaps plus four bytes of
-    ///   tail padding), and the kernel writes that same 20-byte struct, so the attribute area
-    ///   begins at `4 + 20`. The name reference is resolved from that origin.
-    /// * No extra padding is inserted between attributes: `timespec` contributes 16 bytes and the
-    ///   attribute after it starts immediately. Adding alignment of our own shifts every later
-    ///   field by four bytes and silently corrupts size/mtime, so the walk stays byte-exact.
-    private static func parse(entry: UnsafeMutableRawPointer, length: Int, directory: URL) -> MediaItem? {
-        let cursor = entry + 4 + MemoryLayout<attribute_set_t>.size
-        let returned = (entry + 4).loadUnaligned(as: attribute_set_t.self)
-        let common = returned.commonattr
-        var offset = 0
-        func has(_ attribute: Int32) -> Bool { common & attrgroup_t(attribute) != 0 }
+    /// Attributes are packed in bit order without natural alignment. The name
+    /// reference is relative to its own address, not the start of the record.
+    private struct Record {
+        let base: UnsafeRawPointer
+        let length: Int
+        let returned: attribute_set_t
+        var cursor = 4 + MemoryLayout<attribute_set_t>.size
 
-        var name: String?
-        var objType: fsobj_type_t = 0
-        var modified = Date(timeIntervalSince1970: 0)
-        var created = Date(timeIntervalSince1970: 0)
-        var size: Int64 = 0
-        var isDirectory = false
-
-        if has(ATTR_CMN_NAME) {
-            let reference = cursor.loadUnaligned(fromByteOffset: offset, as: attrreference_t.self)
-            let base = cursor + offset + Int(reference.attr_dataoffset)
-            name = String(cString: base.assumingMemoryBound(to: CChar.self))
-            offset += MemoryLayout<attrreference_t>.size
-        }
-        if has(ATTR_CMN_OBJTYPE) {
-            objType = cursor.loadUnaligned(fromByteOffset: offset, as: fsobj_type_t.self)
-            offset += MemoryLayout<fsobj_type_t>.size
-        }
-        if has(ATTR_CMN_OBJTAG) {
-            // Four bytes on APFS and SMB; confirmed against stat in the enumeration tests.
-            offset += Self.objTagSize
-        }
-        // Attributes are packed in bit order: creation time precedes modification time.
-        // Swapping these went unnoticed when both fell in the same second, but broke
-        // versioned cache hits and failed to notice later edits.
-        // Use Foundation's reference epoch before adding nanos, matching FileManager exactly;
-        // adding to the larger Unix timestamp first can differ by one floating-point ULP.
-        if has(ATTR_CMN_CRTIME) {
-            let seconds = cursor.loadUnaligned(fromByteOffset: offset, as: Int64.self)
-            let nanos = cursor.loadUnaligned(fromByteOffset: offset + 8, as: Int64.self)
-            created = Date(timeIntervalSinceReferenceDate: TimeInterval(seconds) - Date.timeIntervalBetween1970AndReferenceDate + TimeInterval(nanos) / 1_000_000_000)
-            offset += 16
-        }
-        if has(ATTR_CMN_MODTIME) {
-            let seconds = cursor.loadUnaligned(fromByteOffset: offset, as: Int64.self)
-            let nanos = cursor.loadUnaligned(fromByteOffset: offset + 8, as: Int64.self)
-            modified = Date(timeIntervalSinceReferenceDate: TimeInterval(seconds) - Date.timeIntervalBetween1970AndReferenceDate + TimeInterval(nanos) / 1_000_000_000)
-            offset += 16
-        }
-        var fileID: UInt64 = 0
-        if has(ATTR_CMN_FILEID) {
-            fileID = cursor.loadUnaligned(fromByteOffset: offset, as: UInt64.self)
-            offset += MemoryLayout<UInt64>.size
-        }
-        if returned.fileattr & attrgroup_t(ATTR_FILE_DATALENGTH) != 0 {
-            size = cursor.loadUnaligned(fromByteOffset: offset, as: Int64.self)
-            offset += MemoryLayout<Int64>.size
+        init(_ base: UnsafeRawPointer, available: Int) throws {
+            guard available >= 4 else { throw POSIXError(.EIO) }
+            let length = Int(base.loadUnaligned(as: UInt32.self))
+            guard length >= 4 + MemoryLayout<attribute_set_t>.size, length <= available else { throw POSIXError(.EIO) }
+            self.base = base
+            self.length = length
+            returned = base.loadUnaligned(fromByteOffset: 4, as: attribute_set_t.self)
         }
 
-        guard let name, !name.isEmpty, name != ".DS_Store" else { return nil }
-        // Dotfiles are skipped here; the `UF_HIDDEN` bit is applied by the second pass, because
-        // asking for it in this call would corrupt the values (see `makeAttrList`).
-        if name.hasPrefix(".") { return nil }
-        isDirectory = objType == UInt32(bitPattern: Int32(VDIR.rawValue))
-        let kind = isDirectory ? MediaKind.other : MediaKind(extension: (name as NSString).pathExtension)
-        return MediaItem(url: directory.appendingPathComponent(name), name: name, kind: kind,
-            isDirectory: isDirectory, size: isDirectory ? 0 : size,
-            modified: modified, created: created, fileID: fileID)
+        func has(_ attribute: Int32) -> Bool { returned.commonattr & attrgroup_t(attribute) != 0 }
+
+        mutating func take<T>(_ type: T.Type) throws -> T {
+            let size = MemoryLayout<T>.size
+            guard size <= length - cursor else { throw POSIXError(.EIO) }
+            defer { cursor += size }
+            return base.loadUnaligned(fromByteOffset: cursor, as: type)
+        }
+
+        mutating func name() throws -> String? {
+            guard has(ATTR_CMN_NAME) else { return nil }
+            let start = cursor
+            let ref = try take(attrreference_t.self)
+            let offset = start + Int(ref.attr_dataoffset)
+            let size = Int(ref.attr_length)
+            guard offset >= cursor, size > 0, offset + size <= length,
+                  base.load(fromByteOffset: offset + size - 1, as: UInt8.self) == 0 else { throw POSIXError(.EIO) }
+            let bytes = UnsafeRawBufferPointer(start: base + offset, count: size - 1)
+            if bytes.first == 46 || bytes.isEmpty { return nil }
+            guard let name = String(bytes: bytes, encoding: .utf8),
+                  !name.utf8.contains(0), !name.utf8.contains(47) else { throw POSIXError(.EILSEQ) }
+            return name
+        }
+
+        mutating func date() throws -> Date {
+            // Match FileManager's reference epoch arithmetic to the last fraction of a second.
+            let time = try take(timespec.self)
+            return Date(timeIntervalSinceReferenceDate: Double(time.tv_sec) - Date.timeIntervalBetween1970AndReferenceDate
+                        + Double(time.tv_nsec) / 1_000_000_000)
+        }
+
+        mutating func item(in directory: URL) throws -> MediaItem? {
+            guard let name = try name() else { return nil }
+            let type = has(ATTR_CMN_OBJTYPE) ? try take(fsobj_type_t.self) : 0
+            if has(ATTR_CMN_OBJTAG) { _ = try take(UInt32.self) }
+            let created = has(ATTR_CMN_CRTIME) ? try date() : Date(timeIntervalSince1970: 0)
+            let modified = has(ATTR_CMN_MODTIME) ? try date() : Date(timeIntervalSince1970: 0)
+            let id = has(ATTR_CMN_FILEID) ? try take(UInt64.self) : 0
+            let size = returned.fileattr & attrgroup_t(ATTR_FILE_DATALENGTH) != 0 ? try take(Int64.self) : 0
+            let folder = type == UInt32(bitPattern: Int32(VDIR.rawValue))
+            let url = directory.appendingPathComponent(name, isDirectory: folder)
+            let candidate = folder ? MediaKind.other : MediaKind(extension: (name as NSString).pathExtension)
+            let kind = MediaEnumerator.checkedKind(candidate, url: url, regular: type == 0 || type == UInt32(VREG.rawValue),
+                                                   link: type == UInt32(VLNK.rawValue))
+            return MediaItem(url: url, name: name, kind: kind,
+                             isDirectory: folder, size: folder ? 0 : size, modified: modified, created: created, fileID: id)
+        }
     }
 
-    /// Used when the filesystem has no `getattrlistbulk` (some network mounts).
-    private static func fallbackScan(_ directory: URL) throws -> [MediaItem] {
-        let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey, .creationDateKey, .isHiddenKey, .fileResourceIdentifierKey]
-        let entries = try FileManager.default.contentsOfDirectory(at: directory,
-            includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])
-        return entries.compactMap { url in
-            guard let values = try? url.resourceValues(forKeys: Set(keys)) else { return nil }
-            let isDirectory = values.isDirectory == true
-            return MediaItem(url: url, name: url.lastPathComponent,
-                kind: isDirectory ? .other : MediaKind(extension: url.pathExtension),
-                isDirectory: isDirectory, size: Int64(values.fileSize ?? 0),
+    /// A non-bulk volume must obey the same still-only sampling and cancellation
+    /// contract. Do not materialize an entire tree just to choose four pictures.
+    private static func fallbackScan(_ directory: URL, sampleLimit: Int?,
+                                     shouldContinue: () -> Bool) throws -> [MediaItem] {
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey,
+                                         .fileSizeKey, .contentModificationDateKey, .creationDateKey]
+        var failure: Error?
+        guard let entries = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: Array(keys),
+            options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants], errorHandler: { _, error in
+                failure = error
+                return false
+            }) else { throw CocoaError(.fileReadUnknown) }
+        var items = [MediaItem]()
+        while shouldContinue() {
+            guard let url = entries.nextObject() as? URL else {
+                if let failure { throw failure }
+                return items
+            }
+            let candidate = MediaKind(extension: url.pathExtension)
+            if sampleLimit != nil && candidate != .image && candidate != .raw { continue }
+            let values = try url.resourceValues(forKeys: keys)
+            let folder = values.isDirectory == true
+            let link = values.isSymbolicLink == true
+            let kind = Self.checkedKind(candidate, url: url, regular: !folder && !link && values.isRegularFile != false,
+                                        link: link)
+            if sampleLimit != nil && (folder || kind == .other) { continue }
+            let name = url.lastPathComponent
+            items.append(MediaItem(url: directory.appendingPathComponent(name, isDirectory: folder), name: name,
+                kind: folder ? .other : kind, isDirectory: folder, size: folder ? 0 : Int64(values.fileSize ?? 0),
                 modified: values.contentModificationDate ?? Date(timeIntervalSince1970: 0),
-                created: values.creationDate ?? Date(timeIntervalSince1970: 0), fileID: 0)
+                created: values.creationDate ?? Date(timeIntervalSince1970: 0), fileID: 0))
+            if items.count == sampleLimit { return items }
         }
+        throw CancellationError()
     }
 }

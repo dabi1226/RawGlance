@@ -11,9 +11,13 @@ public final class DecodedPreview {
     public let isQuick: Bool
 
     public let metadata: PhotoMetadata?
+    /// ImageIO's original raster size, after orientation. A thumbnail or
+    /// converted preview alone cannot tell us the dimensions of its source.
+    public let sourcePixelSize: CGSize?
 
-    public init(image: CGImage, isQuick: Bool = false, metadata: PhotoMetadata? = nil) {
+    public init(image: CGImage, isQuick: Bool = false, metadata: PhotoMetadata? = nil, sourcePixelSize: CGSize? = nil) {
         self.metadata = metadata
+        self.sourcePixelSize = sourcePixelSize
         self.image = image
         self.isQuick = isQuick
     }
@@ -22,6 +26,9 @@ public final class DecodedPreview {
 public enum PreviewDecoder {
     public static func decode(url: URL, maxPixelSize: Int) throws -> DecodedPreview {
         try autoreleasepool {
+            guard MediaEnumerator.isRegularFile(url) else {
+                throw failure(L("无法读取图片（文件可能已移动或网络已断开）"))
+            }
             let cacheOff = [kCGImageSourceShouldCache: false] as CFDictionary
             let urlSource = CGImageSourceCreateWithURL(url as CFURL, cacheOff)
             if let urlSource, let decoded = try decode(source: urlSource, maxPixelSize: maxPixelSize) {
@@ -47,10 +54,8 @@ public enum PreviewDecoder {
         guard CGImageSourceGetCount(source) > 0 else { return nil }
         // Bound the output allocation even for square images at a high zoom level.
         let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-        let width = (properties?[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue ?? 1
-        let height = (properties?[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue ?? 1
-        let ratio = max(width, height) / max(1, min(width, height))
-        let boundedEdge = min(max(1, maxPixelSize), Int(sqrt(24_000_000 * ratio)))
+        let original = properties.flatMap(sourcePixelSize)
+        let boundedEdge = min(max(1, maxPixelSize), maximumEdge(for: original))
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -61,10 +66,26 @@ public enum PreviewDecoder {
         else { return nil }
         let metadata = properties.map { PhotoMetadata(properties: $0) }
         if thumbnail.colorSpace?.name == CGColorSpace.sRGB, thumbnail.bitsPerComponent == 8 {
-            return DecodedPreview(image: thumbnail, metadata: metadata)
+            return DecodedPreview(image: thumbnail, metadata: metadata, sourcePixelSize: original)
         }
         let resized = try resize(image: thumbnail, maxPixelSize: boundedEdge)
-        return DecodedPreview(image: resized.image, metadata: metadata)
+        return DecodedPreview(image: resized.image, metadata: metadata, sourcePixelSize: original)
+    }
+
+    private static func sourcePixelSize(_ properties: [CFString: Any]) -> CGSize? {
+        guard let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+              width > 0, height > 0 else { return nil }
+        let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        return (5...8).contains(orientation)
+            ? CGSize(width: height, height: width) : CGSize(width: width, height: height)
+    }
+
+    public static func maximumEdge(for size: CGSize?) -> Int {
+        guard let size, size.width.isFinite, size.height.isFinite,
+              size.width > 0, size.height > 0 else { return Int(sqrt(24_000_000.0)) }
+        let ratio = max(size.width, size.height) / max(1, min(size.width, size.height))
+        return Int(min(CGFloat(Int32.max), sqrt(24_000_000 * ratio)))
     }
 
     /// Independent storage prevents thumbnails from retaining the full preview bitmap.

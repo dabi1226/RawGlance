@@ -592,6 +592,31 @@ final class CoreRegressionTests: XCTestCase {
         XCTAssertTrue(raw.contains("File Name") || raw.contains("FileName"), "原始输出应当是 CLI 版式")
     }
 
+    func testExifToolDrainsWarningsBeforeOutputCloses() {
+        let output = Pipe(), errors = Pipe()
+        let warnings = Data(repeating: 97, count: 512 * 1024)
+        let json = Data("[]".utf8)
+        let complete = expectation(description: "标准错误超过管道容量不应堵住标准输出")
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { complete.fulfill() }
+            do {
+                let result = try ExifTool.readPipes(output: output.fileHandleForReading,
+                                                   error: errors.fileHandleForReading)
+                XCTAssertEqual(result.0, json)
+                XCTAssertEqual(result.1, warnings)
+            } catch { XCTFail(error.localizedDescription) }
+        }
+        DispatchQueue.global(qos: .utility).async {
+            do {
+                try errors.fileHandleForWriting.write(contentsOf: warnings)
+                try output.fileHandleForWriting.write(contentsOf: json)
+                try errors.fileHandleForWriting.close()
+                try output.fileHandleForWriting.close()
+            } catch { XCTFail(error.localizedDescription) }
+        }
+        wait(for: [complete], timeout: 3)
+    }
+
     func testMetadataStoreCachesAndNeverBlocksTheCaller() throws {
         try XCTSkipUnless(ExifTool.isAvailable, "exiftool 未安装，跳过元数据缓存断言")
         let exifFixture = root.appendingPathComponent("exif-store.jpg")

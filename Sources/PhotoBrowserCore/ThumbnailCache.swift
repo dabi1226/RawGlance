@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import ImageIO
 import SQLite3
 import UniformTypeIdentifiers
@@ -17,12 +18,9 @@ public struct CacheMutationResult: Sendable {
 
     /// 已被系统回收的文件无需再清理，也不计入本次释放量。
     @discardableResult
-    mutating func removeFile(_ file: URL) -> Bool {
+    mutating func removeFile(_ file: CacheFile) -> Bool {
         do {
-            try FileManager.default.removeItem(at: file)
-            return true
-        } catch CocoaError.fileNoSuchFile, CocoaError.fileReadNoSuchFile {
-            return false
+            return try file.remove()
         } catch {
             recordFailure(L("无法清理缓存文件（%@）", error.localizedDescription))
             return false
@@ -43,7 +41,7 @@ public struct CacheMutationResult: Sendable {
 /// - One SQLite table (`cached_images`) registers what exists; the pictures themselves are JPEGs
 ///   sharded under `thumbs/`.
 /// - The key is a hash of the source's *identity as it was just enumerated* — path, size,
-///   modification time, the requested pixel size and the renderer version. Nothing here can list a
+///   modification time, available file ID, the requested pixel size and the renderer version. Nothing here can list a
 ///   directory, and nothing here may be used to decide what a directory contains: a hit only ever
 ///   answers "this exact file, at this exact version, was already decoded at this exact size".
 /// - Lookups are indexed point queries. Reads, decodes and encodes happen outside the transaction.
@@ -85,22 +83,20 @@ public final class ThumbnailCache {
         /// launch from treating it as the finished decode.
         public let source: ThumbnailSource
         /// What the file looked like when the picture was made.
-        public let fileSize: Int64
-        public let modified: TimeInterval
+        public let stamp: MediaVersion
         public let sourceDimensions: (width: Int, height: Int)?
         /// Which of the two sizes this is. Registered so the table can say what a row is for, and
         /// so reclamation can prefer dropping the expensive large one first.
         public let purpose: ThumbnailTier
 
         public init(url: URL, pixelSize: Int, image: CGImage, source: ThumbnailSource = .full,
-                    fileSize: Int64, modified: TimeInterval, sourceDimensions: (width: Int, height: Int)? = nil,
+                    stamp: MediaVersion, sourceDimensions: (width: Int, height: Int)? = nil,
                     purpose: ThumbnailTier? = nil) {
             self.url = url
             self.pixelSize = pixelSize
             self.image = image
             self.source = source
-            self.fileSize = fileSize
-            self.modified = modified
+            self.stamp = stamp
             self.sourceDimensions = sourceDimensions
             // The size decides the purpose; callers that already know it can say so.
             self.purpose = purpose ?? (pixelSize > ThumbnailTier.small.pixels ? .large : .small)
@@ -111,18 +107,16 @@ public final class ThumbnailCache {
     /// enumeration result.
     public struct Key: Hashable {
         public let path: String
-        public let fileSize: Int64
-        public let modified: TimeInterval
+        public let stamp: MediaVersion
         public let pixelSize: Int
 
         public init(url: URL, pixelSize: Int) {
             self.init(url: url, pixelSize: pixelSize, stamp: ThumbnailCache.stamp(of: url))
         }
 
-        public init(url: URL, pixelSize: Int, stamp: (size: Int64, modified: TimeInterval)) {
+        public init(url: URL, pixelSize: Int, stamp: MediaVersion) {
             self.path = url.standardizedFileURL.path
-            self.fileSize = stamp.size
-            self.modified = stamp.modified
+            self.stamp = stamp
             self.pixelSize = pixelSize
         }
     }
@@ -134,13 +128,13 @@ public final class ThumbnailCache {
     /// on a file rewritten from 97924 to 26232 bytes, the same `URL` kept reporting 97924 while
     /// `stat` reported the new size — which would have made an edited photo keep its old thumbnail,
     /// because the key never changed.
-    public static func stamp(of url: URL) -> (size: Int64, modified: TimeInterval) {
+    public static func stamp(of url: URL) -> MediaVersion {
         guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else {
-            return (-1, -1)
+            return MediaVersion(size: -1, modified: -1)
         }
         let size = (attributes[.size] as? NSNumber)?.int64Value ?? -1
         let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? -1
-        return (size, modified)
+        return MediaVersion(size: size, modified: modified, fileID: (attributes[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0)
     }
 
     /// `SQLITE_TRANSIENT`, which Swift cannot import from the C header because it is a macro.
@@ -179,7 +173,8 @@ public final class ThumbnailCache {
         guard let object = UserDefaults.standard.object(forKey: limitDefaultsKey) as? NSNumber else {
             return defaultLimitGiB
         }
-        return max(0, object.intValue)
+        let value = max(0, object.intValue)
+        return value <= Int64.max / 1_073_741_824 ? value : defaultLimitGiB
     }
 
     public static var isDiskPersistenceEnabled: Bool {
@@ -232,7 +227,7 @@ public final class ThumbnailCache {
 
         init(_ item: MediaItem) {
             path = item.url.standardizedFileURL.path
-            version = "\(item.size)|\(item.modifiedInterval.bitPattern)"
+            version = item.version.cacheKey
         }
 
         init(path: String, version: String) {
@@ -386,7 +381,8 @@ public final class ThumbnailCache {
             guard !self.pendingMetadata.isEmpty else { return }
             let updates = Array(self.pendingMetadata.values)
             self.pendingMetadata.removeAll(keepingCapacity: true)
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
                 NotificationCenter.default.post(name: Self.photoMetadataDidChange, object: self,
                                                 userInfo: ["updates": updates])
             }
@@ -409,7 +405,8 @@ public final class ThumbnailCache {
             memoryMetadata.removeAll()
             pendingMetadata.removeAll()
         }
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
             NotificationCenter.default.post(name: Self.photoMetadataDidClear, object: self,
                                             userInfo: directory.map { ["directory": $0] })
         }
@@ -429,17 +426,20 @@ public final class ThumbnailCache {
         // free for the next lookup.
         var result: Hit?
         reads.sync {
-            let file = thumbsRoot.appendingPathComponent(registration.relativePath)
+            guard let file = tile(for: registration.key, path: registration.relativePath) else {
+                drop(registration)
+                return
+            }
             // Older builds could cache the transparent tail of a partial JPEG decode as PNG.
             // Confirm the source for these entries so transparent files keep their own cache.
-            if file.pathExtension == "png" {
+            if file.name.hasSuffix(".png") {
                 let original = URL(fileURLWithPath: key.path, isDirectory: false)
                 if Self.jpegExtensions.contains(original.pathExtension.lowercased()) {
                     guard let header = ThumbnailDecoder.readHead(url: original, limit: 3),
                           header.count == 3, !ThumbnailDecoder.isJPEG(header) else { return }
                 }
             }
-            guard let data = try? Data(contentsOf: file, options: [.mappedIfSafe]),
+            guard let data = try? file.read(),
                   let source = CGImageSourceCreateWithData(data as CFData, nil),
                   let image = CGImageSourceCreateImageAtIndex(source, 0, [
                       kCGImageSourceShouldCacheImmediately: true
@@ -447,7 +447,7 @@ public final class ThumbnailCache {
                   image.width == registration.width, image.height == registration.height else {
                 // The registration outlived its picture: drop it rather than hand back nothing
                 // forever.
-                drop(key: registration.key, relativePath: registration.relativePath, bytes: nil)
+                drop(registration)
                 return
             }
             touch(key: registration.key)
@@ -475,7 +475,7 @@ public final class ThumbnailCache {
             let larger = exact == nil ? query(columns + "WHERE source_path_hash = ? AND source_version = ? "
                 + "AND renderer_version = ? AND origin != 'embedded' AND MAX(pixel_width, pixel_height) >= ? "
                 + "ORDER BY pixel_width * pixel_height ASC LIMIT 1",
-                bind: [hash(of: key.path), "\(key.fileSize)|\(String(key.modified.bitPattern))",
+                bind: [hash(of: key.path), key.stamp.cacheKey,
                        Self.rendererVersion, key.pixelSize]) : nil
             guard let row = exact ?? larger else { return }
             // SQLite hands integers back as `Int64`; reading them as `Int` silently failed every
@@ -497,14 +497,16 @@ public final class ThumbnailCache {
     }
 
     /// Removes a registration and its picture, from any thread.
-    private func drop(key: String, relativePath: String, bytes: Int64?) {
+    private func drop(_ registration: Registration) {
         queue.async { [weak self] in
             guard let self else { return }
-            let allocated = bytes ?? (self.query("SELECT allocated_bytes FROM cached_images "
-                                                 + "WHERE file_key = ?", bind: [key])?[0] as? Int64) ?? 0
-            self.subtract(allocated)
-            self.execute("DELETE FROM cached_images WHERE file_key = ?", bind: [key])
-            try? FileManager.default.removeItem(at: self.thumbsRoot.appendingPathComponent(relativePath))
+            let key = registration.key, path = registration.relativePath
+            guard !self.stateLock.withLock({ self.pendingWriteKeys.contains(key) }),
+                  let bytes = self.query("SELECT allocated_bytes FROM cached_images WHERE file_key = ? AND cache_path = ?",
+                                         bind: [key, path])?[0] as? Int64,
+                  self.execute("DELETE FROM cached_images WHERE file_key = ?", bind: [key]) else { return }
+            self.subtract(max(0, bytes))
+            _ = try? self.tile(for: key, path: path)?.remove()
         }
     }
 
@@ -541,10 +543,11 @@ public final class ThumbnailCache {
     /// Queues a picture for storage. Returns immediately: writing must never be on the path that
     /// puts a thumbnail on screen.
     /// Test hook: how many pictures were handed over, and how many reached the table.
-    public private(set) var storeRequests = 0
-    public private(set) var storeWrites = 0
-    public private(set) var storeEncodeFailures = 0
-    public private(set) var storeWriteFailures = 0
+    private var counters = (requests: 0, writes: 0, encodeFailures: 0, writeFailures: 0)
+    public var storeRequests: Int { stateLock.withLock { counters.requests } }
+    public var storeWrites: Int { stateLock.withLock { counters.writes } }
+    public var storeEncodeFailures: Int { stateLock.withLock { counters.encodeFailures } }
+    public var storeWriteFailures: Int { stateLock.withLock { counters.writeFailures } }
 
     // Queued encodes retain whole decoded images. Bound the backlog separately
     // and drop optional image writes instead of stalling a view under pressure.
@@ -563,16 +566,17 @@ public final class ThumbnailCache {
     public func store(_ entry: Entry) {
         // Encoding on the caller's thread would be paid by the scroll; the queue does both.
         let key = hash(of: Key(url: entry.url, pixelSize: entry.pixelSize,
-                              stamp: (entry.fileSize, entry.modified)))
-        let cost = entry.image.bytesPerRow * entry.image.height
+                              stamp: entry.stamp))
+        let (cost, overflow) = entry.image.bytesPerRow.multipliedReportingOverflow(by: entry.image.height)
+        guard !overflow else { return }
         stateLock.lock()
         guard byteLimit > 0 else {
             stateLock.unlock()
             return
         }
-        storeRequests += 1
+        counters.requests += 1
         let limit = pressure == .normal ? normalWriteLimit : 24 * 1024 * 1024
-        guard pressure != .critical, !pendingWriteKeys.contains(key), pendingWriteBytes + cost <= limit else {
+        guard pressure != .critical, !pendingWriteKeys.contains(key), cost <= limit - pendingWriteBytes else {
             stateLock.unlock(); return
         }
         pendingWriteKeys.insert(key); pendingWriteBytes += cost
@@ -599,21 +603,18 @@ public final class ThumbnailCache {
         let disabled = byteLimit <= 0 || pressure == .critical
         stateLock.unlock()
         guard !disabled else { return }
-        guard let data = ThumbnailCache.encode(entry.image) else {
-            storeEncodeFailures += 1
+        guard let (data, suffix) = Self.encodeTile(entry.image) else {
+            stateLock.withLock { counters.encodeFailures += 1 }
             return
         }
         let key = hash(of: Key(url: entry.url, pixelSize: entry.pixelSize,
-                              stamp: (entry.fileSize, entry.modified)))
-        let relative = relativePath(for: key).replacingOccurrences(of: ".jpg", with: Self.hasAlpha(entry.image) ? ".png" : ".jpg")
-        let destination = thumbsRoot.appendingPathComponent(relative)
+                              stamp: entry.stamp))
+        let relative = relativePath(for: key, suffix: suffix)
+        guard let destination = tile(for: key, path: relative) else { return }
         do {
-            try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(),
-                                                    withIntermediateDirectories: true)
-            // Data.atomic publishes a complete new file, including the first cache write.
-            try data.write(to: destination, options: .atomic)
+            try destination.write(data)
         } catch {
-            storeWriteFailures += 1
+            stateLock.withLock { counters.writeFailures += 1 }
             return
         }
         queue.sync {
@@ -624,20 +625,20 @@ public final class ThumbnailCache {
                     + "cache_path, renderer_version, allocated_bytes, last_used, source_width, source_height, "
                     + "origin, source_path) "
                     + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    bind: [key, hash(of: entry.url.standardizedFileURL.path), version(of: entry),
+                    bind: [key, hash(of: entry.url.standardizedFileURL.path), entry.stamp.cacheKey,
                            entry.purpose.rawValue, entry.image.width, entry.image.height,
                            relative, ThumbnailCache.rendererVersion, Int64(data.count),
                            Date().timeIntervalSince1970, entry.sourceDimensions?.width, entry.sourceDimensions?.height,
                            entry.source.rawValue, entry.url.standardizedFileURL.path]) else {
-                storeWriteFailures += 1
-                try? FileManager.default.removeItem(at: destination)
+                stateLock.withLock { counters.writeFailures += 1 }
+                _ = try? destination.remove()
                 return
             }
             if let old = existing?[0] as? Int64 { subtract(old) }
             if let oldPath = existing?[1] as? String, oldPath != relative {
-                try? FileManager.default.removeItem(at: thumbsRoot.appendingPathComponent(oldPath))
+                _ = try? tile(for: key, path: oldPath)?.remove()
             }
-            storeWrites += 1
+            stateLock.withLock { counters.writes += 1 }
             add(Int64(data.count))
         }
         // 常规写入超限时预留余量。用户主动缩容只回收到指定额度。
@@ -677,13 +678,17 @@ public final class ThumbnailCache {
                         continue
                     }
                     guard let key = row[0] as? String, let relative = row[1] as? String,
-                          let size = row[2] as? Int64, !relative.isEmpty,
-                          !relative.split(separator: "/").contains("..") else {
+                          let size = row[2] as? Int64, size >= 0 else {
                         result.recordFailure(L("缩略图缓存索引损坏。"))
                         return false
                     }
-                    let deleted = result.removeFile(thumbsRoot.appendingPathComponent(relative))
-                    guard result.succeeded else { return false }
+                    // Discard a malformed registration without following its path.
+                    let deleted: Bool
+                    do { deleted = try tile(for: key, path: relative)?.remove() ?? false }
+                    catch {
+                        result.recordFailure(L("无法清理缓存文件（%@）", error.localizedDescription))
+                        return false
+                    }
                     guard execute("DELETE FROM cached_images WHERE file_key = ?", bind: [key]) else {
                         result.recordFailure(L("无法更新缩略图缓存索引。"))
                         return false
@@ -702,15 +707,16 @@ public final class ThumbnailCache {
     // MARK: - Database plumbing
 
     private func open() {
-        do {
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-            try FileManager.default.createDirectory(at: thumbsRoot, withIntermediateDirectories: true)
-        } catch {
-            return
-        }
+        // SQLite 接受路径。先从确认过的根目录取真实路径，兼容系统 /var 别名，
+        // 再禁止 SQLite 跟随链接，包括被替换的数据库本身。
+        guard let path = try? CacheFile.withDirectory(root, create: true, { fd -> String in
+            var resolved = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+            guard fcntl(fd, F_GETPATH, &resolved) == 0 else { throw POSIXError(.EIO) }
+            return String(cString: resolved) + "/thumbnails.sqlite"
+        }) else { return }
         var handle: OpaquePointer?
-        guard sqlite3_open_v2(databasePath, &handle,
-                              SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+        guard sqlite3_open_v2(path, &handle,
+                              SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW,
                               nil) == SQLITE_OK else {
             if let handle { sqlite3_close_v2(handle) }
             return
@@ -719,19 +725,21 @@ public final class ThumbnailCache {
         // Short transactions and a WAL: a cache write must never hold a lock long enough to matter.
         execute("PRAGMA journal_mode=WAL", bind: [])
         execute("PRAGMA synchronous=NORMAL", bind: [])
+        let extraColumns = [("source_width", "INTEGER"), ("source_height", "INTEGER"),
+                            ("origin", "TEXT"), ("source_path", "TEXT")]
+        let definitions = extraColumns.map { "\($0.0) \($0.1)" }.joined(separator: ", ")
         execute("CREATE TABLE IF NOT EXISTS cached_images ("
                 + "file_key TEXT PRIMARY KEY, source_path_hash TEXT NOT NULL, source_version TEXT NOT NULL, "
                 + "purpose TEXT NOT NULL, pixel_width INTEGER NOT NULL, pixel_height INTEGER NOT NULL, "
                 + "cache_path TEXT NOT NULL, renderer_version INTEGER NOT NULL, "
-                + "allocated_bytes INTEGER NOT NULL, last_used REAL NOT NULL)", bind: [])
-        // Additive migration: only generated geometry, never a directory/file listing.
-        execute("ALTER TABLE cached_images ADD COLUMN source_width INTEGER", bind: [])
-        execute("ALTER TABLE cached_images ADD COLUMN source_height INTEGER", bind: [])
-        // Where the pixels came from, kept apart from `purpose` (which size they are).
-        execute("ALTER TABLE cached_images ADD COLUMN origin TEXT", bind: [])
-        // 明文源路径。光有哈希（`source_path_hash`）没法做前缀匹配，也就没法"只清理某棵目录树"。
-        // 旧行这里是空的，由 `backfillSourcePaths()` 从缓存文件名还原。
-        execute("ALTER TABLE cached_images ADD COLUMN source_path TEXT", bind: [])
+                + "allocated_bytes INTEGER NOT NULL, last_used REAL NOT NULL, \(definitions))", bind: [])
+        // 升级中断也可以按实际缺列继续。已升级的库只检查，不反复提交失败的 ALTER。
+        if let columns = queryAll("PRAGMA table_info(cached_images)", bind: []) {
+            let present = Set(columns.compactMap { $0[1] as? String })
+            for (name, type) in extraColumns where !present.contains(name) {
+                execute("ALTER TABLE cached_images ADD COLUMN \(name) \(type)", bind: [])
+            }
+        }
         execute("CREATE INDEX IF NOT EXISTS cached_image_source ON cached_images(source_path_hash, source_version, renderer_version)", bind: [])
         execute("CREATE INDEX IF NOT EXISTS cached_image_recency ON cached_images(last_used)", bind: [])
         execute("CREATE INDEX IF NOT EXISTS cached_image_path ON cached_images(source_path)", bind: [])
@@ -849,12 +857,14 @@ public final class ThumbnailCache {
         var result = deleteEntries()
         // 还要清理过期版本、或上次写入中断产生的未登记文件。
         guard result.succeeded else { return result }
-        result.removeFile(thumbsRoot)
+        do { try removeUnregisteredTiles() }
+        catch { result.recordFailure(L("无法清理缓存文件（%@）", error.localizedDescription)) }
         queue.sync {
             if disabling {
                 if let db = database { sqlite3_close_v2(db); database = nil }
                 for suffix in ["-wal", "-shm", "-journal", ""] {
-                    result.removeFile(URL(fileURLWithPath: databasePath + suffix))
+                    do { try CacheFile(root: root, name: "thumbnails.sqlite" + suffix).remove() }
+                    catch { result.recordFailure(L("无法清理缓存文件（%@）", error.localizedDescription)) }
                 }
             } else if !execute("DELETE FROM cached_images", bind: []) || !execute("DELETE FROM photo_metadata", bind: []) {
                 result.recordFailure(L("无法清空缩略图缓存索引。"))
@@ -1005,7 +1015,7 @@ public final class ThumbnailCache {
             }
         }
         mix(key.path)
-        mix("|\(key.fileSize)|\(String(key.modified.bitPattern))|\(key.pixelSize)")
+        mix("|\(key.stamp.cacheKey)|\(key.pixelSize)")
         mix("|r\(ThumbnailCache.rendererVersion)")
         return String(value, radix: 16)
     }
@@ -1019,45 +1029,81 @@ public final class ThumbnailCache {
         return String(value, radix: 16)
     }
 
-    private func version(of entry: Entry) -> String {
-        "\(entry.fileSize)|\(String(entry.modified.bitPattern))"
-    }
-
     /// Two levels of two hex digits, so no directory grows to thousands of entries.
-    private func relativePath(for key: String) -> String {
+    private func relativePath(for key: String, suffix: String = "jpg") -> String {
         let padded = key.count >= 4 ? key : String(repeating: "0", count: 4 - key.count) + key
         let first = String(padded.prefix(2))
         let second = String(padded.dropFirst(2).prefix(2))
-        return "\(first)/\(second)/\(key).jpg"
+        return "\(first)/\(second)/\(key).\(suffix)"
     }
 
-    /// JPEG, because a thumbnail is a photograph and the format is what every decoder on the system
-    /// already reads fastest. Alpha would need PNG; no consumer of this cache draws transparency,
-    /// and a source with alpha still encodes correctly onto a white background.
+    /// A database value alone must never authorize a read or an unlink. Only
+    /// accept this renderer's two-level layout, with its exact key and suffix.
+    private func tile(for key: String, path: String) -> CacheFile? {
+        guard CacheFile.isHash(key) else { return nil }
+        let jpeg = relativePath(for: key)
+        guard path == jpeg || path == jpeg.dropLast(3) + "png" else { return nil }
+        let parts = path.split(separator: "/").map(String.init)
+        return CacheFile(root: root, folders: ["thumbs", parts[0], parts[1]], name: parts[2])
+    }
+
+    /// 只处理与当前生成规则完全匹配的孤立缩略图和未提交的临时文件。
+    /// 保留意外放入的其他内容。目录仅在确实为空时由 unlinkat 移除。
+    private func removeUnregisteredTiles() throws {
+        func buckets(_ folders: [String]) throws -> [String] {
+            try CacheFile.names(in: root, folders: folders).filter { $0.utf8.count == 2 && CacheFile.isHash($0) }
+        }
+        let firstLevel: [String]
+        do { firstLevel = try buckets(["thumbs"]) }
+        catch let error as POSIXError where error.code == .ENOENT { return }
+        for first in firstLevel {
+            for second in try buckets(["thumbs", first]) {
+                let folders = ["thumbs", first, second]
+                for name in try CacheFile.names(in: root, folders: folders) {
+                    if CacheFile.isTemporary(name) {
+                        try CacheFile(root: root, folders: folders, name: name).remove()
+                    } else {
+                        let key = (name as NSString).deletingPathExtension
+                        try tile(for: key, path: first + "/" + second + "/" + name)?.remove()
+                    }
+                }
+                try CacheFile(root: root, folders: ["thumbs", first], name: second).remove(emptyDirectory: true)
+            }
+            try CacheFile(root: root, folders: ["thumbs"], name: first).remove(emptyDirectory: true)
+        }
+        try CacheFile(root: root, name: "thumbs").remove(emptyDirectory: true)
+    }
+
+    /// 只有实际透明的像素需要 PNG。解码后的不透明 JPEG 也可能带有 alpha 通道。
     private static func hasAlpha(_ image: CGImage) -> Bool {
         guard [.first, .last, .premultipliedFirst, .premultipliedLast, .alphaOnly].contains(image.alphaInfo) else { return false }
-        // An opaque JPEG decoded into RGBA still has an alpha channel; only actual transparent
-        // pixels require PNG. Inspect alpha on the encoder queue, never on the scroll path.
-        var alpha = [UInt8](repeating: 255, count: image.width * image.height * 4)
+        let (count, overflow) = image.width.multipliedReportingOverflow(by: image.height)
+        guard !overflow else { return true }
+        var alpha = [UInt8](repeating: 0, count: count)
         let drew = alpha.withUnsafeMutableBytes { bytes -> Bool in
             guard let context = CGContext(data: bytes.baseAddress, width: image.width, height: image.height,
-                bitsPerComponent: 8, bytesPerRow: image.width * 4, space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue) else { return false }
+                bitsPerComponent: 8, bytesPerRow: image.width, space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue) else { return false }
             context.setBlendMode(.copy)
             context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
             return true
         }
-        return !drew || stride(from: 3, to: alpha.count, by: 4).contains { alpha[$0] < 255 }
+        return !drew || alpha.contains { $0 < 255 }
     }
 
     public static func encode(_ image: CGImage) -> Data? {
+        encodeTile(image)?.data
+    }
+
+    private static func encodeTile(_ image: CGImage) -> (data: Data, suffix: String)? {
+        let transparent = hasAlpha(image)
         let data = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(
-            data, (hasAlpha(image) ? UTType.png : UTType.jpeg).identifier as CFString, 1, nil) else { return nil }
+            data, (transparent ? UTType.png : UTType.jpeg).identifier as CFString, 1, nil) else { return nil }
         CGImageDestinationAddImage(destination, image, [
             kCGImageDestinationLossyCompressionQuality: 0.86
         ] as CFDictionary)
         guard CGImageDestinationFinalize(destination) else { return nil }
-        return data as Data
+        return (data as Data, transparent ? "png" : "jpg")
     }
 }

@@ -146,7 +146,7 @@ public enum ThumbnailDecoder {
                 throw failure(L("无法完整解码 %@", fileName))
             }
 
-            let fd = open(url.path, O_RDONLY)
+            let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
             guard fd >= 0 else {
                 throw failure(L("无法读取图片（文件可能已移动或网络已断开）"))
             }
@@ -322,7 +322,7 @@ public enum ThumbnailDecoder {
                                                    shouldContinue: shouldContinue)
         }
         let budget = min(maximumBufferedSourceBytes, max(64 * 1024, readBudget))
-        let fd = open(url.path, O_RDONLY)
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
         var statBuf = stat()
@@ -661,6 +661,7 @@ public enum ThumbnailDecoder {
 
     /// 仅在原本就需要通过 URL 读取尺寸时调用，摘要缺失本身不触发读盘。
     static func imageInfo(for url: URL) -> (dimensions: (width: Int, height: Int)?, metadata: PhotoMetadata?) {
+        guard MediaEnumerator.isRegularFile(url) else { return (nil, nil) }
         let options = [kCGImageSourceShouldCache: false] as CFDictionary
         if let source = CGImageSourceCreateWithURL(url as CFURL, options),
            let props = properties(of: source), let dimensions = dimensions(props) {
@@ -772,8 +773,13 @@ public enum ThumbnailDecoder {
 
     /// Reads at most `limit` bytes from the start of the file.
     public static func readHead(url: URL, limit: Int) -> Data? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        guard url.isFileURL, limit > 0 else { return nil }
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
         return (try? handle.read(upToCount: limit)) ?? Data()
     }
 
@@ -847,12 +853,13 @@ enum RawPreviewExtractor {
     static func extract(url: URL, maxPixelSize: Int, minimumEdge: Int,
                         shouldContinue: () -> Bool) throws -> ThumbnailResult? {
         guard shouldContinue() else { throw CancellationError() }
-        let fd = open(url.path, O_RDONLY)
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
 
         var st = stat()
-        guard fstat(fd, &st) == 0, st.st_size > 64 else { return nil }
+        guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG else { throw CocoaError(.fileReadUnknown) }
+        guard st.st_size > 64 else { return nil }
         let fileSize = Int(st.st_size)
         var bytesRead = 0
 

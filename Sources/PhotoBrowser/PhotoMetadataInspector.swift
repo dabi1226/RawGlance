@@ -24,7 +24,7 @@ enum PhotoMetadataInspector {
             // 未安装 ExifTool、个别格式无法解析时用系统解析器。有效的空记录不重复读。
             guard let info = properties[item.url.path] ?? imageProperties(item.url) else { continue }
             let stamp = ThumbnailCache.stamp(of: item.url)
-            guard stamp.size == item.size, abs(stamp.modified - item.modifiedInterval) < 0.000001 else { continue }
+            guard item.version.matches(stamp) else { continue }
             verified.append((item, info))
         }
         return verified
@@ -88,7 +88,7 @@ enum PhotoMetadataInspector {
 
 extension MediaItem {
     var isPhoto: Bool { !isDirectory && (kind == .image || kind == .raw) }
-    var canHavePhotoMetadata: Bool { isPhoto || (!isDirectory && url.pathExtension.lowercased() == "mov") }
+    var canHavePhotoMetadata: Bool { isPhoto || (kind == .video && !isDirectory && url.pathExtension.lowercased() == "mov") }
 }
 
 extension PhotoMetadata {

@@ -113,7 +113,7 @@ struct LivePhotoPair {
 
     static func unchanged(_ item: MediaItem) -> Bool {
         let stamp = ThumbnailCache.stamp(of: item.url)
-        return stamp.size == item.size && abs(stamp.modified - item.modifiedInterval) < 0.000001
+        return item.version.matches(stamp)
     }
 
     @concurrent static func inspectStill(_ still: MediaItem) async throws -> PhotoMetadata {
@@ -354,7 +354,7 @@ final class LivePhotoPlayback: NSObject, PHLivePhotoViewDelegate {
         menu.autoenablesItems = false
         menu.addItem(.sectionHeader(title: L("选择实况视频")))
         for movie in candidates.matching.sorted(by: { $0.name.localizedStandardCompare($1.name) == .orderedAscending }) {
-            let stamp = (size: movie.size, modified: movie.modifiedInterval)
+            let stamp = movie.version
             let duration: Double
             if let info = VideoPosterStore.shared.cachedInfo(for: movie.url, stamp: stamp), info.hasDuration {
                 duration = info.duration

@@ -12,6 +12,82 @@ import AppKit
 /// 这些用例钉住：请求顺序必须以可见范围开头，余量跟在后面。排列方式不同（网格、瀑布流），
 /// 可见范围本身也不同，但"可见优先"是一样的。
 final class ThumbnailOrderTests: WallTestCase {
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        let key = DirectoryIndexCache.freshnessKey
+        let original = UserDefaults.standard.object(forKey: key)
+        UserDefaults.standard.set(60, forKey: key)
+        addTeardownBlock {
+            if let original { UserDefaults.standard.set(original, forKey: key) }
+            else { UserDefaults.standard.removeObject(forKey: key) }
+        }
+    }
+
+    func testNetworkWallWarmsNeighborsAndFollowsScrollWithoutScanningTheWholeFolder() throws {
+        let photos = try makeBigFolder(100)
+        let albums = root.appendingPathComponent("Albums", isDirectory: true)
+        try fm.createDirectory(at: albums, withIntermediateDirectories: false)
+        for n in 0..<100 {
+            try fm.createDirectory(at: albums.appendingPathComponent("Roll \(n)"), withIntermediateDirectories: false)
+        }
+        let browser = BrowserController()
+        let window = try XCTUnwrap(browser.window)
+        window.setContentSize(NSSize(width: 1050, height: 610))
+        window.orderBack(nil)
+        let grid = browser.gridController
+        let cache = DirectoryIndexCache.shared
+        defer {
+            window.orderOut(nil)
+            _ = cache.purgeSubtree(of: root)
+        }
+        for folder in [albums, photos] {
+            let files = try MediaEnumerator.scan(folder, volume: .network)
+            cache.store(DirectoryIndexCache.prepareEntry(files, for: folder, volume: .network))
+            browser.session.load(folder)
+            window.layoutIfNeeded()
+            XCTAssertEqual(browser.session.volume, .network)
+            func warmed(_ index: Int) -> Bool {
+                let item = browser.session.items[index]
+                return item.isDirectory
+                    ? cache.cachedFolderSample(for: item.url, directoryModified: item.modifiedInterval) != nil
+                    : grid.thumbnail(at: index) != nil
+            }
+            let last = try XCTUnwrap(grid.visibleIndexes.last)
+            XCTAssertTrue(spin { warmed(last + 1) }, "相邻一排应预读")
+            RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+            XCTAssertFalse(warmed(99), "不能从第一屏一直读到末尾")
+            grid.scrollToOffsetForTesting(grid.collection.frame.height / 2)
+            window.layoutIfNeeded()
+            let middle = try XCTUnwrap(grid.visibleIndexes.first)
+            XCTAssertGreaterThan(middle, last)
+            XCTAssertTrue(spin { warmed(middle) })
+            XCTAssertFalse(warmed(99))
+        }
+    }
+
+    func testDecodeBudgetFollowsTheListingAcrossBothViewsWithoutAccessingANetwork() throws {
+        let local = try MediaEnumerator.scan(library)
+        let index = DirectoryIndexCache.shared
+        let session = BrowserSession()
+        let grid = MediaGridViewController(session: session)
+        let list = MediaListViewController(session: session)
+        _ = grid.view
+        _ = list.view
+        defer { index.invalidateDirectory(library) }
+        for kind in [VolumeKind.network, .local, .network] {
+            index.store(DirectoryIndexCache.prepareEntry(local, for: library, volume: kind))
+            session.load(library)
+            XCTAssertEqual(session.volume, kind)
+            grid.updateFiles()
+            list.updateFiles()
+            let expected = kind == .network ? ThumbnailDecoder.networkReadBudget : ThumbnailDecoder.defaultReadBudget
+            XCTAssertEqual(grid.thumbnails.readBudget, expected)
+            XCTAssertEqual(list.thumbnails.readBudget, expected)
+        }
+        let quick = try XCTUnwrap(grid.thumbnails.cancellableQuickDecode)
+        let jpeg = try XCTUnwrap(local.first { $0.kind == .image })
+        XCTAssertNil(try quick(jpeg.url, 1536, jpeg.version, { true }), "照片墙不使用 JPG 的低清快图")
+    }
 
     /// 造一个够长的目录，好让"拉到中间"有意义。
     private func makeBigFolder(_ count: Int) throws -> URL {

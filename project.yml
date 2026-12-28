@@ -57,9 +57,18 @@ targets:
         CFBundleExecutable: PhotoBrowser
         CFBundleIconFile: AppIcon
         CFBundleIdentifier: io.github.dabi1226.RawGlance
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Photographs
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [public.jpeg, public.camera-raw-image, public.heic, public.heif, public.png, public.tiff, com.compuserve.gif, com.microsoft.bmp, org.webmproject.webp, public.avif]
+          - CFBundleTypeName: Movies
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [com.apple.quicktime-movie, public.mpeg-4, com.apple.m4v-video]
         CFBundlePackageType: APPL
-        CFBundleShortVersionString: "1.1.0"
-        CFBundleVersion: "99"
+        CFBundleShortVersionString: "1.2.0"
+        CFBundleVersion: "184"
         CFBundleDevelopmentRegion: en
         LSMinimumSystemVersion: "15.0"
         NSHighResolutionCapable: true

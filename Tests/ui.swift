@@ -180,7 +180,14 @@ enum UITests {
     Self.section("窗口与视图")
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
-    let browser = BrowserController()
+    // Exercising file commands after a gesture must never use the actual
+    // Trash or the user's clipboard, even if an assertion fails mid-run.
+    let isolatedTrash = Self.root.appendingPathComponent("IsolatedTrash", isDirectory: true)
+    try Self.fm.createDirectory(at: isolatedTrash, withIntermediateDirectories: true)
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let browser = BrowserController(fileOperations: FileOperations(trashDirectory: isolatedTrash),
+                                    fileClipboard: FileClipboard(pasteboard: board))
     browser.showWindow(nil)
     browser.window?.contentView?.layoutSubtreeIfNeeded()
     func enterDetail() {
@@ -550,13 +557,20 @@ enum UITests {
           "Two-finger scrolling pans when image is enlarged")
     browser.canvas.setZoom(1)
     scroll(dx: -70, precise: true, phase: .began, time: 10)
-    Self.check(browser.index == beforeDragIndex + 1, "Two-finger horizontal gesture advances at fit")
-    scroll(dx: -100, precise: true, phase: .changed, time: 10.1)
+    Self.check(browser.index == beforeDragIndex && browser.singleControllerForTesting.pager.offset < 0,
+               "Two-finger scrolling previews the next photo without selecting it")
+    scroll(dx: -160, precise: true, phase: .changed, time: 10.1)
+    Self.check(browser.index == beforeDragIndex, "Passing the threshold does not commit a held gesture")
+    scroll(precise: true, phase: .ended, time: 10.12)
+    Self.check(browser.index == beforeDragIndex + 1, "Releasing the horizontal gesture advances at fit")
     scroll(dx: -100, precise: true, momentum: .changed, time: 10.2)
     Self.check(browser.index == beforeDragIndex + 1, "Same gesture and inertial tail do not cause extra pages")
-    scroll(dx: 70, precise: true, phase: .began, time: 11)
+    scroll(dx: 220, precise: true, phase: .began, time: 11)
+    scroll(precise: true, phase: .ended, time: 11.05)
     Self.check(browser.index == beforeDragIndex, "New opposite gesture returns a page")
     scroll(dy: 150, precise: true, phase: .began, time: 12)
+    scroll(dx: -200, precise: true, phase: .changed, time: 12.1)
+    scroll(precise: true, phase: .ended, time: 12.2)
     Self.check(browser.index == beforeDragIndex, "Vertical trackpad scroll at fit does not accidentally navigate")
     Self.check(spin { browser.displayedIndex == browser.index }, "Gesture target completes before zoom test")
 
@@ -646,6 +660,8 @@ enum UITests {
     browser.session.moveSelectionToTrash { trashFinished = true }
     Self.check(spin { trashFinished }, "Moving the selection to the Trash completes")
     Self.check(spin { browser.session.items.count == 1 }, "Trashed item disappears from the listing")
+    Self.check(Self.fm.fileExists(atPath: isolatedTrash.appendingPathComponent("remove.jpg").path),
+               "Only the isolated test trash receives the fixture")
 
     let copySource = trashFolder.appendingPathComponent("keep.jpg")
     let destination = Self.root.appendingPathComponent("Destination", isDirectory: true)
@@ -727,6 +743,7 @@ enum UITests {
 
 
 final class TestGestureEvent: NSEvent {
+    override var phase: Phase { [] }
     override var magnification: CGFloat { 0.5 }
     override var locationInWindow: NSPoint { .zero }
 }

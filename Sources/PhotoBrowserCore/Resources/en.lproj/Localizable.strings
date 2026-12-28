@@ -25,6 +25,7 @@
 "%@ 简介" = "%@ Info";
 "%@ 至\n%@" = "%@ to\n%@";
 "%@ 项" = "Items · %@";
+"%@ 项未完成" = "Unfinished items · %@";
 "%@ 默认使用「%@」打开" = "%@ now opens with “%@” by default";
 "%@%@%@，%@ 项失败：%@" = "%@ — %@%@, %@ failed: %@";
 "%@、%@" = "%@, %@";
@@ -62,7 +63,6 @@
 "「%@」在操作期间发生变化，已停止处理" = "“%@” changed during the operation. Processing stopped.";
 "「%@」已变化，请重新读取文件夹后再操作" = "“%@” has changed. Reload the folder and try again.";
 "「%@」已存在，未覆盖原文件" = "“%@” already exists. The original file was left intact.";
-"一行 %@" = "%@ per row";
 "三线性传感器" = "Trilinear sensor";
 "三芯片彩色区域传感器" = "Three-chip color area sensor";
 "上一张" = "Previous Photo";
@@ -82,6 +82,7 @@
 "亮度" = "Brightness";
 "人像" = "Portrait";
 "仅关闭窗口" = "Close Window Only";
+"仅选中当前文件夹内可用的 %@ 项" = "Selected only the %@ available items in this folder";
 "仅内存" = "Memory Only";
 "位深" = "Bit Depth";
 "位置" = "Location";
@@ -141,6 +142,9 @@
 "单芯片彩色区域传感器" = "One-chip color area sensor";
 "厂商信息" = "Maker Notes";
 "厘米" = "Centimeters";
+"原位置已被占用，未覆盖任何文件" = "The original location is occupied. No files were overwritten.";
+"原图 %@（%@） · 预览 %@ px" = "Original %@ (%@) · Preview %@ px";
+"原图像素 1:1" = "Actual Pixels (1:1)";
 "原始" = "Raw";
 "双芯片彩色区域传感器" = "Two-chip color area sensor";
 "取消" = "Cancel";
@@ -212,6 +216,7 @@
 "已%@「%@」" = "%@ complete — “%@”";
 "已关闭磁盘缓存" = "Disk cache off";
 "已剪切 %@ 项" = "Items cut · %@";
+"已剪切 %@ 项，粘贴后移动" = "Items cut · %@. Paste to move.";
 "已取消%@（%@%@%@）" = "%@ canceled (%@%@%@)";
 "已取消补读" = "Scan canceled";
 "已取消路径检查" = "Path check canceled";
@@ -227,6 +232,7 @@
 "已有文件任务在进行" = "Another file operation is in progress.";
 "已清理" = "Cache cleared";
 "已清理「%@」的缓存" = "Cleared cache for “%@”";
+"已移到废纸篓 %@ 项，可按 ⌘Z 放回" = "Items moved to Trash · %@. Press ⌘Z to put them back.";
 "已移动 %@ 项" = "Items moved: %@";
 "已选 %@ / %@ 项" = "%@ of %@ selected";
 "已选 %@ 个项目" = "%@ items selected";
@@ -280,10 +286,14 @@
 "描述" = "Description";
 "提示" = "Notices";
 "搜索元数据" = "Search Metadata";
+"撤销" = "Undo";
+"撤销%@" = "Undo %@";
 "播放/暂停" = "Play/Pause";
 "播放实况" = "Play Live Photo";
 "操作失败：%@" = "Operation failed: %@";
 "收起" = "Collapse";
+"放回" = "Put Back";
+"放回原处" = "Restore to Original Location";
 "放大照片" = "Zoom In";
 "放大缩略图" = "Larger Thumbnails";
 "数码变焦" = "Digital Zoom";
@@ -298,8 +308,10 @@
 "文件夹 · 1 项" = "Folder · 1 item";
 "文件夹不可用" = "Folder unavailable";
 "文件夹为空" = "Empty folder";
+"文件夹已变化，无法撤销或重做" = "The folder has changed. Undo and redo are unavailable.";
 "文件夹已被替换，已停止删除" = "The folder was replaced. Deletion stopped.";
 "文件夹路径" = "Folder Path";
+"文件已变化，无法撤销或重做" = "The file has changed. Undo and redo are unavailable.";
 "文件权限" = "Permissions";
 "文件版本" = "File Version";
 "文件类型" = "File Type";
@@ -315,6 +327,7 @@
 "无法写入剪贴板" = "Couldn’t write to the clipboard";
 "无法创建目录缓存（%@）" = "Can’t create the folder cache (%@)";
 "无法启动 exiftool：%@" = "Can’t start ExifTool: %@";
+"无法安全撤销此操作" = "This action can’t be undone safely.";
 "无法完整解码 %@" = "Can’t fully decode %@";
 "无法打开目录（%@）" = "Can’t open the folder (%@)";
 "无法打开缩略图缓存，请检查磁盘空间与写入权限。" = "Can’t open the thumbnail cache. Check available disk space and write permissions.";
@@ -406,8 +419,10 @@
 "正在后台核实目录…" = "Checking folder in the background…";
 "正在处理…" = "Working…";
 "正在打开 %@…" = "Opening %@…";
+"正在撤销" = "Undoing";
 "正在检查路径…" = "Checking path…";
 "正在清理缓存…" = "Clearing cache…";
+"正在校验副本 %@：%@" = "Verifying copy %@: %@";
 "正在移到废纸篓 %@：%@" = "Moving to Trash %@ — %@";
 "正在统计直属项目…" = "Counting items in this folder…";
 "正在补读拍摄信息" = "Reading missing metadata";
@@ -422,6 +437,7 @@
 "正在读取视频…" = "Loading video…";
 "正在读取音频…" = "Loading audio…";
 "正在运行 exiftool…" = "Running ExifTool…";
+"正在重做" = "Redoing";
 "正常" = "Normal";
 "正常处理" = "Standard processing";
 "正方形" = "Square";
@@ -434,11 +450,14 @@
 "水平分辨率" = "Horizontal Res.";
 "水平定位误差" = "Horizontal Error";
 "永久删除" = "Delete Permanently";
+"永久删除文件夹「%@」？" = "Permanently delete the folder “%@”?";
+"所选文件夹中的所有内容都会一并删除，包括子文件夹和隐藏文件。" = "All contents of the selected folders will also be deleted, including subfolders and hidden files.";
 "永久删除%@？" = "Permanently delete %@?";
 "没有匹配的标签" = "No matching tags";
 "没有原始元数据" = "No raw metadata";
 "没有可显示的标签" = "No tags to display";
 "没有可用数据" = "No data available";
+"没有可用的废纸篓，未移除副本" = "Trash is unavailable. The copy was kept.";
 "没有可粘贴的项目" = "Nothing to paste";
 "没有搜索结果" = "No results";
 "没有文件" = "No files";
@@ -571,6 +590,7 @@
 "退出应用" = "Quit App";
 "适应" = "Fit";
 "适应 / 正方形" = "Fit / Square";
+"适应窗口 %@ · 预览 %@ px" = "Fit %@ · Preview %@ px";
 "适应窗口" = "Fit to Window";
 "选择" = "Choose";
 "选择中包含重复项目或文件夹内的子项，请重新选择" = "Remove duplicate items or items inside a selected folder, then try again.";
@@ -583,6 +603,11 @@
 "部分目录清单无法读取，未能确定清理范围。" = "Some folder listings couldn’t be read, so the app couldn’t determine which entries to clear.";
 "部分缓存未能清除" = "Some entries weren’t cleared";
 "部分缓存清理失败：%@" = "Couldn’t clear part of the cache. %@";
+"重做" = "Redo";
+"重做%@" = "Redo %@";
+"名称以点开头，文件或文件夹将不再显示在浏览列表中。" = "A name starting with a dot hides this file or folder from the browser.";
+"更改或移除扩展名不会转换文件格式，可能导致文件无法正常打开。" = "Changing or removing the extension does not convert the file. You may be unable to open it.";
+"使用名称「%@」？" = "Use the name “%@”?";
 "重命名" = "Rename";
 "重建「%@」的缓存？" = "Rebuild the cache for “%@”?";
 "重建文件夹缓存…" = "Rebuild Folder Cache…";

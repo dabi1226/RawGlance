@@ -4,6 +4,9 @@ import Foundation
 /// Worker queues only decode immutable requests and return results to the main queue.
 public final class PreviewPipeline {
     public var onReady: ((Int, DecodedPreview) -> Void)?
+    /// The current listing already wanted this neighbour. Observers may borrow
+    /// its pixels without changing demand, the foreground target or hit counts.
+    public var onPrefetchReady: ((Int, DecodedPreview) -> Void)?
     public var onFailure: ((Int, String) -> Void)?
     public private(set) var cacheHits = 0
     public private(set) var cacheMisses = 0
@@ -13,13 +16,46 @@ public final class PreviewPipeline {
         let generation: Int
         let index: Int
         let pixels: Int
-        var cacheKey: NSString { "\(generation):\(index):\(pixels)" as NSString }
+    }
+
+    /// 工作任务按代数和下标取消，已解码的帧则按文件版本与像素尺寸复用。
+    /// 同目录删片、重排和筛选只会改变下标，不应使下一张预读失效。
+    private enum Listing {
+        case files([URL])
+        case items([MediaItem])
+
+        var count: Int {
+            switch self {
+            case .files(let urls): return urls.count
+            case .items(let items): return items.count
+            }
+        }
+
+        func url(at index: Int) -> URL {
+            switch self {
+            case .files(let urls): return urls[index]
+            case .items(let items): return items[index].url
+            }
+        }
+
+        func cacheKey(_ key: Key) -> NSString {
+            if case .items(let items) = self {
+                let item = items[key.index]
+                // 无修改时间又无稳定标识时，不能把旧批次视为同一份原件。
+                if item.fileID != 0 || item.modifiedInterval > 0 {
+                    let birth = item.created.timeIntervalSinceReferenceDate.bitPattern
+                    return "\(key.pixels)|\(item.version.cacheKey)|\(birth)|\(item.url.absoluteString)" as NSString
+                }
+            }
+            return "\(key.generation):\(key.index):\(key.pixels)" as NSString
+        }
     }
     private let cache = NSCache<NSString, DecodedPreview>()
     private let decode: (URL, Int) throws -> DecodedPreview
     private let foreground = DispatchQueue(label: "PhotoBrowser.current", qos: .userInitiated, attributes: .concurrent)
     private let prefetch = DispatchQueue(label: "PhotoBrowser.prefetch", qos: .utility, attributes: .concurrent)
-    private var files: [URL] = []
+    private var listing = Listing.files([])
+    private var displayable: IndexSet?
     private var generation = 0
     private var target: Key?
     private var desired: [Key] = []
@@ -56,37 +92,63 @@ public final class PreviewPipeline {
         schedulePump()
     }
 
-    public func reset(files: [URL]) {
+    public func reset(files: [URL], displayable: IndexSet? = nil) {
+        reset(.files(files), displayable: displayable, keepingFrames: false)
+    }
+
+    public func reset(items: [MediaItem], displayable: IndexSet) {
+        precondition(Thread.isMainThread)
+        let sameFolder: Bool
+        if case .items(let previous) = listing, let old = previous.first, let new = items.first {
+            sameFolder = old.url.deletingLastPathComponent() == new.url.deletingLastPathComponent()
+        } else { sameFolder = false }
+        reset(.items(items), displayable: displayable, keepingFrames: sameFolder)
+    }
+
+    private func reset(_ source: Listing, displayable: IndexSet?, keepingFrames: Bool) {
         precondition(Thread.isMainThread)
         generation += 1
         prefetched.removeAll()
-        self.files = files
+        listing = source
+        self.displayable = displayable
         target = nil
         desired = []
         failures.removeAll()
         currentPreview = nil
-        cache.removeAllObjects()
+        if !keepingFrames { cache.removeAllObjects() }
         cacheHits = 0
         cacheMisses = 0
         // Already-running filesystem calls cannot safely be interrupted. Old results are discarded.
     }
 
     /// Never performs filesystem access. A cache hit is returned synchronously.
-    public func select(index: Int, pixels: Int, direction: Int) -> DecodedPreview? {
+    public func select(index: Int, pixels: Int, direction: Int, prefetchNeighbors: Bool = true) -> DecodedPreview? {
         precondition(Thread.isMainThread)
-        guard files.indices.contains(index) else { return nil }
+        guard (0..<listing.count).contains(index), pixels > 0 else { return nil }
         let key = Key(generation: generation, index: index, pixels: pixels)
         if target != key { prefetched.removeAll(keepingCapacity: true) }
         target = key
-        let capacity = max(3, min(25, memoryBudget / max(1, pixels * pixels * 4)))
-        let behind = min(4, max(1, (capacity - 1) / 3))
-        desired = PhotoLibrary.neighbors(index: index, count: files.count, direction: direction,
-            ahead: min(2, capacity - 1 - behind), behind: min(1, behind)).filter {
-                $0 == index || (pixels <= 4096 && [MediaKind.image, .raw].contains(MediaKind(extension: files[$0].pathExtension)))
-            }.map {
-                Key(generation: generation, index: $0, pixels: pixels)
+        desired = [key]
+        if prefetchNeighbors, pixels <= 4096 {
+            let capacity = max(3, min(25, memoryBudget / (pixels * pixels * 4)))
+            let rows = PhotoLibrary.neighbors(index: index, count: listing.count, direction: direction,
+                ahead: min(2, capacity - 2), behind: 1, displayable: displayable)
+            // 视频仍占一个翻页位置，但不启动播放器，不把视频路径交给图片解码器。
+            for row in rows.dropFirst() {
+                let kind = MediaKind(extension: listing.url(at: row).pathExtension)
+                if kind == .image || kind == .raw {
+                    desired.append(Key(generation: generation, index: row, pixels: pixels))
+                }
             }
-        let result = currentPreview?.0 == key ? currentPreview?.1 : cache.object(forKey: key.cacheKey)
+        }
+        // Returning to fit must restore normal neighbour demand without
+        // rereading a sharper frame or swapping it for a less detailed one.
+        if let preview = heldPreview(for: key) {
+            cacheHits += 1
+            schedulePump()
+            return preview
+        }
+        let result = cache.object(forKey: listing.cacheKey(key))
         if let result {
             currentPreview = (key, result)
             cacheHits += 1
@@ -97,8 +159,16 @@ public final class PreviewPipeline {
         return result
     }
 
-    public func suspend() {
-        target = nil; desired = []; currentPreview = nil; cache.removeAllObjects(); prefetched.removeAll()
+    public func suspend(keepingVersionedFrames: Bool = false) {
+        precondition(Thread.isMainThread)
+        // Reopening a photo after a transient NAS error should allow a new read.
+        // A previous in-flight attempt must not repopulate the failure cache.
+        generation += 1
+        failures.removeAll()
+        target = nil; desired = []; currentPreview = nil; prefetched.removeAll()
+        // A movie between two stills stops outstanding reads but should not
+        // discard a warm image. Unversioned keys cannot cross the generation.
+        if !keepingVersionedFrames || !pressure.allowsPrefetch { cache.removeAllObjects() }
     }
 
     public func failure(index: Int, pixels: Int) -> String? {
@@ -106,11 +176,17 @@ public final class PreviewPipeline {
     }
 
     /// Does not change selection or access the filesystem; lets thumbnails reuse existing pixels.
-    public func cachedPreview(index: Int) -> DecodedPreview? {
+    public func cachedPreview(index: Int, pixels: Int? = nil) -> DecodedPreview? {
         precondition(Thread.isMainThread)
-        guard let target else { return nil }
-        let key = Key(generation: generation, index: index, pixels: target.pixels)
-        return currentPreview?.0 == key ? currentPreview?.1 : cache.object(forKey: key.cacheKey)
+        guard let edge = pixels ?? target?.pixels, edge > 0, (0..<listing.count).contains(index) else { return nil }
+        let key = Key(generation: generation, index: index, pixels: edge)
+        return heldPreview(for: key) ?? cache.object(forKey: listing.cacheKey(key))
+    }
+
+    private func heldPreview(for key: Key) -> DecodedPreview? {
+        guard let (held, preview) = currentPreview, held.generation == key.generation,
+              held.index == key.index, held.pixels >= key.pixels else { return nil }
+        return preview
     }
 
     private func schedulePump() {
@@ -126,7 +202,7 @@ public final class PreviewPipeline {
 
     private func needsDecode(_ key: Key) -> Bool {
         !inFlight.contains(key) && failures[key] == nil &&
-        currentPreview?.0 != key && cache.object(forKey: key.cacheKey) == nil
+        heldPreview(for: key) == nil && cache.object(forKey: listing.cacheKey(key)) == nil
     }
 
     private func pump() {
@@ -143,7 +219,7 @@ public final class PreviewPipeline {
     }
 
     private func start(_ key: Key, isForeground: Bool) {
-        let url = files[key.index]
+        let url = listing.url(at: key.index)
         let decode = self.decode
         inFlight.insert(key)
         if isForeground { foregroundCount += 1; foregroundKeys.insert(key) } else { backgroundCount += 1 }
@@ -158,15 +234,22 @@ public final class PreviewPipeline {
                     switch result {
                     case .success(let preview):
                         if self.pressure.allowsPrefetch {
-                            self.cache.setObject(preview, forKey: key.cacheKey, cost: preview.cost)
+                            self.cache.setObject(preview, forKey: self.listing.cacheKey(key), cost: preview.cost)
                         }
                         if self.target == key {
                             self.currentPreview = (key, preview)
                             self.onReady?(key.index, preview)
+                        } else {
+                            self.onPrefetchReady?(key.index, preview)
                         }
                     case .failure(let error):
-                        self.failures[key] = error.localizedDescription
-                        if self.target == key { self.onFailure?(key.index, error.localizedDescription) }
+                        // 预读时的临时错误不能让用户实际翻到该照片时跳过前台读取。
+                        if isForeground, self.target == key {
+                            self.failures[key] = error.localizedDescription
+                            self.onFailure?(key.index, error.localizedDescription)
+                        } else {
+                            self.prefetched.insert(key)
+                        }
                     }
                 }
                 self.schedulePump()

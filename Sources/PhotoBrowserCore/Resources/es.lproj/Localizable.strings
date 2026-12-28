@@ -25,6 +25,7 @@
 "%@ 简介" = "Información de %@";
 "%@ 至\n%@" = "De %@ a\n%@";
 "%@ 项" = "Elementos · %@";
+"%@ 项未完成" = "Elementos pendientes · %@";
 "%@ 默认使用「%@」打开" = "%@ se abrirá con «%@» por omisión";
 "%@%@%@，%@ 项失败：%@" = "%@ — %@%@, errores: %@. %@";
 "%@、%@" = "%@, %@";
@@ -62,7 +63,6 @@
 "「%@」在操作期间发生变化，已停止处理" = "«%@» cambió durante la operación. Se ha detenido el proceso.";
 "「%@」已变化，请重新读取文件夹后再操作" = "«%@» ha cambiado. Vuelve a cargar la carpeta e inténtalo de nuevo.";
 "「%@」已存在，未覆盖原文件" = "«%@» ya existe. Se ha conservado el archivo original.";
-"一行 %@" = "%@ por fila";
 "三线性传感器" = "Sensor trilineal";
 "三芯片彩色区域传感器" = "Sensor de color de tres chips";
 "上一张" = "Foto anterior";
@@ -82,6 +82,7 @@
 "亮度" = "Brillo";
 "人像" = "Retrato";
 "仅关闭窗口" = "Solo cerrar";
+"仅选中当前文件夹内可用的 %@ 项" = "Solo se seleccionaron los %@ elementos disponibles en esta carpeta";
 "仅内存" = "Solo memoria";
 "位深" = "Profundidad de bits";
 "位置" = "Ubicación";
@@ -141,6 +142,9 @@
 "单芯片彩色区域传感器" = "Sensor de color de un chip";
 "厂商信息" = "Notas del fabricante";
 "厘米" = "Centímetros";
+"原位置已被占用，未覆盖任何文件" = "La ubicación original está ocupada. No se sobrescribió ningún archivo.";
+"原图 %@（%@） · 预览 %@ px" = "Original %@ (%@) · Vista previa %@ px";
+"原图像素 1:1" = "Píxeles reales (1:1)";
 "原始" = "Original";
 "双芯片彩色区域传感器" = "Sensor de color de dos chips";
 "取消" = "Cancelar";
@@ -212,6 +216,7 @@
 "已%@「%@」" = "«%@» completado — «%@»";
 "已关闭磁盘缓存" = "Caché desactivada";
 "已剪切 %@ 项" = "Elementos cortados · %@";
+"已剪切 %@ 项，粘贴后移动" = "Elementos cortados · %@. Pega para moverlos.";
 "已取消%@（%@%@%@）" = "«%@» cancelado (%@%@%@)";
 "已取消补读" = "Lectura cancelada";
 "已取消路径检查" = "Comprobación cancelada";
@@ -227,6 +232,7 @@
 "已有文件任务在进行" = "Hay otra operación de archivos en curso.";
 "已清理" = "Caché borrada";
 "已清理「%@」的缓存" = "Se borró la caché de «%@»";
+"已移到废纸篓 %@ 项，可按 ⌘Z 放回" = "Elementos en la papelera · %@. Pulsa ⌘Z para recuperarlos.";
 "已移动 %@ 项" = "Elementos movidos: %@";
 "已选 %@ / %@ 项" = "%@ de %@ seleccionados";
 "已选 %@ 个项目" = "%@ ítems seleccionados";
@@ -280,10 +286,14 @@
 "描述" = "Descripción";
 "提示" = "Avisos";
 "搜索元数据" = "Buscar metadatos";
+"撤销" = "Deshacer";
+"撤销%@" = "Deshacer «%@»";
 "播放/暂停" = "Reproducir/Pausar";
 "播放实况" = "Reproducir Live Photo";
 "操作失败：%@" = "No se pudo completar la operación: %@";
 "收起" = "Contraer";
+"放回" = "Sacar de la papelera";
+"放回原处" = "Restaurar en la ubicación original";
 "放大照片" = "Ampliar foto";
 "放大缩略图" = "Ampliar miniaturas";
 "数码变焦" = "Zoom digital";
@@ -298,8 +308,10 @@
 "文件夹 · 1 项" = "Carpeta · 1 ítem";
 "文件夹不可用" = "Carpeta no disponible";
 "文件夹为空" = "Carpeta vacía";
+"文件夹已变化，无法撤销或重做" = "La carpeta ha cambiado. No se puede deshacer ni rehacer la operación.";
 "文件夹已被替换，已停止删除" = "La carpeta ha sido sustituida. Se ha detenido la eliminación.";
 "文件夹路径" = "Ruta de la carpeta";
+"文件已变化，无法撤销或重做" = "El archivo ha cambiado. No se puede deshacer ni rehacer la operación.";
 "文件权限" = "Permisos";
 "文件版本" = "Versión de archivo";
 "文件类型" = "Tipo de archivo";
@@ -315,6 +327,7 @@
 "无法写入剪贴板" = "No se pudo escribir en el portapapeles";
 "无法创建目录缓存（%@）" = "No se puede crear la caché de carpetas (%@)";
 "无法启动 exiftool：%@" = "No se puede iniciar ExifTool: %@";
+"无法安全撤销此操作" = "Esta operación no se puede deshacer de forma segura.";
 "无法完整解码 %@" = "No se puede decodificar %@ por completo";
 "无法打开目录（%@）" = "No se puede abrir la carpeta (%@)";
 "无法打开缩略图缓存，请检查磁盘空间与写入权限。" = "No se puede abrir la caché de miniaturas. Comprueba el espacio libre y los permisos de escritura.";
@@ -406,8 +419,10 @@
 "正在后台核实目录…" = "Comprobando carpeta en segundo plano…";
 "正在处理…" = "Procesando…";
 "正在打开 %@…" = "Abriendo %@…";
+"正在撤销" = "Deshaciendo";
 "正在检查路径…" = "Comprobando ruta…";
 "正在清理缓存…" = "Borrando caché…";
+"正在校验副本 %@：%@" = "Verificando copia %@: %@";
 "正在移到废纸篓 %@：%@" = "Trasladando a la papelera %@ — %@";
 "正在统计直属项目…" = "Contando ítems en esta carpeta…";
 "正在补读拍摄信息" = "Leyendo metadatos pendientes";
@@ -422,6 +437,7 @@
 "正在读取视频…" = "Cargando vídeo…";
 "正在读取音频…" = "Cargando audio…";
 "正在运行 exiftool…" = "Ejecutando ExifTool…";
+"正在重做" = "Rehaciendo";
 "正常" = "Normal";
 "正常处理" = "Procesamiento normal";
 "正方形" = "Cuadrado";
@@ -434,11 +450,14 @@
 "水平分辨率" = "Resolución horiz.";
 "水平定位误差" = "Error horizontal";
 "永久删除" = "Eliminar definitivamente";
+"永久删除文件夹「%@」？" = "¿Eliminar definitivamente la carpeta «%@»?";
+"所选文件夹中的所有内容都会一并删除，包括子文件夹和隐藏文件。" = "También se eliminará todo el contenido de las carpetas seleccionadas, incluidas las subcarpetas y los archivos ocultos.";
 "永久删除%@？" = "¿Eliminar %@ definitivamente?";
 "没有匹配的标签" = "No hay etiquetas coincidentes";
 "没有原始元数据" = "No hay metadatos originales";
 "没有可显示的标签" = "No hay etiquetas disponibles";
 "没有可用数据" = "Sin datos";
+"没有可用的废纸篓，未移除副本" = "La papelera no está disponible. Se conservó la copia.";
 "没有可粘贴的项目" = "No hay nada que pegar";
 "没有搜索结果" = "Sin resultados";
 "没有文件" = "Sin archivos";
@@ -571,6 +590,7 @@
 "退出应用" = "Salir de la app";
 "适应" = "Ajustar";
 "适应 / 正方形" = "Ajustar / Cuadrado";
+"适应窗口 %@ · 预览 %@ px" = "Ajuste %@ · Vista previa %@ px";
 "适应窗口" = "Ajustar a la ventana";
 "选择" = "Seleccionar";
 "选择中包含重复项目或文件夹内的子项，请重新选择" = "Quita los elementos repetidos o incluidos en una carpeta seleccionada y vuelve a intentarlo.";
@@ -583,6 +603,11 @@
 "部分目录清单无法读取，未能确定清理范围。" = "No se pudieron leer algunos listados de carpetas ni determinar qué entradas borrar.";
 "部分缓存未能清除" = "No se pudo borrar parte de la caché";
 "部分缓存清理失败：%@" = "No se pudo borrar parte de la caché. %@";
+"重做" = "Rehacer";
+"重做%@" = "Rehacer «%@»";
+"名称以点开头，文件或文件夹将不再显示在浏览列表中。" = "Un nombre que empieza por punto oculta el archivo o la carpeta en el explorador.";
+"更改或移除扩展名不会转换文件格式，可能导致文件无法正常打开。" = "Cambiar o quitar la extensión no convierte el archivo y puede impedir que se abra correctamente.";
+"使用名称「%@」？" = "¿Usar el nombre «%@»?";
 "重命名" = "Renombrar";
 "重建「%@」的缓存？" = "¿Reconstruir la caché de «%@»?";
 "重建文件夹缓存…" = "Reconstruir caché de carpeta…";

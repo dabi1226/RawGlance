@@ -167,7 +167,7 @@ final class MemoryPressureTests: WallTestCase {
         let stamp = ThumbnailCache.stamp(of: file)
         func write(_ size: Int) {
             cache.store(.init(url: file, pixelSize: size, image: image,
-                              fileSize: stamp.size, modified: stamp.modified))
+                              stamp: stamp))
             _ = cache.flush()
         }
         write(80)

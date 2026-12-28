@@ -6,9 +6,17 @@ import PhotoBrowserCore
 /// 让光标停在照片墙、列表、大图、侧边栏或信息栏任意位置时按侧键都能直接返回/前进。
 private final class BrowserWindow: NSWindow {
     var onSideButtonNavigate: ((Int) -> Void)?
+    var routeInput: ((NSEvent) -> Bool)?
+    var onQuickLook: ((NSEvent) -> Bool)?
+
+    // AppKit sends this request via the responder chain, outside sendEvent.
+    override func quickLook(with event: NSEvent) {
+        if onQuickLook?(event) != true { super.quickLook(with: event) }
+    }
 
     override func sendEvent(_ event: NSEvent) {
         if attachedSheet == nil {
+            if routeInput?(event) == true { return }
             switch event.type {
             case .otherMouseDown:
                 if event.buttonNumber == 3 {
@@ -31,9 +39,18 @@ private final class BrowserWindow: NSWindow {
     }
 }
 
+/// A transient message may overlap the bottom edge of the player. It must
+/// never intercept a press intended for a playback control or the canvas.
+private final class BrowserStatusBar: NSView {
+    var overlaysMedia = false
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        overlaysMedia ? nil : super.hitTest(point)
+    }
+}
+
 /// A directory browser and a temporary detail presentation in the same window.
 final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemValidation {
-    let session = BrowserSession()
+    let session: BrowserSession
     var canvas: ImageCanvas { singleController.canvas }
     var pipeline: PreviewPipeline { singleController.previewPipeline }
     let inspector = InspectorView(frame: .zero)
@@ -52,21 +69,62 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     private let selectionLabel = Theme.label("", size: 11, color: NSColor.secondaryLabelColor)
     private let spinner = NSProgressIndicator()
     private let rightStatusStack = NSStackView()
-    private let statusBar = NSView()
+    private let statusBar = BrowserStatusBar()
+    private let detailStatusBackground = AppearanceAwareView()
     private let statusSeparator = Theme.separatorLine()
     private lazy var browsingToolbar = buildToolbar(detail: false)
     private lazy var detailToolbar = buildToolbar(detail: true)
     private let detailTitle = DetailTitleView(frame: .zero)
     private var transition: DetailTransition?
+    private var detailGesture: DetailGesture?
+    private var returningDetail: DetailGesture?
+    private let detailReturn = GestureAnimation()
     private var transitioningMode = false
-    private var inputMonitor: Any?
+    private var gestures = BrowserGestures()
+    private var gestureListing = -1
+    let historySwipe = FolderHistorySwipe()
+    var swipeTrackingEnabled: () -> Bool = { NSEvent.isSwipeTrackingFromScrollEventsEnabled }
+    private var forceClick: ForceClick?
+    var previewAtPoint: (BrowserController, Int) -> Void = { browser, row in
+        QuickLookPresenter.shared.show(browser: browser, startingAt: row)
+    }
     private var statusClearToken: UInt64 = 0
     private let byteFormatter = ByteCountFormatter()
     private let searchField = NSSearchField()
     private let compactSearch = NSPopover()
-    private var activeTextEditor: NSTextView? {
-        (NSApp.keyWindow?.firstResponder as? NSTextView) ?? (window?.firstResponder as? NSTextView)
+    private let commandWindow: () -> NSWindow?
+    var activeTextEditor: NSTextView? {
+        commandWindow()?.firstResponder as? NSTextView
     }
+
+    /// 右键菜单有明确的文件目标；键盘命令还要求焦点就在当前内容视图。
+    private var canUseFileMenu: Bool {
+        guard let window, commandWindow() === window, window.attachedSheet == nil, detailGesture == nil,
+              !filterPopover.isShown, !compactSearch.isShown else { return false }
+        switch viewMode {
+        case .list: return !listController.table.isSelectingFromBlank
+        case .grid:
+            return !gridController.collection.isTrackingGesture && gridController.pinch.gesture == nil && !historySwipe.isTracking
+        case .single:
+            return !singleController.pager.isTracking && !singleController.pager.coversCenter &&
+                !canvas.isMagnifying && !singleController.isScrubbingTimeline
+        }
+    }
+
+    var hasFileFocus: Bool {
+        guard canUseFileMenu, let responder = window?.firstResponder else { return false }
+        if let event = NSApp.currentEvent, event.type == .keyDown, event.modifierFlags.contains(.command) {
+            guard !event.isARepeat, event.window == nil || event.window === window else { return false }
+        }
+        switch viewMode {
+        case .list:
+            // NSTableView 拖选时先更新高亮，松开后才提交给 session。
+            return responder === listController.table && listController.table.selectedRowIndexes == session.selection
+        case .grid: return responder === gridController.collection
+        case .single: return responder === canvas
+        }
+    }
+
     private let filterPopover = NSPopover()
     private let filterChoices = PhotoFilterChoices()
     private var liveBadgeRevision = 0
@@ -75,9 +133,10 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     private var backHistory: [URL] = []
     private var forwardHistory: [URL] = []
     private var browseMode: ViewMode = .grid
-    private var selectionBeforePreview: (directory: URL?, urls: Set<URL>)?
+    private var selectionBeforePreview: (directory: URL?, selection: BrowserSession.SelectionSnapshot)?
     private var metadataActionID = 0
-    private var isCheckingTrash = false
+    private let fileOperations: FileOperations
+    private let fileClipboard: FileClipboard
     private let emptyTitle = Theme.label("", size: 17, weight: .medium, color: Theme.primaryText)
     private let emptyAction = NSButton(title: L("打开文件夹…"), target: nil, action: nil)
     private let emptyState = NSStackView()
@@ -103,7 +162,13 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         set { splitController.isInspectorCollapsed = !newValue }
     }
 
-    init() {
+    init(fileOperations: FileOperations = .shared, fileClipboard: FileClipboard = .shared,
+         commandWindow: @escaping () -> NSWindow? = { NSApp.keyWindow }) {
+        let session = BrowserSession(fileOperations: fileOperations)
+        self.session = session
+        self.commandWindow = commandWindow
+        self.fileOperations = fileOperations
+        self.fileClipboard = fileClipboard
         let window = BrowserWindow(contentRect: NSRect(x: 0, y: 0, width: 1320, height: 860),
             // `.fullSizeContentView` is what makes the toolbar's glass sit over the content instead
             // of leaving the system's titlebar backing as an empty 52pt band at the top: the split
@@ -119,6 +184,10 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         window.delegate = self
         window.onSideButtonNavigate = { [weak self] direction in
             self?.handleMouseSideNavigation(direction)
+        }
+        window.routeInput = { [weak self] event in self?.routeInput(event) ?? false }
+        window.onQuickLook = { [weak self] event in
+            self?.quickLook(at: event.locationInWindow, flags: event.modifierFlags) ?? false
         }
         window.title = "RawGlance"
         window.contentMinSize = Self.minimumUsableSize
@@ -147,11 +216,17 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     static let minimumUsableSize = NSSize(width: 900, height: 560)
     private static let frameDefaultsKey = "PhotoBrowser.WindowFrame"
 
-    /// Showing a window lets AppKit re-fit it to the content view's fitting size, so the
-    /// intended frame is re-applied immediately afterwards.
+    private var hasRestoredWindowFrame = false
+    private var inFullScreenSession = false
+
     override func showWindow(_ sender: Any?) {
+        // 打开外部文件、点击 Dock 图标重新显示窗口时，沿用当前窗口状态。
+        if !hasRestoredWindowFrame, let window, !window.styleMask.contains(.fullScreen) {
+            restoreWindowFrame(window)
+        }
         super.showWindow(sender)
-        claimUsableFrame()
+        hasRestoredWindowFrame = true
+        session.resumeBrowsing()
     }
 
     func showMainWindow() {
@@ -166,9 +241,14 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     }
 
     func stopMediaTasks() {
+        cancelGestures()
+        AppDelegate.cancelPendingOpen()
+        session.suspendBrowsing()
         transition?.finish()
+        gridController.setLoadingAllowed(false)
+        listController.setLoadingAllowed(false)
         singleController.stopMediaPlayback()
-        session.photoCatalog.cancelInspection()
+        inspector.cancelPendingReads()
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -185,54 +265,61 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         }
     }
 
-    /// Restores a previously saved frame when it still fits the screen and is wide enough,
-    /// otherwise applies the preferred size. Called before the window is shown, so the user
-    /// never sees it jump.
-    func claimUsableFrame() {
-        guard let window else { return }
-        let visible = (window.screen ?? NSScreen.main)?.visibleFrame
-        let cap = visible.map {
-            NSSize(width: min(Self.openingSize.width, $0.width - 40),
-                   height: min(Self.openingSize.height, $0.height - 40))
-        } ?? Self.openingSize
-        var frame = window.frame
-        if let saved = UserDefaults.standard.string(forKey: Self.frameDefaultsKey) {
-            let restored = NSRectFromString(saved)
-            if restored.width >= Self.minimumUsableSize.width, restored.height >= Self.minimumUsableSize.height,
-               visible.map({ $0.intersects(restored) }) ?? true {
-                frame = restored
-            } else {
-                frame.size = cap
-            }
-        } else {
-            frame.size = cap
-        }
-        frame.size.width = min(max(frame.size.width, Self.minimumUsableSize.width), cap.width)
-        frame.size.height = min(max(frame.size.height, Self.minimumUsableSize.height), cap.height)
-        if let visible {
-            frame.origin.x = min(max(visible.minX, frame.origin.x), max(visible.minX, visible.maxX - frame.width))
-            frame.origin.y = min(max(visible.minY, frame.origin.y), max(visible.minY, visible.maxY - frame.height))
-            if !visible.intersects(frame) {
-                frame.origin = NSPoint(x: visible.midX - frame.width / 2, y: visible.midY - frame.height / 2)
-            }
-        }
+    /// 1280 × 800 仅是首次打开的默认值。重开时只受当前可用屏幕范围限制。
+    private func restoreWindowFrame(_ window: NSWindow) {
+        let saved = UserDefaults.standard.string(forKey: Self.frameDefaultsKey).map(NSRectFromString)
+        let screen = (window.screen ?? NSScreen.main)?.visibleFrame
+        let frame = Self.restoredFrame(saved: saved, initial: window.frame,
+                                       screens: NSScreen.screens.map(\.visibleFrame), fallback: screen)
         if window.frame != frame { window.setFrame(frame, display: false) }
-        saveFrame()
-        NotificationCenter.default.addObserver(self, selector: #selector(saveFrame),
-            name: NSWindow.didResizeNotification, object: window)
-        NotificationCenter.default.addObserver(self, selector: #selector(saveFrame),
-            name: NSWindow.didMoveNotification, object: window)
     }
 
-    @objc private func saveFrame() {
+    static func restoredFrame(saved: NSRect?, initial: NSRect, screens: [NSRect], fallback: NSRect?) -> NSRect {
+        guard let saved, saved.minX.isFinite, saved.minY.isFinite,
+              saved.width.isFinite, saved.height.isFinite,
+              saved.width >= minimumUsableSize.width, saved.height >= minimumUsableSize.height else {
+            guard let fallback else { return NSRect(origin: initial.origin, size: openingSize) }
+            let width = min(openingSize.width, max(minimumUsableSize.width, fallback.width - 40))
+            let height = min(openingSize.height, max(minimumUsableSize.height, fallback.height - 40))
+            return NSRect(x: floor(fallback.midX - width / 2), y: floor(fallback.midY - height / 2),
+                          width: width, height: height)
+        }
+        // 多屏时取与原窗口重叠最多的屏幕。显示器拔掉后保留原尺寸，移回可见区域。
+        func overlap(_ screen: NSRect) -> CGFloat {
+            let area = saved.intersection(screen)
+            return area.isEmpty ? 0 : area.width * area.height
+        }
+        let matched = screens.filter { $0.intersects(saved) }.max { overlap($0) < overlap($1) }
+        guard let visible = matched ?? fallback else { return saved }
+        let width = min(saved.width, visible.width)
+        let height = min(saved.height, visible.height)
+        let x = min(max(saved.minX, visible.minX), visible.maxX - width)
+        let y = min(max(saved.minY, visible.minY), visible.maxY - height)
+        return NSRect(x: x, y: y, width: width, height: height)
+    }
+
+    // 全屏过渡期间 styleMask 可能尚未更新或已经恢复，不能把中间帧存为普通窗口。
+    func windowWillEnterFullScreen(_ notification: Notification) { inFullScreenSession = true }
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) { inFullScreenSession = false }
+    func windowDidExitFullScreen(_ notification: Notification) { inFullScreenSession = false }
+
+    func windowDidMove(_ notification: Notification) { saveFrame() }
+    func windowDidResize(_ notification: Notification) {
+        cancelDetailGesture()
+        historySwipe.cancel()
+        saveFrame()
+    }
+
+    private func saveFrame() {
+        guard hasRestoredWindowFrame, !transitioningMode, let window else { return }
         transition?.finish()
-        guard let window else { return }
+        guard window.isVisible, !window.isMiniaturized, !transitioningMode,
+              !inFullScreenSession, !window.styleMask.contains(.fullScreen) else { return }
         UserDefaults.standard.set(NSStringFromRect(window.frame), forKey: Self.frameDefaultsKey)
     }
 
     deinit {
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
-        if let inputMonitor { NSEvent.removeMonitor(inputMonitor) }
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -367,21 +454,73 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         }
         pathControl.showError(nil)
         setStatus(L("正在检查路径…"), .opening)
-        session.loadAddress(folder) { [weak self] result in
+        openCheckedFolder(folder, previous: previous)
+    }
+
+    /// Explicit files from Finder share one real directory and its normal
+    /// navigation history. Do not hand unsupported types back to LaunchServices.
+    func openExternalFiles(_ urls: [URL]) {
+        guard let first = urls.first, urls.allSatisfy(\.isFileURL) else { return }
+        if viewMode == .single { dismissDetail(animated: false) }
+        transition?.finish()
+        let folder = first.deletingLastPathComponent().standardizedFileURL
+        setStatus(L("正在打开 %@…", first.lastPathComponent), .opening)
+        openCheckedFolder(folder, previous: session.directory, files: urls)
+    }
+
+    private func openCheckedFolder(_ folder: URL, previous: URL?, files: [URL] = []) {
+        session.loadAddress(folder, openingFiles: !files.isEmpty) { [weak self] result in
             guard let self else { return }
             switch result {
             case .success:
                 self.recordNavigation(from: previous, to: folder)
-                if previous?.path != folder.path { self.searchField.stringValue = "" }
+                if previous?.path != folder.path || !files.isEmpty { self.searchField.stringValue = "" }
                 if !AppDelegate.isRunningTests { AppPreferences.lastOpenedDirectoryPath = folder.path }
                 self.sidebar.selectDirectory(folder)
                 self.directoryWatcher.watch(folder)
                 self.pathControl.finishEditing()
                 self.switchMode(self.browseMode)
                 self.focusContent()
+                if !files.isEmpty { self.revealExternalFiles(files) }
             case .failure(let error):
-                self.reportAddressError(Self.addressErrorMessage(error))
+                if error is CancellationError {
+                    if self.statusKind == .opening { self.setStatus("") }
+                } else if files.isEmpty { self.reportAddressError(Self.addressErrorMessage(error)) }
+                else { self.setStatus(Self.addressErrorMessage(error), .error) }
             }
+        }
+    }
+
+    private func revealExternalFiles(_ files: [URL]) {
+        let requested = Set(files)
+        let available = session.unfilteredItems.filter { !$0.isDirectory && requested.contains($0.url) }
+        guard !available.isEmpty else {
+            setStatus(L("无法打开：%@", files[0].lastPathComponent), .error)
+            return
+        }
+        // Retain compatible filters. Opening a specific photograph should
+        // still work if it has just been exported or has no cached metadata.
+        var filters = session.filters
+        for item in available where !filters.isEmpty {
+            if !filters.extensions.isEmpty, !filters.extensions.contains(item.url.pathExtension.lowercased()) {
+                filters.extensions.removeAll()
+            }
+            if filters.hasMetadata && !session.photoCatalog.matches(item, filters: filters) {
+                filters.cameras = []
+                filters.lenses = []
+                filters.dates = []
+            }
+        }
+        if filters != session.filters { session.filters = filters }
+        let selected = IndexSet(session.items.indices.filter { !session.items[$0].isDirectory &&
+            requested.contains(session.items[$0].url) })
+        session.setSelection(selected)
+        let first = session.index(of: files[0]).flatMap { selected.contains($0) ? $0 : nil } ?? selected.first
+        revealBrowserItem(at: first)
+        if requested.count == 1, let first, session.item(at: first).map(canPreview) == true {
+            presentDetail(at: first)
+        } else if selected.count < requested.count {
+            setStatus(L("仅选中当前文件夹内可用的 %@ 项", String(selected.count)))
         }
     }
 
@@ -445,6 +584,13 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             rightStatusStack.addArrangedSubview(view)
         }
 
+        detailStatusBackground.translatesAutoresizingMaskIntoConstraints = false
+        detailStatusBackground.fillColor = .windowBackgroundColor
+        detailStatusBackground.layer?.cornerRadius = 11
+        detailStatusBackground.layer?.cornerCurve = .continuous
+        detailStatusBackground.alphaValue = 0.94
+        detailStatusBackground.isHidden = true
+        statusBar.addSubview(detailStatusBackground)
         statusBar.addSubview(pathControl)
         statusBar.addSubview(rightStatusStack)
         NSLayoutConstraint.activate([
@@ -453,7 +599,11 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             pathControl.heightAnchor.constraint(equalToConstant: 22),
             pathControl.trailingAnchor.constraint(equalTo: rightStatusStack.leadingAnchor, constant: -12),
             rightStatusStack.trailingAnchor.constraint(equalTo: statusBar.trailingAnchor, constant: -14),
-            rightStatusStack.centerYAnchor.constraint(equalTo: statusBar.centerYAnchor)
+            rightStatusStack.centerYAnchor.constraint(equalTo: statusBar.centerYAnchor),
+            detailStatusBackground.leadingAnchor.constraint(equalTo: rightStatusStack.leadingAnchor, constant: -9),
+            detailStatusBackground.trailingAnchor.constraint(equalTo: rightStatusStack.trailingAnchor, constant: 9),
+            detailStatusBackground.centerYAnchor.constraint(equalTo: rightStatusStack.centerYAnchor),
+            detailStatusBackground.heightAnchor.constraint(equalToConstant: 22)
         ])
     }
 
@@ -472,8 +622,10 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         applyMemoryBudget()
         ThumbnailCache.shared.setMemoryPressure(level)
         if !level.allowsPrefetch {
+            cancelGestures()
             ThumbnailMemoryStore.shared.removeAll()
             VideoPosterStore.shared.removeAll()
+            DirectoryIndexCache.shared.releaseHistory(keeping: session.directory)
         }
         pipeline.setMemoryPressure(level)
         gridController.setMemoryPressure(level)
@@ -481,16 +633,141 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         SettingsWindowController.shared.memoryPressureChanged(level)
     }
 
+    // MARK: - Window input
+
+    func windowDidResignKey(_ notification: Notification) { cancelGestures() }
+    func windowWillClose(_ notification: Notification) { cancelGestures() }
+    func windowWillBeginSheet(_ notification: Notification) { cancelGestures() }
+
+    private func cancelGestures(keepingGridMotion: Bool = false) {
+        forceClick = nil
+        gestures.cancel()
+        cancelDetailGesture()
+        historySwipe.cancel()
+        if keepingGridMotion { gridController.pinch.discardPictures() }
+        else { gridController.pinch.clear() }
+        singleController.cancelTimeline()
+        canvas.cancelPress()
+        canvas.cancelGestures()
+    }
+
+    private func gestureRegion(at point: NSPoint) -> BrowserGestures.Region {
+        guard contentHost.bounds.contains(contentHost.convert(point, from: nil)),
+              window?.contentLayoutRect.contains(point) == true else { return .system }
+        switch viewMode {
+        case .single:
+            if singleController.timelineContains(point) { return .timeline }
+            return canvas.bounds.contains(canvas.convert(point, from: nil)) ? .canvas : .system
+        case .list: return listController.view.frame.contains(contentHost.convert(point, from: nil)) ? .list : .system
+        case .grid: return gridController.view.frame.contains(contentHost.convert(point, from: nil)) ? .grid : .system
+        }
+    }
+
+    /// One entry for the content column, including transparent edge buttons.
+    /// Returning false leaves the event (and AppKit's scrolling) untouched.
+    func routeInput(_ event: NSEvent) -> Bool {
+        switch event.type {
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            // Resolve a tap at the visible location before touching layout.
+            cancelGestures(keepingGridMotion: gridController.pinch.isSettling &&
+                gestureRegion(at: event.locationInWindow) == .grid && event.type != .otherMouseDown)
+            if transition != nil, gestureRegion(at: event.locationInWindow) != .system { transition?.finish() }
+            if event.type == .leftMouseDown { prepareForceClick(event) }
+            return false
+        case .leftMouseDragged:
+            if let press = forceClick, !press.contains(event.locationInWindow) { forceClick = nil }
+            return false
+        case .leftMouseUp:
+            forceClick = nil
+            return false
+        case .pressure:
+            if event.stage == 0 { forceClick = nil }
+            guard forceClick != nil, event.stage == 2 else { return false }
+            return quickLook(at: event.locationInWindow, flags: event.modifierFlags)
+        case .scrollWheel, .magnify, .smartMagnify, .swipe: break
+        default: return false
+        }
+        let point = event.locationInWindow
+        if (event.type == .scrollWheel || event.type == .magnify) && event.phase.contains(.began) {
+            forceClick = nil
+            singleController.cancelTimeline()
+            if detailGesture?.pull != nil {
+                cancelDetailGesture()
+                canvas.cancelScrolling()
+            }
+        }
+        let region = gestureRegion(at: point)
+        let owner: BrowserGestures.Region
+        switch event.type {
+        case .scrollWheel:
+            owner = gestures.scroll(phase: event.phase, momentum: event.momentumPhase, over: region)
+        case .magnify:
+            owner = gestures.magnify(phase: event.phase, over: region)
+        default: owner = region
+        }
+        if owner == .ignored { return true }
+        if owner == .system { return false }
+        if owner == .timeline {
+            guard event.type == .scrollWheel, !event.phase.isEmpty || !event.momentumPhase.isEmpty else { return false }
+            if event.phase.contains(.began) {
+                cancelDetailGesture()
+                transition?.finish()
+                canvas.cancelScrolling()
+            }
+            singleController.scrollTimeline(event)
+            return true
+        }
+        if event.type == .magnify, owner == .grid || owner == .canvas {
+            handleMagnification(event, owner: owner)
+            return true
+        }
+        if event.type != .scrollWheel || event.momentumPhase.isEmpty {
+            if let detailGesture {
+                // Continue the one vertical sequence that owns the transition.
+                guard detailGesture.pull != nil, owner == .canvas, event.type == .scrollWheel,
+                      !event.phase.isEmpty else { return true }
+            } else if returningDetail?.pull == nil || owner != .canvas ||
+                        event.type != .scrollWheel || event.phase.isEmpty {
+                cancelDetailGesture()
+                transition?.finish()
+            }
+        }
+        if owner == .grid {
+            switch event.type {
+            case .scrollWheel:
+                return historySwipe.scroll(event, in: gridController, enabled: swipeTrackingEnabled(),
+                    back: backHistory.last, forward: forwardHistory.last) { [weak self] direction, folder in
+                        guard let self, self.viewMode == .grid, self.window?.attachedSheet == nil else { return }
+                        if direction < 0, self.backHistory.last == folder { self.goBack() }
+                        if direction > 0, self.forwardHistory.last == folder { self.goForward() }
+                    }
+            case .swipe:
+                guard !historySwipe.isTracking, !gridController.collection.isTrackingGesture,
+                      gridController.pinch.gesture == nil, abs(event.deltaX) > abs(event.deltaY) else { return false }
+                if event.deltaX > 0 { goBack() } else { goForward() }
+                return true
+            default: return false
+            }
+        }
+        guard owner == .canvas else { return false }
+        switch event.type {
+        case .scrollWheel:
+            canvas.handleScroll(dx: event.scrollingDeltaX, dy: event.scrollingDeltaY,
+                precise: event.hasPreciseScrollingDeltas, phase: event.phase, momentum: event.momentumPhase,
+                timestamp: event.timestamp, inverted: event.isDirectionInvertedFromDevice,
+                anchor: canvas.convert(point, from: nil),
+                allowsPaging: !event.phase.contains(.began) || swipeTrackingEnabled())
+            if returningDetail != nil, singleController.pager.isTracking { cancelDetailGesture() }
+        case .smartMagnify: canvas.smartMagnify(with: event)
+        case .swipe: canvas.swipe(with: event)
+        default: return false
+        }
+        return true
+    }
+
     private func wire() {
         memoryPressureMonitor = MemoryPressureMonitor { [weak self] level in
             self?.updateMemoryPressure(level)
-        }
-        inputMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .magnify, .leftMouseDown, .rightMouseDown]) { [weak self] event in
-            if let self, event.window === self.window, self.transition != nil,
-               self.contentHost.bounds.contains(self.contentHost.convert(event.locationInWindow, from: nil)) {
-                self.transition?.finish()
-            }
-            return event
         }
         inspector.onReload = { [weak self] in self?.reloadExif() }
         inspector.onMetadataLoaded = { [weak self] item, metadata in
@@ -498,7 +775,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             self?.session.mergeMetadata(PhotoMetadata(exif: metadata), for: item)
         }
         session.onMetadataChange = { [weak self] in
-            guard let self else { return }
+            guard let self, !self.session.browsingSuspended else { return }
             if self.filterPopover.isShown { self.filterChoices.update(from: self.session) }
             if self.liveBadgeRevision != self.session.photoCatalog.liveRevision {
                 self.liveBadgeRevision = self.session.photoCatalog.liveRevision
@@ -515,7 +792,20 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         gridController.browser = self
         listController.browser = self
         singleController.browser = self
+        session.onWillFilter = { [weak self] in
+            guard let self else { return }
+            switch self.browseMode {
+            case .grid: self.gridController.captureFilterAnchor()
+            case .list: self.listController.captureFilterAnchor()
+            case .single: break
+            }
+        }
         session.onChange = { [weak self] in self?.refreshUI() }
+        session.onEditCommitted = { [weak self] verb, change in
+            self?.selectionBeforePreview?.selection.followRename(change)
+            self?.recordFileOperation(kind: change.destination == nil ? .createFolder : .rename,
+                                      verb: verb, changes: [change])
+        }
         session.onStatus = { [weak self] text, kind in self?.setStatus(text, kind) }
         pathControl.onNavigate = { [weak self] url in
             guard let self else { return }
@@ -553,7 +843,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             }
             if let shared = ThumbnailMemoryStore.shared.preview(
                 url: item.url,
-                version: (item.size, item.modifiedInterval),
+                version: item.version,
                 edge: 256
             )?.image {
                 return shared
@@ -565,15 +855,22 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         }
         singleController.onStatus = { [weak self] text in
             guard let self else { return }
-            self.syncZoomSelection()
-            if self.canvas.zoom > 1 {
-                self.setStatus(text)
+            if !self.canvas.isMagnifying { self.syncZoomSelection() }
+            if self.canvas.zoom > 1, self.viewMode == .single {
+                guard ![.busy, .cancelling, .metadata, .error].contains(self.statusKind) else { return }
+                if self.canvas.isMagnifying, self.statusKind == .zoom, self.statusLabel.stringValue == text { return }
+                self.setStatus(text, .zoom)
+            } else if self.statusKind == .zoom {
+                self.setStatus("")
             }
         }
         singleController.onExitPreview = { [weak self] in
             guard let self, self.viewMode == .single else { return }
             self.switchMode(self.browseMode)
             self.focusContent()
+        }
+        singleController.pager.pullDown = { [weak self] offset, phase in
+            self?.handlePullDown(offset, phase: phase)
         }
         singleController.backdropProvider = { [weak self] index, item in
             guard let self else { return nil }
@@ -583,7 +880,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             }
             if let sharedHit = ThumbnailMemoryStore.shared.preview(
                 url: item.url,
-                version: (item.size, item.modifiedInterval),
+                version: item.version,
                 edge: 1
             )?.image {
                 return sharedHit
@@ -609,10 +906,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             self.listController.refreshVisibleRow(index)
             self.updateStats()
         }
-        // ImageCanvas is still the first responder for the single-photo mode, so its own
-        // key handling (方向键、空格、Esc）stays intact; the monitor only covers the list and grid
-        // modes — plus Delete, which moves the selection to the Trash in every mode so it matches
-        // what the 浏览 menu says.
+        // 文件操作走主菜单，文字输入交回 AppKit。大图自己处理方向键、空格和 Esc。
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
             guard event.window === self.window else { return event }
@@ -621,22 +915,27 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
                 if event.keyCode == 53 { self.listController.table.cancelBlankSelection() }
                 return nil
             }
+            if self.viewMode == .grid, self.gridController.collection.isTrackingGesture {
+                if event.keyCode == 53 { self.gridController.collection.cancelMarquee() }
+                return nil
+            }
+            if event.keyCode == 53, self.detailGesture != nil || self.historySwipe.isTracking || self.singleController.isScrubbingTimeline ||
+                self.singleController.pager.isTracking || self.canvas.isMagnifying ||
+                self.gridController.pinch.gesture != nil {
+                self.cancelGestures()
+                return nil
+            }
             if event.keyCode == 49, event.isARepeat,
                event.modifierFlags.intersection([.command, .control, .option]).isEmpty { return nil }
-            if event.keyCode == 53, FileOperations.shared.isRunning {
-                FileOperations.shared.cancel()
+            if event.keyCode == 53, self.fileOperations.isRunning {
+                self.fileOperations.cancel()
                 self.setStatus(L("正在取消…"), .cancelling)
                 return nil
             }
-            // ⌥Delete =「立即删除…」，和右键菜单里那一项同一个动作。
-            if event.keyCode == 51 || event.keyCode == 117,
-               event.modifierFlags.contains(.option),
-               event.modifierFlags.intersection([.command, .control]).isEmpty {
-                self.deletePermanently()
-                return nil
+            if event.keyCode == 51 || event.keyCode == 117 {
+                return Self.isTrashShortcut(event) && self.hasFileFocus ? event : nil
             }
-            let canvasHasFocus = self.viewMode == .single && self.window?.firstResponder === self.canvas
-            if canvasHasFocus, event.keyCode != 51, event.keyCode != 117 { return event }
+            if self.viewMode == .single, self.window?.firstResponder === self.canvas { return event }
             return self.handleKey(event) ? nil : event
         }
     }
@@ -655,15 +954,20 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         }
     }
 
-    /// 正在看的目录被改动了（FSEvents 推来的）：重读这一层，选择照旧保留。
-    ///
-    /// 规矩：自己正在枚举或正在搬文件时先让路——那两条路结束后本来就会刷新，中途插一次重读会
-    /// 让选中和进度条跳掉。重读走 `trustingCache: false`：事件已经说明目录变了，不该再被 30 秒
-    /// 保鲜期挡住（它只多花一次目录 mtime 的 stat，mtime 没动就直接用缓存清单）。
+    /// 文件任务可能在别的目录进行。等它结束后仍要处理当前目录的外部写入。
+    private var pendingWatchRefresh: URL?
+
     private func watchedDirectoryChanged() {
         guard let folder = session.directory, folder == directoryWatcher.watched else { return }
-        guard !session.isLoading, !FileOperations.shared.isRunning else { return }
-        session.refresh(trustingCache: false)
+        guard fileOperations.hasPendingWrites else { session.directoryDidChange(); return }
+        guard pendingWatchRefresh != folder else { return }
+        pendingWatchRefresh = folder
+        fileOperations.notifyWhenIdle { [weak self] in
+            guard let self, self.pendingWatchRefresh == folder else { return }
+            self.pendingWatchRefresh = nil
+            guard self.session.directory == folder, self.directoryWatcher.watched == folder else { return }
+            self.session.directoryDidChange()
+        }
     }
 
     /// 插上、拔掉或改名一块盘：侧栏的卷列表立刻跟上；正在看的目录若就在这块盘上，跟着说清楚。
@@ -698,6 +1002,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
 
     private func install(_ controller: NSViewController) {
         guard installed !== controller else { return }
+        cancelGestures()
         // The directory stays mounted while detail is open. It keeps its
         // exact viewport, but none of its background schedulers run.
         if controller !== singleController { installed?.view.removeFromSuperview() }
@@ -850,6 +1155,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
 
     private func loadFolder(_ folder: URL) {
         AppDelegate.cancelPendingOpen()
+        pendingWatchRefresh = nil
         selectionBeforePreview = nil
         if session.directory?.standardizedFileURL != folder.standardizedFileURL {
             gridController.cancelPendingWorkForNavigation()
@@ -906,6 +1212,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     }
 
     @objc func openFolder() {
+        if session.browsingSuspended { showMainWindow() }
         guard let window else { return }
         let panel = NSOpenPanel()
         panel.title = L("选择文件夹")
@@ -921,6 +1228,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     }
 
     @objc func reloadFolder() {
+        pendingWatchRefresh = nil
         session.refresh(trustingCache: false, forceRescan: true)
     }
 
@@ -939,11 +1247,8 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
                 alert.messageText = L("重建「%@」的缓存？", directory.lastPathComponent)
                 let size = stats.bytes > 0 ? " (\(Self.byteText(stats.bytes)))" : ""
                 alert.informativeText = L("将清除此文件夹及其子文件夹的缩略图与拍摄信息缓存%@和目录清单，再重新读取。原文件不受影响。", size)
-                alert.addButton(withTitle: L("取消"))
-                alert.addButton(withTitle: L("清除并重建")).hasDestructiveAction = true
-                alert.beginSheetModal(for: window) { [weak self] response in
-                    guard response == .alertSecondButtonReturn else { return }
-                    self?.performHardRefresh(directory)
+                alert.beginConfirmation(for: window, action: L("清除并重建"), destructive: true) { [weak self] confirmed in
+                    if confirmed { self?.performHardRefresh(directory) }
                 }
             }
         }
@@ -1011,12 +1316,12 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
 
     /// Double-click and Open use the same entry. Only explicit Open With or a
     /// type without a built-in viewer should launch another application.
-    func activateItem(_ item: MediaItem) {
+    func activateItem(_ item: MediaItem, restoring group: IndexSet? = nil) {
         guard let index = session.index(of: item.url), session.item(at: index) == item else { return }
         if item.isDirectory {
             open(item.url)
         } else if canPreview(item) {
-            presentDetail(at: index)
+            presentDetail(at: index, restoring: group)
         } else {
             NSWorkspace.shared.open(item.url)
         }
@@ -1071,22 +1376,146 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
 
     // MARK: - 自己的文件操作（剪切／拷贝／粘贴／删除）
 
+    private struct FileBatch {
+        enum Kind { case transfer, trash, rename, createFolder }
+        let verb: String
+        let kind: Kind
+        var changes: [FileOperations.Reversal]
+    }
+
+    /// 和文本编辑器分开；历史只活在当前窗口内，不把已删除的路径写入偏好设置。
+    private var undoBatches: [FileBatch] = []
+    private var redoBatches: [FileBatch] = []
+
+    private func recordFileOperation(kind: FileBatch.Kind, verb: String, changes: [FileOperations.Reversal]) {
+        redoBatches.removeAll()
+        guard !changes.isEmpty else { return }
+        undoBatches.append(FileBatch(verb: verb, kind: kind, changes: changes))
+        if undoBatches.count > 20 { undoBatches.removeFirst() }
+    }
+
+    @objc func undoFileOperation() {
+        if let editor = activeTextEditor {
+            if editor.isEditable, editor.undoManager?.canUndo == true { editor.undoManager?.undo() }
+            return
+        }
+        guard hasFileFocus else { return }
+        replayFileOperation(redo: false)
+    }
+
+    @objc func redoFileOperation() {
+        if let editor = activeTextEditor {
+            if editor.isEditable, editor.undoManager?.canRedo == true { editor.undoManager?.redo() }
+            return
+        }
+        guard hasFileFocus else { return }
+        replayFileOperation(redo: true)
+    }
+
+    @objc func putBackLastTrash() {
+        guard canUseFileMenu, activeTextEditor == nil, undoBatches.last?.kind == .trash else { return }
+        replayFileOperation(redo: false)
+    }
+
+    private func replayFileOperation(redo: Bool) {
+        guard canStartFileWrite, let batch = redo ? redoBatches.last : undoBatches.last else { return }
+        let verb = redo ? L("重做%@", batch.verb) : (batch.kind == .trash ? L("放回") : L("撤销%@", batch.verb))
+        let progress = redo ? L("正在重做") : L("正在撤销")
+        setStatus(progress, .busy)
+        fileOperations.reverse(batch.changes, progress: { [weak self] text in
+            if self?.statusKind != .cancelling { self?.setStatus(progress + " " + text, .busy) }
+        }, completion: { [weak self] result in
+            guard let self else { return }
+            // 失败或取消的项目原样留下，避免重试时撤销了更早的一批。
+            if !result.done.isEmpty {
+                let done = Set(result.done)
+                var remaining = batch
+                remaining.changes.removeAll { done.contains($0.source) }
+                let inverse = FileBatch(verb: batch.verb, kind: batch.kind, changes: result.reversals)
+                if redo {
+                    self.redoBatches.removeLast()
+                    if !remaining.changes.isEmpty { self.redoBatches.append(remaining) }
+                    self.undoBatches.append(inverse)
+                } else {
+                    self.undoBatches.removeLast()
+                    if !remaining.changes.isEmpty { self.undoBatches.append(remaining) }
+                    self.redoBatches.append(inverse)
+                }
+            }
+            let childChanged = self.invalidateChangedSubfolders(result)
+            if let current = self.session.directory?.standardizedFileURL.path,
+               batch.changes.contains(where: {
+                   $0.source.deletingLastPathComponent().standardizedFileURL.path == current ||
+                   $0.destination?.deletingLastPathComponent().standardizedFileURL.path == current
+               }) {
+                switch batch.kind {
+                case .trash, .createFolder:
+                    self.applyDeletion(result.done, restoring: result.reversals.map(\.source))
+                case .rename:
+                    if let inverse = result.reversals.first {
+                        self.selectionBeforePreview?.selection.followRename(inverse)
+                        self.session.followRename(inverse)
+                    }
+                case .transfer: self.session.forget(result.done)
+                }
+                self.reloadFolder()
+            } else if childChanged {
+                self.reloadFolder()
+            }
+            self.setStatus(result.summary(verb: verb), result.failed.isEmpty ? .notice : .error)
+        })
+    }
+
+    private var canStartFileWrite: Bool {
+        !fileOperations.hasPendingWrites
+    }
+
+    var canAcceptFileDrop: Bool {
+        canStartFileWrite && window?.attachedSheet == nil && viewMode != .single &&
+            !transitioningMode && !session.browsingSuspended && !session.isLoading
+    }
+
+    @objc func moveFocusedSelectionToTrash() {
+        guard hasFileFocus, canStartFileWrite else { return }
+        if let event = NSApp.currentEvent, event.type == .keyDown,
+           !Self.isTrashShortcut(event) { return }
+        moveToTrash()
+    }
+
+    @objc func cutFocusedSelection() {
+        if let editor = activeTextEditor { editor.cut(nil); return }
+        guard hasFileFocus else { return }
+        cutSelection()
+    }
+
+    @objc func copyFocusedSelection() {
+        if let editor = activeTextEditor { editor.copy(nil); return }
+        guard hasFileFocus else { return }
+        copySelection()
+    }
+
     /// 剪切：进自己的文件剪贴板（同时在系统剪贴板里放一份文件 URL，别的 App 也能粘）。
     @objc func cutSelection() {
-        if let editor = activeTextEditor { editor.cut(nil); return }
+        guard canUseFileMenu else { return }
         let items = session.selectedItems
         guard !items.isEmpty else { return }
-        guard FileClipboard.shared.cut(items: items) else {
+        guard fileClipboard.cut(items: items) else {
             setStatus(L("无法写入剪贴板"), .error)
             return
         }
-        setStatus(L("已剪切 %@ 项", String(items.count)))
+        setStatus(L("已剪切 %@ 项，粘贴后移动", String(items.count)))
     }
 
     /// 编辑菜单的 ⌘V：文本框里粘文字，否则粘文件。
     @objc func pasteSelection() {
         if let editor = activeTextEditor { editor.paste(nil); return }
+        guard hasFileFocus else { return }
         paste(move: false)
+    }
+
+    @objc func moveFocusedPastedItems() {
+        guard hasFileFocus else { return }
+        paste(move: true)
     }
 
     /// 空白处右键的「粘贴项目」；按住 ⌥ 时菜单项换成「移动粘贴项目」。
@@ -1094,8 +1523,8 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     @objc func movePastedItems() { paste(move: true) }
 
     private func paste(move: Bool) {
-        guard let directory = session.directory, !FileOperations.shared.isRunning else { return }
-        let pending = FileClipboard.shared.pending
+        guard let directory = session.directory, canUseFileMenu, canStartFileWrite else { return }
+        let pending = fileClipboard.pending
         let moving = move || pending.move
         let urls = pending.urls.filter {
             !moving || $0.deletingLastPathComponent().standardizedFileURL != directory.standardizedFileURL
@@ -1103,53 +1532,83 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         guard !urls.isEmpty else { setStatus(L("没有可粘贴的项目")); return }
         let changeCount = pending.changeCount
         runFileJob(.transfer(destination: directory, move: moving), urls: urls, expectedItems: pending.items, verb: moving ? L("移动") : L("拷贝")) { outcome in
-            if moving { FileClipboard.shared.didMove(outcome.done, from: changeCount) }
+            if moving { self.fileClipboard.didMove(outcome.done, from: changeCount) }
         }
     }
 
-    private func runFileJob(_ job: FileOperations.Job, urls: [URL], expectedItems: [MediaItem], verb: String,
+    /// One publication point for successful deletion, Put Back and redo.
+    /// The user may have advanced or changed views while the disk was busy.
+    private func applyDeletion(_ removed: [URL], restoring inserted: [URL] = []) {
+        guard !removed.isEmpty || !inserted.isEmpty else { return }
+        let replacing = viewMode == .single && session.currentURL.map(removed.contains) == true
+        switch viewMode {
+        case .grid: gridController.prepareFileChange(removing: removed, inserting: inserted)
+        case .list: listController.prepareFileChange(removing: removed, inserting: inserted)
+        case .single: break
+        }
+        session.forget(removed)
+        if replacing, viewMode == .single, memoryPressureLevel == .normal {
+            singleController.revealAfterRemoval()
+        }
+    }
+
+    /// 子文件夹内发生写入不一定改变父目录的 mtime。同步更新拼贴与目录时间，
+    /// 否则紧接着对该子文件夹的操作也会因版本核对失败而被拒绝。
+    private func invalidateChangedSubfolders(_ outcome: FileOperations.Outcome) -> Bool {
+        guard let current = session.directory?.standardizedFileURL.path else { return false }
+        let children = outcome.affectedDirectories.filter {
+            $0.path != current && $0.deletingLastPathComponent().path == current
+        }
+        guard !children.isEmpty else { return false }
+        gridController.invalidateFolderPreviews(children)
+        return true
+    }
+
+    private func runFileJob(_ job: FileOperations.Job, urls: [URL], expectedItems: [MediaItem],
+                            expectedDestination: MediaItem? = nil, verb: String,
                             completion: ((FileOperations.Outcome) -> Void)? = nil) {
-        guard !urls.isEmpty, !FileOperations.shared.isRunning else { return }
-        FileOperations.shared.run(job, urls: urls, expectedItems: expectedItems, progress: { [weak self] text in
+        guard !urls.isEmpty, canStartFileWrite else { return }
+        fileOperations.run(job, urls: urls, expectedItems: expectedItems,
+                           expectedDestination: expectedDestination, progress: { [weak self] text in
             if self?.statusKind != .cancelling { self?.setStatus(text, .busy) }
         }, completion: { [weak self] outcome in
             defer { completion?(outcome) }
             guard let self else { return }
             let current = self.session.directory?.standardizedFileURL
             let sourceVisible = urls.contains { $0.deletingLastPathComponent().standardizedFileURL == current }
+            let childChanged = self.invalidateChangedSubfolders(outcome)
+            if !outcome.done.isEmpty || outcome.partialChanges {
+                let kind: FileBatch.Kind
+                if case .trash = job { kind = .trash } else { kind = .transfer }
+                self.recordFileOperation(kind: kind, verb: verb, changes: outcome.reversals)
+            }
             switch job {
             case .transfer(let destination, let move):
-                if destination.standardizedFileURL == current || (move && sourceVisible) {
+                if destination.standardizedFileURL == current || (move && sourceVisible) || childChanged {
                     self.reloadFolder()
                 }
             case .trash, .delete:
-                if sourceVisible {
-                    self.session.forget(outcome.done)
-                    self.reloadFolder()
-                }
+                if sourceVisible { self.applyDeletion(outcome.done) }
+                if sourceVisible || childChanged { self.reloadFolder() }
+            case .reverse:
+                break // 撤销和重做由 replayFileOperation 更新两侧目录
             }
-            self.setStatus(outcome.summary(verb: verb), outcome.failed.isEmpty ? .notice : .error)
+            if case .transfer(let destination, _) = job, !outcome.done.isEmpty {
+                let summary = outcome.summary(verb: verb)
+                self.setStatus(summary + " → " + destination.lastPathComponent,
+                               outcome.failed.isEmpty ? .notice : .error)
+                self.statusLabel.toolTip = summary + "\n" + destination.path
+            } else if case .trash = job, !outcome.done.isEmpty, !outcome.cancelled, outcome.failed.isEmpty {
+                self.setStatus(L("已移到废纸篓 %@ 项，可按 ⌘Z 放回", String(outcome.done.count)))
+            } else {
+                self.setStatus(outcome.summary(verb: verb), outcome.failed.isEmpty ? .notice : .error)
+            }
         })
     }
 
-    private func quickLookSelectionPayload() -> (urls: [URL], startIndex: Int)? {
-        let selected = session.selectedItems.map(\.url)
-        guard !selected.isEmpty else { return nil }
-        if selected.count > 1 {
-            let start = (session.current?.url).flatMap { selected.firstIndex(of: $0) } ?? 0
-            return (selected, start)
-        }
-        let all = session.items.map(\.url)
-        guard let current = selected.first, let idx = all.firstIndex(of: current) else {
-            return (selected, 0)
-        }
-        return (all, idx)
-    }
-
-    /// 右键与菜单「快速查看」：弹系统 Quick Look 面板，不自己画预览。
+    /// 右键与菜单「快速查看」共用系统 Quick Look 面板。
     @objc func showQuickLook() {
-        guard let payload = quickLookSelectionPayload() else { return }
-        QuickLookPresenter.shared.show(payload.urls, startingAt: payload.startIndex, browser: self)
+        QuickLookPresenter.shared.show(browser: self)
     }
 
     /// 右键「显示简介」与菜单「文件 → 显示简介」：支持单文件、文件夹、多选汇总及修改该文件类型的默认打开应用。
@@ -1180,40 +1639,11 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         NSWorkspace.shared.activateFileViewerSelecting(urls)
     }
 
-    /// 移到废纸篓：回收站位置在后台探测（不在主线程碰 SMB 的 `.Trashes`），
-    /// 卷上没有回收站（多数 SMB）时不假装成功，先把能进的送进去，再问一次要不要直接删掉剩下的。
+    /// 仅尝试移到同卷废纸篓。不可用时原件留在原处，不能从删除快捷键升级为永久删除。
     @objc func moveToTrash() {
+        guard canUseFileMenu, canStartFileWrite else { return }
         let targets = deletionItems
-        let urls = targets.map(\.url)
-        guard !urls.isEmpty, !isCheckingTrash, !FileOperations.shared.isRunning else { return }
-        isCheckingTrash = true
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            var withTrash: [MediaItem] = []
-            var withoutTrash: [MediaItem] = []
-            var volumeTrashCache: [String: Bool] = [:]
-            for item in targets {
-                let url = item.url
-                let dirKey = url.deletingLastPathComponent().standardizedFileURL.path
-                let hasTrash: Bool
-                if let cached = volumeTrashCache[dirKey] {
-                    hasTrash = cached
-                } else {
-                    let found = FileOperations.trashDirectory(for: url) != nil
-                    volumeTrashCache[dirKey] = found
-                    hasTrash = found
-                }
-                if hasTrash { withTrash.append(item) } else { withoutTrash.append(item) }
-            }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.isCheckingTrash = false
-                guard !FileOperations.shared.isRunning, self.deletionItems == targets else { return }
-                guard !withTrash.isEmpty else { return self.askToDelete(withoutTrash, noTrash: true) }
-                self.runFileJob(.trash, urls: withTrash.map(\.url), expectedItems: withTrash, verb: L("移到废纸篓")) { [weak self] outcome in
-                    if !outcome.cancelled { self?.askToDelete(withoutTrash, noTrash: true) }
-                }
-            }
-        }
+        runFileJob(.trash, urls: targets.map(\.url), expectedItems: targets, verb: L("移到废纸篓"))
     }
 
     var deletionTargets: [URL] { deletionItems.map(\.url) }
@@ -1227,57 +1657,84 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     }
 
     @objc func deletePermanently() {
-        guard !isCheckingTrash, !FileOperations.shared.isRunning else { return }
+        guard canUseFileMenu, canStartFileWrite else { return }
         askToDelete(deletionItems)
     }
 
-    private func askToDelete(_ targets: [MediaItem], noTrash: Bool = false) {
+    private func askToDelete(_ targets: [MediaItem]) {
         let urls = targets.map(\.url)
         guard let window, !urls.isEmpty else { return }
         let alert = NSAlert()
-        let target = urls.count == 1 ? L("「%@」", urls[0].lastPathComponent) : L("这 %@ 项", String(urls.count))
-        alert.messageText = L("永久删除%@？", target)
-        alert.informativeText = noTrash
-            ? L("此位置没有可用的废纸篓。删除后无法恢复。")
-            : L("不会移到废纸篓。删除后无法恢复。")
+        if targets.count == 1, targets[0].isDirectory {
+            alert.messageText = L("永久删除文件夹「%@」？", targets[0].name)
+        } else {
+            let target = urls.count == 1 ? L("「%@」", urls[0].lastPathComponent) : L("这 %@ 项", String(urls.count))
+            alert.messageText = L("永久删除%@？", target)
+        }
+        var warning = L("不会移到废纸篓。删除后无法恢复。")
+        if targets.contains(where: \.isDirectory) {
+            warning = L("所选文件夹中的所有内容都会一并删除，包括子文件夹和隐藏文件。") + "\n" + warning
+        }
+        alert.informativeText = warning
         alert.alertStyle = .warning
-        alert.addButton(withTitle: L("取消"))
-        alert.addButton(withTitle: L("永久删除")).hasDestructiveAction = true
-        alert.beginSheetModal(for: window) { [weak self] response in
-            guard response == .alertSecondButtonReturn else { return }
+        alert.beginConfirmation(for: window, action: L("永久删除"), destructive: true) { [weak self] confirmed in
+            guard confirmed else { return }
             self?.runFileJob(.delete, urls: urls, expectedItems: targets, verb: L("删除"))
         }
     }
 
     @objc func renameSelection() {
-        guard let item = session.current, let window else { return }
-        let alert = NSAlert()
-        alert.messageText = L("重命名")
-        alert.informativeText = item.name
-        alert.addButton(withTitle: L("重命名"))
-        alert.addButton(withTitle: L("取消"))
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        field.stringValue = item.name
-        alert.accessoryView = field
-        alert.beginSheetModal(for: window) { [weak self] response in
-            guard response == .alertFirstButtonReturn else { return }
-            self?.session.renameInBackground(item, to: field.stringValue)
+        guard canUseFileMenu, canStartFileWrite, session.selection.count == 1,
+              let item = session.current, let window else { return }
+        requestName(in: window, renaming: item) { [weak self] name in
+            self?.session.renameInBackground(item, to: name)
         }
     }
 
     @objc func newFolder() {
-        guard let directory = session.directory, let window else { return }
-        let alert = NSAlert()
-        alert.messageText = L("新建文件夹")
-        alert.addButton(withTitle: L("创建"))
-        alert.addButton(withTitle: L("取消"))
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        field.stringValue = L("未命名文件夹")
-        alert.accessoryView = field
-        alert.beginSheetModal(for: window) { [weak self] response in
-            guard response == .alertFirstButtonReturn else { return }
-            self?.session.createFolderInBackground(named: field.stringValue, in: directory)
+        guard canUseFileMenu, canStartFileWrite, let directory = session.directory, let window else { return }
+        requestName(in: window, renaming: nil) { [weak self] name in
+            self?.session.createFolderInBackground(named: name, in: directory)
         }
+    }
+
+    private func requestName(in window: NSWindow, renaming item: MediaItem?, commit: @escaping (String) -> Void) {
+        let alert = NSAlert()
+        let name = item?.name ?? L("未命名文件夹")
+        let stem = item?.isDirectory == false ? (name as NSString).deletingPathExtension : name
+        alert.messageText = item == nil ? L("新建文件夹") : L("重命名")
+        if item != nil { alert.informativeText = name }
+        alert.addButton(withTitle: item == nil ? L("创建") : L("重命名"))
+        alert.addButton(withTitle: L("取消"))
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+        field.stringValue = name
+        field.usesSingleLineMode = true
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        alert.beginSheetModal(for: window) { [weak window] response in
+            guard response == .alertFirstButtonReturn else { return }
+            let proposed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let window else { return }
+            let warning: String?
+            if proposed.hasPrefix("."), proposed != ".", proposed != ".." {
+                warning = L("名称以点开头，文件或文件夹将不再显示在浏览列表中。")
+            } else if let item, !item.isDirectory, !item.url.pathExtension.isEmpty, !proposed.isEmpty,
+                      (proposed as NSString).pathExtension.caseInsensitiveCompare(item.url.pathExtension) != .orderedSame {
+                warning = L("更改或移除扩展名不会转换文件格式，可能导致文件无法正常打开。")
+            } else { warning = nil }
+            guard let warning else { commit(proposed); return }
+            let confirm = NSAlert()
+            confirm.alertStyle = .warning
+            confirm.messageText = L("使用名称「%@」？", proposed)
+            confirm.informativeText = warning
+            confirm.beginConfirmation(for: window, action: item == nil ? L("创建") : L("重命名")) { confirmed in
+                if confirmed { commit(proposed) }
+            }
+        }
+        // Match Finder: entering a new base name leaves the suffix intact. Text
+        // ranges are UTF-16 even when the name contains emoji or combining marks.
+        alert.window.makeFirstResponder(field)
+        (field.currentEditor() as? NSTextView)?.setSelectedRange(NSRange(location: 0, length: (stem as NSString).length))
     }
 
     @objc func copyFilePaths() {
@@ -1292,20 +1749,24 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         setStatus(L("已拷贝 %@ 条路径", String(paths.count)))
     }
 
-    /// Entry point used by drag-and-drop and by the sidebar.
-    ///
-    /// 以前这里只提示「请在访达中管理文件」；现在文件操作已经实现，就真的拷／移进去，
-    /// 走 `FileManager`，和访达拖放的结果一致（同名不覆盖，自动加序号）。
-    func transferFiles(_ urls: [URL], to destination: URL, move: Bool) {
-        guard !urls.isEmpty else { return }
-        runFileJob(.transfer(destination: destination, move: move), urls: urls, expectedItems: session.selectedItems, verb: move ? L("移动") : L("拷贝"))
+    /// 目标是当前目录里的子文件夹时，后台也要核对用户所见的目录版本。
+    @discardableResult
+    func transferFiles(_ urls: [URL], to destination: URL, move: Bool, originals: [MediaItem]? = nil,
+                       target: MediaItem? = nil) -> Bool {
+        guard !urls.isEmpty, canAcceptFileDrop else { return false }
+        let folder = target ?? (destination == session.directory ? nil :
+            session.items.prefix(while: \.isDirectory).first { $0.url == destination })
+        runFileJob(.transfer(destination: destination, move: move), urls: urls,
+                   expectedItems: originals ?? session.selectedItems,
+                   expectedDestination: folder, verb: move ? L("移动") : L("拷贝"))
+        return true
     }
 
     @objc func copySelection() {
-        if let editor = activeTextEditor { editor.copy(nil); return }
+        guard canUseFileMenu else { return }
         let items = session.selectedItems
         guard !items.isEmpty else { return }
-        guard FileClipboard.shared.copy(items: items) else {
+        guard fileClipboard.copy(items: items) else {
             setStatus(L("无法写入剪贴板"), .error)
             return
         }
@@ -1318,7 +1779,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         let opening = !inspectorVisible
         if opening {
             inspector.show(item: session.current)
-        }
+        } else { inspector.cancelPendingReads() }
         inspectorVisible = opening
         configureInfoItem(toolbarItem(.photoInfo))
     }
@@ -1338,20 +1799,20 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     @objc func zoomOut() { zoomWall(by: -1) }
     @objc func fitToWindow() { zoomWall(by: 0) }
 
-    /// ⌘+ / ⌘- / ⌘0 mean two different things depending on the mode: on the wall they step the
-    /// tile size through its fixed range, and in the single-photo view they scale the photo.
+    @objc func showActualPixels() {
+        guard viewMode == .single, let target = canvas.pixelZoom, (1...8).contains(target) else { return }
+        cancelDetailGesture()
+        transition?.finish()
+        canvas.setZoom(target)
+    }
+
     private func zoomWall(by steps: Int) {
+        cancelDetailGesture()
         transition?.finish()
         switch viewMode {
         case .grid:
-            guard steps != 0 else {
-                // ⌘0 restores the default wall, the way it restores the photo's fit.
-                gridController.setZoom(.five)
-                setStatus(gridController.zoomDescription)
-                return
-            }
-            gridController.stepZoom(steps)
-            setStatus(gridController.zoomDescription)
+            if steps == 0 { gridController.setZoom(.five) }
+            else { gridController.stepZoom(steps) }
         default:
             switchMode(.single)
             switch steps {
@@ -1401,7 +1862,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     private func readMetadata(_ item: MediaItem, raw: Bool, completion: @escaping (String) -> Void) {
         metadataActionID &+= 1
         let token = metadataActionID
-        let stamp = (size: item.size, modified: item.modifiedInterval)
+        let stamp = item.version
         setStatus(L("正在读取元数据…"), .metadata)
         let receive: (String?, String?) -> Void = { [weak self] text, error in
             guard let self, self.metadataActionID == token else { return }
@@ -1451,7 +1912,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
 
     @objc func selectAllItems() {
         if let editor = activeTextEditor { editor.selectAll(nil); return }
-        if viewMode != .single { session.selectAll() }
+        if hasFileFocus, viewMode != .single { session.selectAll() }
     }
 
     @objc func sortByName() { applySort(.name) }
@@ -1468,6 +1929,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     /// a directory into the back / forward history or changes system full screen.
     func switchMode(_ mode: ViewMode) {
         guard mode != viewMode else { syncModeSelection(); return }
+        if detailGesture != nil { cancelGestures() }
         if mode == .single {
             let index = session.selection.first(where: { session.item(at: $0).map(canPreview) == true })
                 ?? session.items.firstIndex(where: canPreview)
@@ -1505,20 +1967,29 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             .clipped(to: contentHost.bounds)
     }
 
-    private func presentDetail(at index: Int?) {
+    private func presentDetail(at index: Int?, restoring group: IndexSet? = nil) {
         guard viewMode != .single else { return }
         QuickLookPresenter.shared.closeIfVisible()
         let item = index.flatMap(session.item(at:))
-        let reversal = transition?.itemURL == item?.url ? transition?.current : nil
-        transition?.finish()
+        let reversal = transition?.item == item ? transition?.current : nil
+        if transition?.isInteractive != true || transition?.item != item || transition?.opening != true {
+            transition?.finish()
+        }
         let from = reversal?.source ?? index.flatMap { browseSource(at: $0) }
-        if session.selection.count > 1, let index, session.selection.contains(index) {
-            selectionBeforePreview = (session.directory, Set(session.selectedItems.map(\.url)))
+        let original = group ?? session.selection
+        if original.count > 1, let index, original.contains(index) {
+            selectionBeforePreview = (session.directory, .init(original.compactMap(session.item(at:))))
         } else {
             selectionBeforePreview = nil
         }
         transitioningMode = true
-        defer { transitioningMode = false }
+        defer {
+            singleController.openingBackdrop = nil
+            transitioningMode = false
+        }
+        // Opening again before the wall loaded its first thumbnail should
+        // immediately accept zoom, using the matching transition's pixels.
+        if let item, let reversal { singleController.openingBackdrop = (item, reversal.source.image) }
         setPresentation(.single)
         if let index, session.selection != IndexSet(integer: index) {
             session.select(index: index)
@@ -1536,15 +2007,16 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         guard viewMode == .single else { return }
         let item = session.current
         let index = session.selection.first
-        let reversal = transition?.itemURL == item?.url ? transition?.current : nil
+        let reversal = transition?.item == item ? transition?.current : nil
         let from = reversal?.source ?? item.flatMap { detailSource($0) }
-        transition?.finish()
+        if !animated || transition?.isInteractive != true || transition?.item != item || transition?.opening != false {
+            transition?.finish()
+        }
         transitioningMode = true
         defer { transitioningMode = false }
         var restored = session.selection
         if let saved = selectionBeforePreview, saved.directory == session.directory {
-            let matches = IndexSet(session.items.indices.filter { saved.urls.contains(session.items[$0].url) })
-            if !matches.isEmpty { restored = matches }
+            restored = saved.selection.matches(in: session.items)
         }
         selectionBeforePreview = nil
         setPresentation(browseMode)
@@ -1563,6 +2035,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         filterPopover.close()
         compactSearch.close()
         viewMode = mode
+        if statusKind == .zoom { setStatus("") }
         let showing = mode == .single
         window?.titleVisibility = showing ? .hidden : .visible
         window?.toolbar = showing ? detailToolbar : browsingToolbar
@@ -1575,25 +2048,42 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     }
 
     private func runTransition(for item: MediaItem?, from: BrowserTransitionSource?,
-                               to: BrowserTransitionSource?, opening: Bool, opacity: Float?) {
+                               to: BrowserTransitionSource?, opening: Bool, opacity: Float?,
+                               interactive: Bool = false) {
         let browser = browsingView
+        if !interactive, let transition, transition.isInteractive {
+            if let to { transition.continueTo(to) }
+            else { transition.finish() }
+            return
+        }
         guard let item, let from, let to, window?.isVisible == true,
               !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
               !contentHost.bounds.isEmpty else {
+            if interactive { return }
             browser.isHidden = opening
+            if opening { gridController.fileTransition.finish() }
             return
         }
         browser.isHidden = false
-        if opening { singleController.view.alphaValue = 0 }
-        let effect = DetailTransition(host: contentHost, url: item.url, from: from, to: to,
+        let grid = browseMode == .grid
+        if grid { gridController.setDetailTransitionURL(item.url) }
+        else { listController.setDetailTransitionURL(item.url) }
+        if opening || interactive { singleController.view.alphaValue = 0 }
+        let effect = DetailTransition(host: contentHost, item: item, from: from, to: to,
                                       opening: opening, opacity: opacity) { [weak self] in
             guard let self else { return }
             self.singleController.view.alphaValue = 1
             self.browsingView.isHidden = self.viewMode == .single
+            if grid {
+                self.gridController.setDetailTransitionURL(nil)
+                if opening { self.gridController.fileTransition.finish() }
+            } else {
+                self.listController.setDetailTransitionURL(nil)
+            }
             self.transition = nil
         }
         transition = effect
-        effect.start()
+        if interactive { effect.scrub(to: 0) } else { effect.start() }
     }
 
     private func updateDetailTitle() {
@@ -1622,6 +2112,11 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         revealBrowserItem(at: session.selection.first)
     }
 
+    static func isTrashShortcut(_ event: NSEvent) -> Bool {
+        event.type == .keyDown && event.keyCode == 51 && !event.isARepeat &&
+            event.modifierFlags.intersection([.command, .control, .option, .shift, .function]) == [.command]
+    }
+
     private func handleKey(_ event: NSEvent) -> Bool {
         guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
         switch event.keyCode {
@@ -1634,7 +2129,6 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             revealBrowserItem(at: session.selection.first)
             return true
         case 36, 76: openSelection(); return true
-        case 51, 117: moveToTrash(); return true
         case 49:
             if viewMode == .single { singleController.handleSpace(); return true }
             return previewFromKeyboard()
@@ -1681,7 +2175,16 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     }
 
     func refreshUI(force: Bool = false) {
-        if !transitioningMode, let effect = transition, effect.itemURL != session.currentURL {
+        guard !session.browsingSuspended else { return }
+        if gestureListing != session.listingRevision || lastDisplayedDirectory != session.directory {
+            gestureListing = session.listingRevision
+            cancelGestures()
+        }
+        if let active = detailGesture ?? returningDetail,
+           active.selection != session.selection || session.item(at: active.index) != active.item {
+            cancelDetailGesture()
+        }
+        if !transitioningMode, let effect = transition, !effect.isInteractive, effect.item != session.current {
             effect.finish()
         }
         if viewMode == .single, !transitioningMode, !session.isLoading, session.directory != nil,
@@ -1727,13 +2230,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         updateSelectionLabel()
         updateEmptyState()
         if inspectorVisible { inspector.show(item: session.current) }
-        if QuickLookPresenter.shared.isVisible {
-            if let payload = quickLookSelectionPayload() {
-                QuickLookPresenter.shared.syncIfVisible(payload.urls, startingAt: payload.startIndex, browser: self)
-            } else {
-                QuickLookPresenter.shared.closeIfVisible()
-            }
-        }
+        QuickLookPresenter.shared.syncIfVisible(browser: self)
         if emptyState.superview !== contentHost {
             contentHost.addSubview(emptyState)
             NSLayoutConstraint.activate([
@@ -1790,6 +2287,9 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
 
     private func updateStatusVisibility() {
         let detail = viewMode == .single
+        statusBar.overlaysMedia = detail
+        detailStatusBackground.isHidden = !detail || statusLabel.isHidden
+        statusLabel.textColor = statusKind == .error ? .systemRed : (detail ? .labelColor : .secondaryLabelColor)
         pathControl.isHidden = detail
         statusSeparator.isHidden = detail
         statusBar.isHidden = detail && statusLabel.isHidden
@@ -1810,7 +2310,6 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         let token = statusClearToken
         let isBusy = kind == .opening || kind == .directory || kind == .busy || kind == .cancelling || kind == .metadata
         let isError = kind == .error
-        statusLabel.textColor = isError ? .systemRed : .secondaryLabelColor
         statusLabel.stringValue = text
         statusLabel.toolTip = text.isEmpty ? nil : text
         statusLabel.isHidden = text.isEmpty
@@ -1821,7 +2320,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         } else {
             spinner.stopAnimation(nil)
             spinner.isHidden = true
-            if !text.isEmpty && !isError {
+            if !text.isEmpty && !isError && !(kind == .zoom && canvas.isMagnifying) {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
                     guard let self, self.statusClearToken == token else { return }
                     self.statusLabel.stringValue = ""
@@ -1877,6 +2376,19 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
+        case #selector(undoFileOperation), #selector(redoFileOperation):
+            let redo = menuItem.action == #selector(redoFileOperation)
+            menuItem.title = redo ? L("重做") : L("撤销")
+            if let editor = activeTextEditor {
+                guard editor.isEditable, let manager = editor.undoManager else { return false }
+                return redo ? manager.canRedo : manager.canUndo
+            }
+            guard hasFileFocus, canStartFileWrite,
+                  let batch = redo ? redoBatches.last : undoBatches.last else { return false }
+            menuItem.title = redo ? L("重做%@", batch.verb) : L("撤销%@", batch.verb)
+            return true
+        case #selector(putBackLastTrash):
+            return canUseFileMenu && activeTextEditor == nil && canStartFileWrite && undoBatches.last?.kind == .trash
         case #selector(toggleInspector):
             menuItem.title = inspectorVisible ? L("隐藏信息栏") : L("显示信息栏")
             menuItem.state = inspectorVisible ? .on : .off
@@ -1892,18 +2404,26 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             return true
         case #selector(copyExif), #selector(reloadExif):
             return metadataTarget != nil
-        case #selector(copySelection):
-            return activeTextEditor != nil || !session.selection.isEmpty
+        case #selector(cutFocusedSelection), #selector(copyFocusedSelection):
+            if let editor = activeTextEditor {
+                let allowed = menuItem.action == #selector(cutFocusedSelection) ? editor.isEditable : editor.isSelectable
+                return allowed && editor.selectedRange().length > 0
+            }
+            return hasFileFocus && !session.selection.isEmpty
+        case #selector(cutSelection), #selector(copySelection):
+            return canUseFileMenu && !session.selection.isEmpty
         case #selector(selectAllItems):
-            return activeTextEditor != nil || viewMode != .single
+            if let editor = activeTextEditor { return editor.isSelectable }
+            return hasFileFocus && viewMode != .single
         case #selector(hardRefreshFolder):
             return !isRefreshingCache && session.directory != nil && !session.isLoading
-        case #selector(moveToTrash), #selector(deletePermanently):
+        case #selector(moveFocusedSelectionToTrash), #selector(moveToTrash), #selector(deletePermanently):
             let count = viewMode == .single ? deletionTargets.count : session.selection.count
-            if menuItem.action == #selector(moveToTrash) {
+            if menuItem.action != #selector(deletePermanently) {
                 menuItem.title = count > 1 ? L("将 %@ 项移到废纸篓", String(count)) : L("移到废纸篓")
             }
-            return count > 0 && !isCheckingTrash && !FileOperations.shared.isRunning && window?.isKeyWindow == true
+            let allowed = menuItem.action == #selector(moveFocusedSelectionToTrash) ? hasFileFocus : canUseFileMenu
+            return allowed && count > 0 && canStartFileWrite
         case #selector(openItem): return viewMode != .single && !session.selection.isEmpty
         case #selector(showQuickLook), #selector(copyFilePaths), #selector(revealInFinder):
             return !session.selection.isEmpty
@@ -1912,14 +2432,14 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         case #selector(showCurrentFolderInfo):
             return session.directory != nil
         case #selector(renameSelection):
-            return session.selection.count == 1
+            return canUseFileMenu && canStartFileWrite && session.selection.count == 1
         case #selector(newFolder):
-            return session.directory != nil
-        case #selector(cutSelection):
-            return activeTextEditor != nil || !session.selection.isEmpty
-        case #selector(pasteSelection), #selector(pasteItems), #selector(movePastedItems):
-            return activeTextEditor != nil
-                || (session.directory != nil && !FileClipboard.shared.isEmpty)
+            return canUseFileMenu && canStartFileWrite && session.directory != nil
+        case #selector(pasteSelection), #selector(moveFocusedPastedItems), #selector(pasteItems), #selector(movePastedItems):
+            if menuItem.action == #selector(pasteSelection), let editor = activeTextEditor { return editor.isEditable }
+            let fromMenu = menuItem.action == #selector(pasteSelection) || menuItem.action == #selector(moveFocusedPastedItems)
+            return (fromMenu ? hasFileFocus : canUseFileMenu) && canStartFileWrite &&
+                session.directory != nil && !fileClipboard.isEmpty
         case #selector(goBack):
             menuItem.title = viewMode == .single ? L("返回%@", browseMode.title) : L("返回")
             return canGoBack
@@ -1956,6 +2476,9 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         case #selector(sortByKind):
             menuItem.state = session.sortKey == .kind ? .on : .off
             return true
+        case #selector(showActualPixels):
+            guard viewMode == .single, let target = canvas.pixelZoom else { return false }
+            return (1...8).contains(target)
         case #selector(zoomIn), #selector(zoomOut), #selector(fitToWindow):
             if menuItem.action == #selector(fitToWindow) {
                 menuItem.title = viewMode == .single ? L("适应窗口") : L("复位缩略图大小")
@@ -2014,6 +2537,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     var singlePipelineStatsForTesting: String { singleController.pipelineStatsForTesting }
     var contentHostForTesting: NSView { contentHost }
     var statusBarForTesting: NSView { statusBar }
+    var detailStatusBackgroundForTesting: NSView { detailStatusBackground }
     /// Test hook: 状态栏左边那行字（目录不可用之类的如实汇报都在这里）。
     var statusTextForTesting: String { statusLabel.stringValue }
     var gridControllerIsVisible: Bool { installed === gridController && gridController.view.superview != nil }
@@ -2444,5 +2968,233 @@ extension BrowserController: NSToolbarItemValidation {
         default:
             return true
         }
+    }
+}
+
+// MARK: - Interactive detail presentation
+
+private extension BrowserController {
+    func catchReturn(opening: Bool, pull: Bool, at point: CGPoint? = nil) -> Bool {
+        guard let held = returningDetail, held.opening == opening, (held.pull != nil) == pull,
+              held.hostSize == contentHost.bounds.size, held.selection == session.selection,
+              session.item(at: held.index) == held.item, let transition, transition.isInteractive,
+              transition.item == held.item else { return false }
+        if let point, !transition.current.source.frame.contains(contentHost.convert(point, from: nil)) {
+            return false
+        }
+        detailReturn.stop()
+        returningDetail = nil
+        detailGesture = held
+        return true
+    }
+
+    func handlePullDown(_ offset: CGPoint, phase: NSEvent.Phase) {
+        if phase.contains(.began), !catchReturn(opening: false, pull: true) {
+            guard viewMode == .single, canvas.zoom == 1, canvas.bounds.height > 0,
+                  let index = session.selection.first, let item = session.item(at: index),
+                  item.isPhoto, !transitioningMode, detailGesture == nil else { return }
+            cancelDetailGesture()
+            transition?.finish()
+            let gesture = DetailGesture(item: item, index: index, opening: false,
+                selection: session.selection, point: .zero, hostSize: contentHost.bounds.size,
+                active: true, pull: DetailPull(offset: offset, height: canvas.bounds.height))
+            detailGesture = gesture
+            beginDetailGesture(gesture)
+        }
+        guard var gesture = detailGesture, let pull = gesture.pull else { return }
+        guard viewMode == .single, canvas.zoom == 1, canvas.bounds.height == pull.height,
+              gesture.hostSize == contentHost.bounds.size, gesture.item == session.item(at: gesture.index),
+              gesture.selection == session.selection else { cancelDetailGesture(); return }
+        if !phase.contains(.cancelled) { gesture.pull?.offset = offset }
+        updateDetailGesture(gesture, phase: phase)
+    }
+
+    func handleMagnification(_ event: NSEvent, owner: BrowserGestures.Region) {
+        let phase = event.phase
+        let point = event.locationInWindow
+        let opening = owner == .grid
+        func zoom(_ phase: NSEvent.Phase, _ delta: CGFloat, at point: CGPoint) {
+            if opening { gridController.magnify(phase: phase, delta: delta, at: point) }
+            else { canvas.magnify(phase: phase, delta: delta, at: point) }
+        }
+        if phase.isEmpty || (phase.contains(.began) && !catchReturn(opening: opening, pull: false, at: point)) {
+            cancelDetailGesture()
+            historySwipe.cancel()
+            transition?.finish()
+            canvas.cancelScrolling()
+            let index = opening ? gridController.expansionTarget(at: point)
+                                : (canvas.zoom == 1 ? session.selection.first : nil)
+            if !phase.isEmpty, let index, let item = session.item(at: index), !item.isDirectory {
+                detailGesture = DetailGesture(item: item, index: index, opening: opening, selection: session.selection,
+                                          point: point, hostSize: contentHost.bounds.size)
+            }
+        }
+        guard var gesture = detailGesture else { zoom(phase, event.magnification, at: point); return }
+        guard gesture.hostSize == contentHost.bounds.size, gesture.item == session.item(at: gesture.index),
+              gesture.selection == session.selection, event.magnification.isFinite else {
+            cancelDetailGesture()
+            return
+        }
+        if !phase.contains(.cancelled) { gesture.amount += event.magnification }
+        if !gesture.active, gesture.travel < -BrowseMagnification.directionSlop {
+            // The initial movement belonged to ordinary zoom. Replay the tiny
+            // undecided portion once, then leave that owner in place to lift.
+            detailGesture = nil
+            zoom(.began, gesture.amount, at: gesture.point)
+            if phase.isTerminal { zoom(phase, 0, at: point) }
+            return
+        }
+        if !gesture.active, gesture.travel > BrowseMagnification.directionSlop {
+            gesture.active = true
+            beginDetailGesture(gesture)
+        }
+        updateDetailGesture(gesture, phase: phase)
+    }
+
+    func updateDetailGesture(_ gesture: DetailGesture, phase: NSEvent.Phase) {
+        detailGesture = gesture
+        if gesture.active { showDetailGesture(gesture) }
+        guard phase.isTerminal else { return }
+        detailGesture = nil
+        guard gesture.active else { return }
+        if !phase.contains(.cancelled), gesture.shouldCommit {
+            // Existing presentation code samples the hand-driven transition
+            // and takes over from that exact frame. Only now can selection,
+            // title, player, prefetch or the hidden browser viewport change.
+            browsingView.alphaValue = 1
+            singleController.view.alphaValue = transition == nil ? 1 : 0
+            if gesture.opening { presentDetail(at: gesture.index) }
+            else { dismissDetail() }
+        } else {
+            let resumable = !phase.contains(.cancelled) && transition?.isInteractive == true
+            returningDetail = resumable ? gesture.returning(at: 1) : nil
+            detailReturn.run(in: contentHost, duration: 0.24, curve: .settle) { [weak self] progress in
+                guard let self else { return }
+                if resumable { self.returningDetail = gesture.returning(at: 1 - progress) }
+                self.showDetailGesture(gesture, remaining: 1 - progress)
+                if progress == 1 { self.finishDetailGesture() }
+            }
+        }
+    }
+
+    func beginDetailGesture(_ gesture: DetailGesture) {
+        let from: BrowserTransitionSource?
+        let to: BrowserTransitionSource?
+        if gesture.opening {
+            from = browseSource(at: gesture.index)
+            guard let image = from?.image, let window else { return }
+            let usable = contentHost.bounds.intersection(contentHost.convert(window.contentLayoutRect, from: nil))
+            let fit = BrowserTransitionSource.imageRect(for: image, in: usable, fill: false)
+            to = BrowserTransitionSource(image: image, frame: fit, imageFrame: fit, cornerRadius: 0)
+        } else {
+            // A playing movie or Live Photo must keep its current timeline
+            // and surface until release. Use a fade when no still is available.
+            guard gesture.item.isPhoto, !singleController.isPlayingLivePhoto,
+                  let detail = detailSource(gesture.item) else { return }
+            from = detail
+            if let tile = browseSource(at: gesture.index, fallback: detail.image) {
+                to = tile
+            } else {
+                // Paging can leave the destination offscreen. Do not scroll
+                // the hidden browser until dismissDetail has actually committed.
+                let small = detail.frame.insetBy(dx: detail.frame.width * 0.24, dy: detail.frame.height * 0.24)
+                to = BrowserTransitionSource(image: detail.image, frame: small, imageFrame: small, cornerRadius: 8)
+            }
+        }
+        runTransition(for: gesture.item, from: from, to: to, opening: gesture.opening,
+                      opacity: nil, interactive: true)
+    }
+
+    func showDetailGesture(_ gesture: DetailGesture, remaining: CGFloat = 1) {
+        if let transition, transition.isInteractive {
+            if let pull = gesture.pull { transition.hold(pull, remaining: remaining) }
+            else { transition.pinch(by: gesture.sizeChange * remaining, at: gesture.point) }
+        } else {
+            let progress = gesture.pull.map { $0.displacement.y / $0.height } ?? min(1, gesture.sizeChange)
+            installed?.view.alphaValue = 1 - 0.35 * progress * remaining
+        }
+    }
+
+    func cancelDetailGesture() {
+        guard !transitioningMode else { return }
+        guard detailGesture != nil || detailReturn.isRunning || transition?.isInteractive == true else { return }
+        detailGesture = nil
+        detailReturn.stop()
+        finishDetailGesture()
+    }
+
+    func finishDetailGesture() {
+        returningDetail = nil
+        if transition?.isInteractive == true { transition?.finish() }
+        installed?.view.alphaValue = 1
+    }
+}
+
+// MARK: - System Quick Look gestures
+
+private extension BrowserController {
+    struct ForceClick {
+        let row: Int
+        let item: MediaItem
+        let origin: CGPoint
+        let group: IndexSet
+        var opened = false
+        func contains(_ point: CGPoint) -> Bool { hypot(point.x - origin.x, point.y - origin.y) < 3 }
+    }
+
+    func quickLookRow(at point: CGPoint) -> Int? {
+        guard window?.attachedSheet == nil, detailGesture == nil, !historySwipe.isTracking,
+              !session.browsingSuspended, !filterPopover.isShown, !compactSearch.isShown else { return nil }
+        switch gestureRegion(at: point) {
+        case .grid:
+            if gridController.collection.isTrackingGesture && forceClick == nil { return nil }
+            return gridController.quickLookIndex(at: point)
+        case .list:
+            let table = listController.table
+            guard !table.isSelectingFromBlank, table.draggedMedia.isEmpty, let scroll = table.enclosingScrollView else { return nil }
+            let local = table.convert(point, from: nil)
+            guard BrowserTransitionSource.viewport(of: scroll, in: table).contains(local) else { return nil }
+            let row = table.row(at: local)
+            return row >= 0 ? row : nil
+        case .canvas:
+            let surface = singleController.view
+            guard !singleController.pager.isTracking, !canvas.isMagnifying,
+                  surface.hitTest(contentHost.convert(point, from: nil)) === canvas else { return nil }
+            return session.selection.first
+        default: return nil
+        }
+    }
+
+    /// Leave the system pressure configuration intact. Only a primary press
+    /// capable of producing pressure events can later reach the second stage.
+    func prepareForceClick(_ event: NSEvent) {
+        guard event.clickCount == 1, event.associatedEventsMask.contains(.pressure),
+              event.modifierFlags.intersection([.shift, .command, .option, .control]).isEmpty,
+              let row = quickLookRow(at: event.locationInWindow), let item = session.item(at: row) else { return }
+        forceClick = ForceClick(row: row, item: item, origin: event.locationInWindow, group: session.selection)
+    }
+
+    func quickLook(at point: CGPoint, flags: NSEvent.ModifierFlags) -> Bool {
+        guard flags.intersection([.shift, .command, .option, .control]).isEmpty,
+              let row = quickLookRow(at: point), let item = session.item(at: row) else { return false }
+        if let press = forceClick {
+            guard press.contains(point), press.row == row, press.item == item else { return false }
+            if press.opened { return true }
+            forceClick?.opened = true
+        }
+        guard !QuickLookPresenter.shared.isVisible else { return true }
+        let group = forceClick?.group ?? session.selection
+        // Mouse-up from a force click must not collapse a multi-selection or
+        // turn into a file drag. The normal double-click path is unaffected.
+        gridController.collection.cancelMarquee()
+        canvas.cancelPress()
+        if group.count > 1 {
+            if viewMode == .list { listController.table.preserveGroupThroughMouseUp(group) }
+            session.setSelection(group)
+        } else if !session.selection.contains(row) {
+            session.select(index: row)
+        }
+        previewAtPoint(self, row)
+        return true
     }
 }

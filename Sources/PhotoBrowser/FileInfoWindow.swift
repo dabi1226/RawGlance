@@ -679,7 +679,7 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
 
     private func applyPreviewIcon(for item: MediaItem, token: Int) {
         previewImageView.contentTintColor = nil
-        let version = (size: item.size, modified: item.modifiedInterval)
+        let version = item.version
         if let cached = ThumbnailMemoryStore.shared.preview(url: item.url, version: version, edge: 128)?.image {
             previewImageView.image = NSImage(cgImage: cached, size: NSSize(width: 56, height: 56))
             return
@@ -744,7 +744,7 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
     }
 
     private func populateMediaSpecsAsync(for item: MediaItem, token: Int) {
-        let stamp = (size: item.size, modified: item.modifiedInterval)
+        let stamp = item.version
         if item.kind == .video {
             if let info = VideoPosterStore.shared.cachedInfo(for: item.url, stamp: stamp) {
                 renderVideoSpecs(info)
@@ -1007,7 +1007,8 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
     }
 
     @objc private func changeAllPressed() {
-        guard let appURL = currentlySelectedAppURL, let utType = currentUTType else { return }
+        guard let window, window.isVisible, window.attachedSheet == nil,
+              let appURL = currentlySelectedAppURL, let utType = currentUTType else { return }
         let appName = OpenWithResolver.applicationName(for: appURL)
         let extLabel = currentExtension.isEmpty
             ? (utType.localizedDescription ?? utType.identifier)
@@ -1015,15 +1016,9 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
         let alert = NSAlert()
         alert.messageText = L("默认用「%@」打开 %@ 文件？", appName, extLabel)
         alert.informativeText = L("此更改将应用到这台 Mac 上的所有 %@ 文件。", extLabel)
-        alert.addButton(withTitle: L("全部更改"))
-        alert.addButton(withTitle: L("取消"))
-        if let window {
-            alert.beginSheetModal(for: window) { [weak self] response in
-                guard response == .alertFirstButtonReturn else { return }
-                self?.applyDefaultApplication(appURL, for: utType)
-            }
-        } else {
-            applyDefaultApplication(appURL, for: utType)
+        alert.beginConfirmation(for: window, action: L("全部更改")) { [weak self] confirmed in
+            guard confirmed, self?.currentlySelectedAppURL == appURL, self?.currentUTType == utType else { return }
+            self?.applyDefaultApplication(appURL, for: utType)
         }
     }
 
@@ -1097,5 +1092,9 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
     var openWithSectionHiddenForTesting: Bool { openWithCard.isHidden }
     var targetUTTypeForTesting: UTType? { currentUTType }
     var feedbackTextForTesting: String { openWithFeedbackLabel.isHidden ? "" : openWithFeedbackLabel.stringValue }
+    func requestDefaultChangeForTesting() -> NSWindow? {
+        changeAllButton.performClick(nil)
+        return window?.attachedSheet
+    }
     func closeForTesting() { window?.orderOut(nil) }
 }

@@ -30,6 +30,16 @@ final class GridMarqueeTests: WallTestCase {
         try XCTUnwrap(browser.gridController.collection.collectionViewLayout as? GridLayout)
     }
 
+    private func makeLongWall() throws -> (BrowserController, NSWindow) {
+        for i in 1...120 {
+            try fm.copyItem(at: library.appendingPathComponent("Photo1.jpg"),
+                            to: library.appendingPathComponent("Row\(i).jpg"))
+        }
+        let (browser, window) = try makeWall(width: 970, height: 665)
+        browser.gridController.collection.startFileDrag = { _, _, _, _ in XCTFail("留白起拖不能交给系统拖放") }
+        return (browser, window)
+    }
+
     /// 真实事件路径：留白上 mouseDown → 拖动 → 松手，框内判定由 `NavigableCollectionView` 自己走。
     private func marquee(_ collection: NavigableCollectionView, window: NSWindow,
                          from start: NSPoint, through positions: [NSPoint],
@@ -160,5 +170,60 @@ final class GridMarqueeTests: WallTestCase {
                            "⌘ 反选应以起拖选择为准，拖动事件本身不能反复翻转同一张")
         }
         XCTAssertTrue(browser.session.selection.isEmpty)
+    }
+
+    func testScrollAcrossRecycledRowsAndReverseBeforeCommitting() throws {
+        let (browser, window) = try makeLongWall()
+        defer { window.orderOut(nil) }
+        let grid = browser.gridController, collection = grid.collection
+        let layout = try wallLayout(browser)
+        let original: IndexSet = [0, 77]
+        browser.session.setSelection(original)
+        let start = NSPoint(x: layout.sectionInset.left / 2, y: layout.photoArea * 0.3 + layout.sectionInset.top)
+        func end(row: Int) -> NSPoint {
+            NSPoint(x: collection.bounds.width - start.x, y: layout.photoAreaFrame(at: row * layout.columns).midY)
+        }
+        marquee(collection, window: window, from: start, through: [end(row: 1), end(row: 14), end(row: 9)],
+                flags: .command) { step in
+            XCTAssertEqual(browser.session.selection, original)
+            if step < 2 {
+                grid.scrollToOffsetForTesting(layout.pitchY * (step == 0 ? 13 : 8))
+                window.layoutIfNeeded()
+            }
+            XCTAssertTrue(self.spin(seconds: 1) {
+                collection.item(at: IndexPath(item: 0, section: 0)) == nil
+            }, "起点应已被回收")
+        }
+        XCTAssertEqual(browser.session.selection,
+                       original.symmetricDifference(IndexSet(integersIn: 0..<(10 * layout.columns))))
+    }
+
+    @MainActor
+    func testStationaryEdgeScrollStopsOnEscapeAndFocusLoss() throws {
+        let (browser, window) = try makeLongWall()
+        defer { window.orderOut(nil) }
+        let collection = browser.gridController.collection
+        let layout = try wallLayout(browser)
+        let scroll = try XCTUnwrap(collection.enclosingScrollView)
+        let clip = scroll.contentView
+        browser.session.setSelection([1])
+        for cancelByFocus in [false, true] {
+            let visible = BrowserTransitionSource.viewport(of: scroll, in: collection)
+            let start = NSPoint(x: layout.sectionInset.left / 2, y: visible.midY)
+            let end = NSPoint(x: visible.midX, y: visible.maxY + 60)
+            let y = clip.bounds.minY
+            marquee(collection, window: window, from: start, through: [end]) { _ in
+                XCTAssertTrue(self.spin(seconds: 1.5) { clip.bounds.minY > y + 150 }, "停在边缘应连续滚动")
+                XCTAssertTrue(collection.visibleItems().contains { ($0 as? MediaGridItem)?.marqueeSelected == true })
+                XCTAssertEqual(browser.session.selection, [1])
+                if cancelByFocus { window.makeFirstResponder(nil) } else { collection.cancelOperation(nil) }
+                XCTAssertFalse(collection.isTrackingGesture)
+                let stopped = clip.bounds.minY
+                RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+                XCTAssertEqual(clip.bounds.minY, stopped, accuracy: 0.5)
+                XCTAssertFalse(collection.visibleItems().contains { ($0 as? MediaGridItem)?.marqueeSelected != nil })
+            }
+            XCTAssertEqual(browser.session.selection, [1], "取消后到达的 mouseUp 不能覆盖原选择")
+        }
     }
 }

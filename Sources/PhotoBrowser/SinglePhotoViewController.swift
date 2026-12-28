@@ -7,12 +7,19 @@ import PhotoBrowserCore
 final class SinglePhotoViewController: NSViewController {
     private let session: BrowserSession
     let canvas = ImageCanvas(frame: .zero)
+    let pager = PhotoPager(frame: .zero)
+    private var pageItem: MediaItem?
     private let controls = controlMaterial()
+    private lazy var playbackWidth = controls.widthAnchor.constraint(equalToConstant: 420)
     private let playButton = NSButton()
+    private let seekSpinner = NSProgressIndicator()
     private let progress = PlaybackSlider(frame: .zero)
     private let elapsedTime = NSTextField(labelWithString: "0:00")
     private let totalTime = NSTextField(labelWithString: "0:00")
     private var pendingSeek: UUID?
+    private var videoScrub: VideoScrubber?
+    private var hasVideoTrack = false
+    private(set) var seekCountForTesting = 0
     private let prevNavGlass = controlMaterial()
     private let nextNavGlass = controlMaterial()
     private let prevHotspot = NSButton()
@@ -24,6 +31,7 @@ final class SinglePhotoViewController: NSViewController {
     private var videoTask: Task<Void, Never>?
     private var movieIdentifierTask: Task<Void, Never>?
     private let livePhoto: LivePhotoPlayback
+    var isPlayingLivePhoto: Bool { livePhoto.isBusy }
     private var videoItem: MediaItem?
     private var videoPoster: CGImage?
     private var player: AVPlayer?
@@ -34,9 +42,10 @@ final class SinglePhotoViewController: NSViewController {
         (controls, playButton, progress, elapsedTime, totalTime)
     }
     private let notice = NSTextField(labelWithString: "")
+    var visibleNoticeForTesting: String? { notice.isHidden ? nil : notice.stringValue }
     /// 不是图片也不是可播媒体的文件，在大图里显示成它自己的类型图标 + 说明，而不是一句解码失败。
     private let mediaIcon = NSImageView()
-    let pipeline = PreviewPipeline()
+    let pipeline: PreviewPipeline
     private var pixels = 1024
     private var direction = 1
     private var displayedIndex: Int?
@@ -44,12 +53,14 @@ final class SinglePhotoViewController: NSViewController {
     /// to tell whether a switch is a real change.
     private var displayedURL: URL?
     private var displayedPhoto: MediaItem?
+    private var pendingArrival: MediaItem?
 
     func isShowing(_ item: MediaItem) -> Bool {
         displayedPhoto == item && canvas.displayedURL == item.url && canvas.displayedImage != nil
     }
 
     func clearCachedPreviews() {
+        canvas.cancelScrolling()
         livePhoto.clear()
         loadedRevision = -1
         pipeline.reset(files: [])
@@ -65,14 +76,28 @@ final class SinglePhotoViewController: NSViewController {
     var onExitPreview: (() -> Void)?
     /// 从网格或共享缩略图内存池取已解码的 1536px 图像做 0ms 垫底，原图后台解完无感替换。
     var backdropProvider: ((Int, MediaItem) -> CGImage?)?
+    var openingBackdrop: (item: MediaItem, image: CGImage)?
 
-    init(session: BrowserSession) {
+    private func backdrop(at index: Int, for item: MediaItem) -> CGImage? {
+        if let openingBackdrop, openingBackdrop.item == item { return openingBackdrop.image }
+        return backdropProvider?(index, item)
+    }
+
+    init(session: BrowserSession, pipeline: PreviewPipeline = PreviewPipeline()) {
         self.session = session
+        self.pipeline = pipeline
         self.livePhoto = LivePhotoPlayback(session: session)
         super.init(nibName: nil, bundle: nil)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    deinit {
+        videoTask?.cancel()
+        movieIdentifierTask?.cancel()
+        if let timeObserver { player?.removeTimeObserver(timeObserver) }
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+    }
 
     /// Exposed for the standalone test program, which waits for the decoded frame.
     var displayedIndexForTesting: Int? { canvas.displayedImage == nil ? nil : displayedIndex }
@@ -105,22 +130,33 @@ final class SinglePhotoViewController: NSViewController {
         container.onMouseMoved = { [weak self] windowPoint in self?.handlePointerMoved(windowPoint) }
         container.onMouseExited = { [weak self] in self?.handlePointerExited() }
         view = container
+        container.addSubview(pager)
+        pager.translatesAutoresizingMaskIntoConstraints = false
+        canvas.pager = pager
+        pager.page = { [weak self] delta in self?.page(delta) }
+        pager.turn = { [weak self] delta in self?.step(delta) }
         canvas.translatesAutoresizingMaskIntoConstraints = false
 
         notice.translatesAutoresizingMaskIntoConstraints = false
         notice.alignment = .center
+        notice.maximumNumberOfLines = 3
+        notice.lineBreakMode = .byWordWrapping
         notice.font = .systemFont(ofSize: 14)
         notice.textColor = .secondaryLabelColor
         notice.isHidden = true
         mediaIcon.translatesAutoresizingMaskIntoConstraints = false
         mediaIcon.imageScaling = .scaleProportionallyUpOrDown
         mediaIcon.isHidden = true
-        for subview in [canvas, mediaIcon, notice] { container.addSubview(subview) }
+        for subview in [canvas, mediaIcon, notice] { pager.addSubview(subview) }
         NSLayoutConstraint.activate([
-            canvas.topAnchor.constraint(equalTo: container.safeAreaLayoutGuide.topAnchor),
-            canvas.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            canvas.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            canvas.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            pager.topAnchor.constraint(equalTo: container.safeAreaLayoutGuide.topAnchor),
+            pager.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            pager.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            pager.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            canvas.topAnchor.constraint(equalTo: pager.topAnchor),
+            canvas.leadingAnchor.constraint(equalTo: pager.leadingAnchor),
+            canvas.trailingAnchor.constraint(equalTo: pager.trailingAnchor),
+            canvas.bottomAnchor.constraint(equalTo: pager.bottomAnchor),
             mediaIcon.centerXAnchor.constraint(equalTo: canvas.centerXAnchor),
             mediaIcon.centerYAnchor.constraint(equalTo: canvas.centerYAnchor, constant: -24),
             mediaIcon.widthAnchor.constraint(equalToConstant: 96),
@@ -133,7 +169,7 @@ final class SinglePhotoViewController: NSViewController {
         // In short windows the transparent edge navigation areas can extend
         // down to the transport. The visible controls must win hit testing.
         buildControls(in: container)
-        livePhoto.install(in: container, above: canvas)
+        livePhoto.install(in: pager, above: canvas)
         canvas.onPlayback = { [weak self] in self?.handleSpace() }
         canvas.onExit = { [weak self] in self?.onExitPreview?() }
         canvas.onStep = { [weak self] delta in self?.step(delta) }
@@ -145,21 +181,32 @@ final class SinglePhotoViewController: NSViewController {
             guard let self, let browser = self.browser else { return nil }
             return MediaContextMenu.make(browser: browser, clickedItem: self.session.current)
         }
-        canvas.onResize = { [weak self] in self?.scheduleResize() }
+        canvas.onResize = { [weak self] in
+            guard let self else { return }
+            if !self.controls.isHidden { self.updatePlaybackWidth() }
+            self.scheduleResize()
+        }
         canvas.onZoomChanged = { [weak self] in
             guard let self, self.isActive else { return }
             self.refreshLivePhotoAvailability()
-            self.reportStatus()
             self.scheduleResize()
+            if !self.canvas.isMagnifying { self.reportStatus() }
         }
+        canvas.onMagnificationChanged = { [weak self] in self?.scheduleZoomStatus() }
         pipeline.onReady = { [weak self] index, preview in
             guard let self else { return }
             guard let item = self.session.item(at: index),
                   item.url == self.session.current?.url else { return }
             self.present(preview, index: index)
         }
+        pipeline.onPrefetchReady = { [weak self] index, preview in
+            guard let self, self.isActive, self.loadedRevision == self.session.listingRevision,
+                  let item = self.session.item(at: index) else { return }
+            self.pager.upgrade(item, image: preview.image)
+        }
         pipeline.onFailure = { [weak self] index, message in
             guard let self, self.session.selection.contains(index) else { return }
+            self.pendingArrival = nil
             self.notice.stringValue = message
             self.notice.isHidden = false
         }
@@ -167,10 +214,36 @@ final class SinglePhotoViewController: NSViewController {
 
     // MARK: - Showing the selection
 
-    func stopLivePhotoPlayback() { livePhoto.stop() }
+    /// Resolve once per direction, never once per movement. This path cannot
+    /// issue a read, publish metadata, start a movie or change the selection.
+    private func page(_ delta: Int) -> PhotoPager.Page? {
+        guard isActive, loadedRevision == session.listingRevision, pageItem == session.current,
+              let index = delta == 0 ? session.selection.first : session.adjacentItem(delta),
+              let item = session.item(at: index) else { return nil }
+        let current = isShowing(item) ? canvas.displayedImage : (videoItem == item ? videoPoster : nil)
+        let image = current ?? pipeline.cachedPreview(index: index, pixels: previewPixelSize(zoom: 1))?.image
+            ?? backdropProvider?(index, item)
+        return .init(item: item, image: image)
+    }
 
     func stopMediaPlayback() {
-        stopLivePhotoPlayback()
+        // The window can be reopened. Keep its visible frame and paused playback
+        // position, but discard speculative reads and unfinished media loads.
+        canvas.cancelScrolling()
+        videoScrub?.resumeRate = 0
+        cancelTimeline()
+        isActive = false
+        pendingArrival = nil
+        resizeWork?.cancel()
+        resizeWork = nil
+        hoverHideWork?.cancel()
+        hoverHideWork = nil
+        hoverLocationInCanvas = nil
+        livePhoto.clear()
+        pipeline.suspend()
+        movieIdentifierTask?.cancel()
+        movieIdentifierTask = nil
+        if player == nil { teardownPlayer() }
         pendingSeek = nil
         player?.pause()
         updatePlaybackButton()
@@ -194,7 +267,18 @@ final class SinglePhotoViewController: NSViewController {
         livePhoto.update(item)
     }
 
-    func showSelection(reuseImage: Bool = false) {
+    func revealAfterRemoval() {
+        guard isActive, let item = session.current, item.isPhoto else { return }
+        if isShowing(item) { canvas.revealAfterRemoval() }
+        else { pendingArrival = item }
+    }
+
+    func showSelection() {
+        if pageItem != session.current || loadedRevision != session.listingRevision {
+            canvas.cancelScrolling()
+            pageItem = session.current
+        }
+        if pendingArrival != session.current { pendingArrival = nil }
         refreshLivePhotoAvailability()
         // The row index is not the identity of the shown photo: a re-sort can move the selected
         // entry, so everything here works from the selected item and its URL.
@@ -237,31 +321,32 @@ final class SinglePhotoViewController: NSViewController {
         canvas.isHidden = false
         mediaIcon.isHidden = true
         notice.isHidden = true
-        if !reuseImage {
-            if let preview = pipeline.select(index: index, pixels: pixels, direction: direction) {
-                present(preview, index: index)
-            } else if let failure = pipeline.failure(index: index, pixels: pixels) {
-                canvas.display(nil, name: item.name)
-                displayedIndex = nil
+        // 翻图会复位缩放。第一笔读取就按新照片的适应尺寸请求，不能沿用上张 8 倍放大的预算。
+        let sameFrame = isShowing(item)
+        if !sameFrame { pixels = previewPixelSize(zoom: 1) }
+        if let preview = pipeline.select(index: index, pixels: pixels, direction: direction,
+                                         prefetchNeighbors: !sameFrame || canvas.zoom == 1) {
+            present(preview, index: index)
+        } else if sameFrame {
+            // 放大、调整窗口和重排期间保留已经显示的清晰像素，直到新图到达。
+            displayedIndex = index
+            if let failure = pipeline.failure(index: index, pixels: pixels) {
                 notice.stringValue = failure
                 notice.isHidden = false
-            } else if let backdrop = backdropProvider?(index, item) {
-                // 0ms 秒开：直接铺上网格已解码的 1536px 缩略图垫底，后台全尺寸原图解完原地提清且不重置缩放。
-                let changed = displayedURL != item.url
-                displayedIndex = index
-                displayedURL = item.url
-                displayedPhoto = item
-                canvas.display(backdrop, name: item.name, resetTransform: changed, url: item.url)
-                reportStatus()
-            } else {
-                // Loading belongs to the selected file. Never relabel the previous picture.
-                if !isShowing(item) {
-                    canvas.display(nil, name: item.name)
-                    displayedIndex = nil
-                    notice.stringValue = L("正在读取原图…")
-                    notice.isHidden = false
-                }
             }
+        } else if let backdrop = backdrop(at: index, for: item), pipeline.failure(index: index, pixels: pixels) == nil {
+            displayedIndex = index
+            displayedURL = item.url
+            displayedPhoto = item
+            canvas.display(backdrop, name: item.name, url: item.url)
+        } else {
+            // Loading belongs to the selected file. Never relabel the previous picture.
+            displayedIndex = nil
+            displayedURL = nil
+            displayedPhoto = nil
+            canvas.display(nil, name: item.name)
+            notice.stringValue = pipeline.failure(index: index, pixels: pixels) ?? L("正在读取原图…")
+            notice.isHidden = false
         }
         refreshNavigationOverlays()
         onItemShown?(item)
@@ -272,9 +357,8 @@ final class SinglePhotoViewController: NSViewController {
 
     func updateFiles() {
         guard loadedRevision != session.listingRevision else { return }
-        let urls = session.items.map(\.url)
         loadedRevision = session.listingRevision
-        pipeline.reset(files: urls)
+        pipeline.reset(items: session.items, displayable: session.displayableIndices)
     }
 
     private func present(_ preview: DecodedPreview, index: Int) {
@@ -286,17 +370,42 @@ final class SinglePhotoViewController: NSViewController {
         // Published only once the pixels are actually on screen: the canvas is the source of
         // truth for "this photo is being shown", not the selection. A different photo resets
         // the zoom so browsing stays predictable.
-        let changed = displayedURL != item.url
+        let changed = displayedPhoto != item
         displayedIndex = index
         displayedURL = item.url
         displayedPhoto = item
-        canvas.display(preview.image, name: item.name, resetTransform: changed, url: item.url)
+        canvas.display(preview.image, name: item.name, resetTransform: changed, url: item.url,
+                       sourcePixelSize: preview.sourcePixelSize)
+        if pendingArrival == item {
+            pendingArrival = nil
+            canvas.revealAfterRemoval()
+        }
         onItemShown?(item)
-        reportStatus()
+    }
+
+    private var zoomStatusPending = false
+    private func scheduleZoomStatus() {
+        guard isActive, !zoomStatusPending else { return }
+        zoomStatusPending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.zoomStatusPending = false
+            if self.isActive, self.canvas.isMagnifying { self.reportStatus() }
+        }
     }
 
     private func reportStatus() {
-        onStatus?(String(format: "%.0f%%", Double(canvas.zoom * 100)))
+        guard canvas.zoom > 1 else { onStatus?(""); return }
+        let fit = String(format: "%.2f×", canvas.zoom)
+        guard let image = canvas.displayedImage else { onStatus?(fit); return }
+        let preview = "\(image.width)×\(image.height)"
+        if let source = canvas.sourcePixelSize, let pixelZoom = canvas.pixelZoom, pixelZoom > 0 {
+            let ratio = String(format: "%.0f%%", 100 * canvas.zoom / pixelZoom)
+            let original = "\(Int(source.width))×\(Int(source.height))"
+            onStatus?(L("原图 %@（%@） · 预览 %@ px", ratio, original, preview))
+        } else {
+            onStatus?(L("适应窗口 %@ · 预览 %@ px", fit, preview))
+        }
     }
 
     // MARK: - Video and audio
@@ -305,7 +414,7 @@ final class SinglePhotoViewController: NSViewController {
         controls.translatesAutoresizingMaskIntoConstraints = false
         controls.cornerRadius = 24
         let bar = NSView()
-        for view in [playButton, elapsedTime, progress, totalTime] {
+        for view in [playButton, elapsedTime, progress, totalTime, seekSpinner] {
             view.translatesAutoresizingMaskIntoConstraints = false
             bar.addSubview(view)
         }
@@ -317,6 +426,10 @@ final class SinglePhotoViewController: NSViewController {
         playButton.setAccessibilityLabel(L("播放/暂停"))
         updatePlaybackButton()
         playButton.target = self; playButton.action = #selector(playPressed)
+        seekSpinner.style = .spinning
+        seekSpinner.controlSize = .small
+        seekSpinner.isDisplayedWhenStopped = false
+        seekSpinner.setAccessibilityLabel(L("正在读取视频…"))
         for label in [elapsedTime, totalTime] {
             label.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
             label.textColor = .labelColor
@@ -333,15 +446,8 @@ final class SinglePhotoViewController: NSViewController {
         controls.contentView = bar
         container.addSubview(controls)
 
-        let proportional = controls.widthAnchor.constraint(equalTo: canvas.widthAnchor, multiplier: 0.72)
-        proportional.priority = .defaultHigh
-        let comfortable = controls.widthAnchor.constraint(greaterThanOrEqualToConstant: 420)
-        comfortable.priority = .init(800)
-        let contained = controls.widthAnchor.constraint(lessThanOrEqualTo: canvas.widthAnchor, constant: -32)
-        contained.priority = .init(999)
         NSLayoutConstraint.activate([
-            proportional, comfortable, contained,
-            controls.widthAnchor.constraint(lessThanOrEqualToConstant: 860),
+            playbackWidth,
             controls.centerXAnchor.constraint(equalTo: canvas.centerXAnchor),
             controls.bottomAnchor.constraint(equalTo: canvas.bottomAnchor, constant: -16),
             bar.heightAnchor.constraint(equalToConstant: 48),
@@ -349,6 +455,8 @@ final class SinglePhotoViewController: NSViewController {
             playButton.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
             playButton.widthAnchor.constraint(equalToConstant: 40),
             playButton.heightAnchor.constraint(equalToConstant: 40),
+            seekSpinner.centerXAnchor.constraint(equalTo: playButton.centerXAnchor),
+            seekSpinner.centerYAnchor.constraint(equalTo: playButton.centerYAnchor),
             elapsedTime.leadingAnchor.constraint(equalTo: playButton.trailingAnchor, constant: 4),
             elapsedTime.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
             elapsedTime.widthAnchor.constraint(equalTo: totalTime.widthAnchor),
@@ -360,6 +468,15 @@ final class SinglePhotoViewController: NSViewController {
             totalTime.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -18)
         ])
         controls.isHidden = true
+    }
+
+    /// 播放条只跟随已排好的画布。比例约束与 860 点上限一起求解时，
+    /// 即使播放条隐藏，AppKit 也可能把窗口压到 860 / 0.72 加侧栏的宽度。
+    private func updatePlaybackWidth() {
+        let width = canvas.bounds.width
+        guard width >= 320 else { return } // 视图装卸期间画布可能尚未取得分栏的最小宽度
+        let target = min(860, width - 32, max(420, width * 0.72))
+        if playbackWidth.constant != target { playbackWidth.constant = target }
     }
 
     // MARK: - 左右悬停翻页
@@ -524,12 +641,54 @@ final class SinglePhotoViewController: NSViewController {
     func clickPreviousOverlayForTesting() { prevPressed() }
     func clickNextOverlayForTesting() { nextPressed() }
     @objc private func playPressed() { _ = togglePlayback() }
-    @objc private func seekChanged() {
-        guard let player, progress.isEnabled else { return }
+
+    var isScrubbingTimeline: Bool { progress.isScrubbing }
+    var videoScrubActiveForTesting: Bool { videoScrub != nil }
+    var isWaitingForSeekForTesting: Bool { videoScrub?.isWaiting == true }
+
+    func timelineContains(_ point: NSPoint) -> Bool {
+        !controls.isHidden && progress.bounds.contains(progress.convert(point, from: nil))
+    }
+
+    func cancelTimeline() {
+        guard progress.cancelTouch() else { return }
+        if let videoScrub, !videoScrub.ending {
+            progress.doubleValue = videoScrub.origin
+            videoScrub.finish(at: videoScrub.origin, cancelling: true)
+        } else if pendingSeek == nil, videoScrub == nil, !hasVideoTrack || player?.rate != 0,
+                  let time = player?.currentTime().seconds, time.isFinite {
+            progress.doubleValue = time
+        }
         showElapsedTime(progress.doubleValue)
+    }
+
+    func scrollTimeline(_ event: NSEvent) {
+        guard isActive, let player, !controls.isHidden, progress.isEnabled,
+              event.momentumPhase.isEmpty else { return }
+        if event.phase.contains(.began), hasVideoTrack, videoScrub == nil, player.rate > 0 {
+            let time = player.currentTime().seconds
+            if time.isFinite { progress.doubleValue = time }
+        }
+        switch progress.scrub(event) {
+        case .preview, .release: seekChanged()
+        case .cancel: cancelTimeline()
+        case .none: break
+        }
+    }
+
+    @objc private func seekChanged() {
+        guard let player, progress.isEnabled, !progress.discardingMouse else { return }
+        showElapsedTime(progress.doubleValue)
+        if hasVideoTrack {
+            followVideo(player, to: progress.doubleValue)
+            if !progress.isScrubbing { videoScrub?.finish(at: progress.doubleValue) }
+            return
+        }
         guard !progress.isScrubbing else { return }
+        // Audio retains one precise seek on release.
         let token = UUID()
         pendingSeek = token
+        seekCountForTesting += 1
         player.seek(to: CMTime(seconds: progress.doubleValue, preferredTimescale: 600),
                     toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
             DispatchQueue.main.async {
@@ -537,6 +696,61 @@ final class SinglePhotoViewController: NSViewController {
                 self.pendingSeek = nil
             }
         }
+    }
+
+    private func showSeekWait(_ waiting: Bool) {
+        playButton.isHidden = waiting
+        if waiting { seekSpinner.startAnimation(nil) }
+        else { seekSpinner.stopAnimation(nil) }
+    }
+
+    private func followVideo(_ player: AVPlayer, to seconds: Double) {
+        guard let item = player.currentItem, isActive else { return }
+        if let videoScrub, !videoScrub.ending {
+            videoScrub.move(to: seconds)
+            return
+        }
+        // A second drag can start before the last exact position is ready.
+        // Keep its target and playback intent, not a stale decoder time.
+        // On a newly opened SMB movie, the first synchronous currentTime()
+        // can stall the initial drag. The paused thumb already records it.
+        let origin = videoScrub?.target ?? progress.trackingOrigin ?? seconds
+        let rate = videoScrub?.resumeRate ?? (pendingSeek != nil ? 1 : player.rate)
+        videoScrub?.invalidate()
+        if pendingSeek != nil { item.cancelPendingSeeks() }
+        pendingSeek = nil
+        player.pause()
+        let scrub = VideoScrubber(origin: origin, rate: rate, network: session.volume == .network,
+            availability: { [weak item] time in
+                guard let item else { return .preparing }
+                return VideoScrubber.availability(of: item, at: time)
+            },
+            seek: { [weak self, weak player, weak item] time, done in
+                guard let self, let player, let item, self.player === player,
+                      player.currentItem === item else { done(false); return }
+                self.seekCountForTesting += 1
+                player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { finished in
+                    RunLoop.main.perform(inModes: [.common]) { done(finished) }
+                }
+            },
+            interrupt: { [weak item] in item?.cancelPendingSeeks() })
+        videoScrub = scrub
+        scrub.onWait = { [weak self] in self?.showSeekWait($0) }
+        scrub.onFinish = { [weak self, weak scrub, weak player, weak item] finished in
+            guard let self, let scrub, self.videoScrub === scrub, let player, let item,
+                  self.player === player, player.currentItem === item else { return }
+            self.videoScrub = nil
+            let actual = finished ? scrub.target : player.currentTime().seconds
+            let time = actual.isFinite ? actual : scrub.origin
+            self.progress.doubleValue = time
+            self.showElapsedTime(time)
+            if self.isActive, scrub.resumeRate > 0, time < self.progress.maxValue {
+                player.rate = scrub.resumeRate
+            }
+            self.updatePlaybackButton()
+        }
+        updatePlaybackButton()
+        scrub.move(to: seconds)
     }
 
     private func showElapsedTime(_ seconds: Double) {
@@ -548,13 +762,13 @@ final class SinglePhotoViewController: NSViewController {
 
     /// 播放当前文件。仍在加载时可用已缓存的海报衔接打开动画。
     private func showMedia(item: MediaItem, index: Int) {
-        pipeline.suspend()
         canvas.isHidden = false
         guard videoItem != item else { return }
+        pipeline.suspend(keepingVersionedFrames: true)
         teardownPlayer()
         videoItem = item
         displayedURL = nil; displayedIndex = nil; displayedPhoto = nil
-        videoPoster = item.isNativelyPlayableVideo ? backdropProvider?(index, item) : nil
+        videoPoster = item.isNativelyPlayableVideo ? backdrop(at: index, for: item) : nil
         canvas.display(videoPoster, name: item.name, url: item.url)
         if videoPoster == nil { showMediaIcon(for: item) }
         else { mediaIcon.isHidden = true }
@@ -578,32 +792,49 @@ final class SinglePhotoViewController: NSViewController {
         }
         videoTask = Task { [weak self] in
             do {
-                let videoTrack = try await asset.loadTracks(withMediaType: .video).first
-                let audioTracks = try await asset.loadTracks(withMediaType: .audio)
-                let duration = try await asset.load(.duration).seconds
+                let videoTracks = try await asset.loadTracks(withMediaType: .video)
+                var videoTrack: AVAssetTrack?
+                for track in videoTracks {
+                    try Task.checkCancellation()
+                    if try await track.load(.isPlayable) {
+                        videoTrack = track
+                        break
+                    }
+                }
+                try Task.checkCancellation()
+                // An audio track alone can make AVPlayer report ready and
+                // accept seeks while the video layer never receives pixels.
+                if item.isNativelyPlayableVideo, !videoTracks.isEmpty, videoTrack == nil {
+                    self?.showPlaybackFailure(L("无法解码，请用默认应用打开"), for: item)
+                    return
+                }
                 var size = CGSize.zero
                 if let videoTrack {
                     let natural = try await videoTrack.load(.naturalSize)
+                    try Task.checkCancellation()
                     let transform = try await videoTrack.load(.preferredTransform)
                     let rect = CGRect(origin: .zero, size: natural).applying(transform)
                     size = CGSize(width: abs(rect.width), height: abs(rect.height))
-                } else if audioTracks.isEmpty {
+                } else if try await asset.loadTracks(withMediaType: .audio).isEmpty {
                     throw NSError(domain: "PhotoBrowser.Video", code: 1,
                         userInfo: [NSLocalizedDescriptionKey: L("此文件没有可播放的音视频轨道，请用默认应用打开")])
                 }
+                try Task.checkCancellation()
+                let duration = try await asset.load(.duration).seconds
                 guard !Task.isCancelled, let self, self.videoItem == item else { return }
                 let player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
                 player.actionAtItemEnd = .pause
                 self.player = player
-                self.playerStatus = player.currentItem?.observe(\.status, options: [.new]) { [weak self] item, _ in
-                    guard item.status == .failed else { return }
+                self.playerStatus = player.currentItem?.observe(\.status, options: [.initial, .new]) { [weak self] observed, _ in
+                    guard observed.status == .failed else { return }
                     DispatchQueue.main.async {
-                        guard let self, self.player?.currentItem === item else { return }
-                        self.notice.stringValue = item.error?.localizedDescription ?? L("无法解码，请用默认应用打开")
-                        self.notice.isHidden = false
+                        guard let self, self.player?.currentItem === observed else { return }
+                        self.showPlaybackFailure(observed.error?.localizedDescription ?? L("无法解码，请用默认应用打开"),
+                                                 for: item)
                     }
                 }
                 if videoTrack != nil {
+                    self.hasVideoTrack = true
                     self.mediaIcon.isHidden = true
                     self.canvas.displayVideo(player: player, size: size, url: item.url)
                     self.notice.isHidden = true
@@ -614,8 +845,9 @@ final class SinglePhotoViewController: NSViewController {
                     self.notice.stringValue = length.isEmpty ? L("音频") : L("音频 · %@", length)
                     self.notice.isHidden = false
                 }
+                self.updatePlaybackWidth()
                 self.controls.isHidden = false
-                self.progress.isEnabled = duration.isFinite && duration > 0
+                self.progress.isEnabled = VideoPosterInfo(duration: duration, pixelSize: size).hasDuration
                 self.progress.maxValue = self.progress.isEnabled ? duration : 1
                 self.progress.doubleValue = 0
                 self.totalTime.stringValue = self.progress.isEnabled ? VideoPosterInfo.durationText(of: duration) : "–:––"
@@ -625,7 +857,8 @@ final class SinglePhotoViewController: NSViewController {
                 self.timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self, weak player] time in
                     guard let self, let player, self.player === player else { return }
                     self.updatePlaybackButton()
-                    guard !self.progress.isScrubbing, self.pendingSeek == nil, time.seconds.isFinite else { return }
+                    guard !self.progress.isScrubbing, self.videoScrub == nil,
+                          self.pendingSeek == nil, time.seconds.isFinite else { return }
                     if self.progress.isEnabled { self.progress.doubleValue = time.seconds }
                     self.showElapsedTime(time.seconds)
                 }
@@ -633,16 +866,30 @@ final class SinglePhotoViewController: NSViewController {
                     object: player.currentItem, queue: .main) { [weak self, weak player] _ in
                     guard let self, let player, self.player === player else { return }
                     self.updatePlaybackButton()
-                    guard !self.progress.isScrubbing, self.pendingSeek == nil, self.progress.isEnabled else { return }
+                    guard !self.progress.isScrubbing, self.videoScrub == nil,
+                          self.pendingSeek == nil, self.progress.isEnabled else { return }
                     self.progress.doubleValue = self.progress.maxValue
                     self.showElapsedTime(self.progress.maxValue)
                 }
                 self.reportStatus()
             } catch {
                 guard !Task.isCancelled, let self, self.videoItem == item else { return }
-                self.notice.stringValue = L("无法播放：") + error.localizedDescription
+                self.showPlaybackFailure(L("无法播放：") + error.localizedDescription, for: item)
             }
         }
+    }
+
+    private func showPlaybackFailure(_ message: String, for item: MediaItem) {
+        guard videoItem == item, session.current == item else { return }
+        teardownPlayer()
+        // Remember the failed selection so a status refresh does not immediately retry it.
+        videoItem = item
+        displayedURL = nil
+        displayedIndex = nil
+        canvas.display(nil, name: item.name)
+        showMediaIcon(for: item)
+        notice.stringValue = message
+        notice.isHidden = false
     }
 
     /// 不是图片也不是可播媒体：显示文件自己的类型图标和一句说明。
@@ -670,11 +917,15 @@ final class SinglePhotoViewController: NSViewController {
     }
 
     private func updatePlaybackButton() {
-        playButton.image = NSImage(systemSymbolName: (player?.rate ?? 0) > 0 ? "pause.fill" : "play.fill",
+        playButton.image = NSImage(systemSymbolName: (videoScrub?.resumeRate ?? player?.rate ?? 0) > 0 ? "pause.fill" : "play.fill",
                                    accessibilityDescription: L("播放/暂停"))?
             .withSymbolConfiguration(.init(pointSize: 19, weight: .medium))
     }
     private func teardownPlayer() {
+        _ = progress.cancelTouch()
+        videoScrub?.invalidate()
+        videoScrub = nil
+        hasVideoTrack = false
         movieIdentifierTask?.cancel(); movieIdentifierTask = nil
         playerStatus = nil
         videoTask?.cancel(); videoTask = nil
@@ -688,6 +939,11 @@ final class SinglePhotoViewController: NSViewController {
 
     func togglePlayback() -> Bool {
         guard let player else { return false }
+        if let videoScrub {
+            videoScrub.resumeRate = videoScrub.resumeRate > 0 ? 0 : 1
+            updatePlaybackButton()
+            return true
+        }
         if player.rate > 0 { player.pause() }
         else if progress.isEnabled, player.currentTime().seconds >= progress.maxValue - 0.05 {
             let token = UUID()
@@ -712,6 +968,9 @@ final class SinglePhotoViewController: NSViewController {
         guard isActive != allowed else { return }
         isActive = allowed
         guard !allowed else { return }
+        canvas.cancelScrolling()
+        pageItem = nil
+        pendingArrival = nil
         resizeWork?.cancel(); resizeWork = nil
         hoverHideWork?.cancel(); hoverHideWork = nil
         hoverLocationInCanvas = nil
@@ -721,7 +980,8 @@ final class SinglePhotoViewController: NSViewController {
         nextNavGlass.isHidden = true
         livePhoto.clear()
         teardownPlayer()
-        pipeline.suspend()
+        loadedRevision = -1
+        pipeline.reset(files: [])
         canvas.display(nil)
         displayedPhoto = nil
         displayedURL = nil
@@ -735,11 +995,21 @@ final class SinglePhotoViewController: NSViewController {
     private func scheduleResize() {
         guard isActive else { return }
         resizeWork?.cancel()
+        // A pause with fingers still down is not a new decode target.
+        guard !canvas.isMagnifying else { resizeWork = nil; return }
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.isActive,
+            guard let self, self.isActive, !self.canvas.isMagnifying,
                   let kind = self.session.current?.kind, kind == .image || kind == .raw else { return }
-            let size = self.previewPixelSize()
+            let size = self.previewPixelSize(zoom: self.canvas.zoom)
             guard size != self.pixels else { return }
+            if self.canvas.zoom > 1 {
+                guard size > self.pixels else { return }
+                if let original = self.canvas.sourcePixelSize, let image = self.canvas.displayedImage {
+                    let useful = min(PreviewDecoder.maximumEdge(for: original),
+                                     Int(max(original.width, original.height)), size)
+                    if max(image.width, image.height) >= useful - 1 { return }
+                }
+            }
             self.pixels = size
             self.showSelection()
         }
@@ -747,23 +1017,65 @@ final class SinglePhotoViewController: NSViewController {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
     }
 
-    private func previewPixelSize() -> Int {
+    private func previewPixelSize(zoom: CGFloat) -> Int {
         let scale = view.window?.backingScaleFactor ?? 2
-        let edge = max(canvas.bounds.width, canvas.bounds.height) * scale * canvas.zoom
+        let edge = max(canvas.bounds.width, canvas.bounds.height) * scale * zoom
         return min(8192, max(512, Int(ceil(edge / 256)) * 256))
     }
 }
 
-/// Track the native thumb and show the target time while dragging. Submit one
-/// precise seek on release, avoiding a queue of random reads on network volumes.
+/// Mouse tracking and horizontal touch input share the same continuous
+/// action. The controller decides how to present video and audio.
 private final class PlaybackSlider: NSSlider {
-    private(set) var isScrubbing = false
+    private var mouseTracking = false
+    private var mouseStart: Double?
+    var discardingMouse: Bool { mouseTracking && mouseStart == nil }
+    private struct Scrub {
+        let start: Double
+        let secondsPerPoint: Double
+        var motion = SwipeMotion()
+    }
+    private var touch: Scrub?
+    var trackingOrigin: Double? { mouseStart ?? touch?.start }
+    var isScrubbing: Bool { trackingOrigin != nil }
+
+    enum Update { case none, preview, release, cancel }
+
+    func scrub(_ event: NSEvent) -> Update {
+        guard !mouseTracking else { return .none }
+        if event.phase.contains(.began) {
+            touch = Scrub(start: doubleValue, secondsPerPoint: (maxValue - minValue) / max(1, bounds.width))
+        }
+        guard var drag = touch else { return .none }
+        if event.phase.contains(.cancelled) { return .cancel }
+        drag.motion.move(dx: event.scrollingDeltaX, dy: event.scrollingDeltaY, time: event.timestamp)
+        touch = drag
+        guard drag.motion.axis == .horizontal else {
+            return drag.motion.axis == .vertical || event.phase.isTerminal ? .cancel : .none
+        }
+        doubleValue = min(maxValue, max(minValue, drag.start + drag.motion.distance * drag.secondsPerPoint))
+        guard event.phase.contains(.ended) else { return .preview }
+        guard abs(doubleValue - drag.start) > 1.0 / 600 else { return .cancel }
+        touch = nil
+        return .release
+    }
+
+    func cancelTouch() -> Bool {
+        guard let start = trackingOrigin else { return false }
+        doubleValue = start
+        mouseStart = nil
+        self.touch = nil
+        return true
+    }
 
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
-        isScrubbing = true
+        mouseTracking = true
+        mouseStart = doubleValue
         super.mouseDown(with: event)
-        isScrubbing = false
+        mouseTracking = false
+        guard mouseStart != nil else { return }
+        mouseStart = nil
         sendAction(action, to: target)
     }
 }

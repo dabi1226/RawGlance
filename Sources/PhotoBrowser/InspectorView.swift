@@ -137,6 +137,10 @@ final class InspectorView: AppearanceAwareView {
     private let previewContainer = AppearanceAwareView()
     private let previewCanvas = InspectorPreviewCanvas()
     private let previewDecodeQueue = DispatchQueue(label: "PhotoBrowser.inspectorPreview", qos: .userInitiated)
+    private final class PreviewRequest: Sendable {}
+    private var previewRequest: PreviewRequest?
+    private let metadataOwner = UUID()
+    private var loadingMetadata = false
     private let titleLabel = Theme.label(L("元数据"), size: 13, weight: .semibold, color: Theme.primaryText)
     private let subtitleLabel = Theme.label("", size: 11)
     var onReload: (() -> Void)?
@@ -160,7 +164,7 @@ final class InspectorView: AppearanceAwareView {
     private var rawDump: String?
     private var currentURL: URL?
     private var currentItem: MediaItem?
-    private var loadedStamp: (size: Int64, modified: TimeInterval)?
+    private var loadedStamp: MediaVersion?
     private var requestToken = 0
     /// Width the current row heights were measured at; a resize re-measures them.
     private var measuredWidth: CGFloat = 0
@@ -426,20 +430,22 @@ final class InspectorView: AppearanceAwareView {
 
     /// Shows what can be shown synchronously, then asks EXIFTool in the background.
     func show(item: MediaItem?) {
+        if let item, currentItem == item, loadingMetadata { return }
         // 重开同一文件时保留详情、滚动位置和已加载的预览。
         if let item, !item.isDirectory,
            currentURL == item.url,
-           let loadedStamp,
-           loadedStamp.size == item.size,
-           loadedStamp.modified == item.modifiedInterval,
+           loadedStamp == item.version,
            metadata != nil {
             currentItem = item
+            if isShowingRaw && rawDump == nil { loadRawDump() }
+            if item.kind.hasPoster, previewRequest == nil, previewCanvas.currentImage == nil {
+                updatePreviewThumbnail(for: item, token: requestToken)
+            }
             return
         }
         let changingFile = currentURL != item?.url
-        requestToken += 1
+        cancelPendingReads()
         let token = requestToken
-        pendingDeferredApply = nil
         rawTextView.string = ""
         readError = nil
         copyButton.isEnabled = false
@@ -480,15 +486,16 @@ final class InspectorView: AppearanceAwareView {
         titleLabel.stringValue = item.name
         titleLabel.toolTip = item.url.path
         subtitleLabel.stringValue = Self.subtitle(for: item)
-        let stamp = (size: item.size, modified: item.modifiedInterval)
+        let stamp = item.version
         if let cached = MetadataStore.shared.cached(for: item.url, stamp: stamp) {
             apply(cached, item: item)
             return
         }
         rows = [.section(title: L("正在读取元数据…"), symbol: "hourglass")]
         reloadTable()
+        loadingMetadata = true
         spinner.startAnimation(nil)
-        MetadataStore.shared.request(for: item.url, stamp: stamp) { [weak self] result in
+        MetadataStore.shared.request(for: item.url, stamp: stamp, owner: metadataOwner) { [weak self] result in
             guard let self, token == self.requestToken else { return }
             if self.isCurrentlySliding {
                 self.pendingDeferredApply = (token: token, result: result, item: item)
@@ -506,7 +513,7 @@ final class InspectorView: AppearanceAwareView {
             parts.append(L("系统无法播放"))
         } else if item.kind == .video,
                   let info = VideoPosterStore.shared.cachedInfo(for: item.url,
-                                                                stamp: (item.size, item.modifiedInterval)),
+                                                                stamp: item.version),
                   info.hasDuration {
             parts.append(info.durationText)
         }
@@ -514,13 +521,14 @@ final class InspectorView: AppearanceAwareView {
     }
 
     private func apply(_ result: Result<ExifMetadata, Error>, item: MediaItem) {
+        loadingMetadata = false
         spinner.stopAnimation(nil)
         subtitleLabel.stringValue = Self.subtitle(for: item)
         switch result {
         case .success(let metadata):
             self.metadata = metadata
             copyButton.isEnabled = !isShowingRaw || rawDump?.isEmpty == false
-            self.loadedStamp = (size: item.size, modified: item.modifiedInterval)
+            self.loadedStamp = item.version
             subtitleLabel.toolTip = L("exiftool %@ · %@ 个标签", metadata.version ?? "", String(metadata.tags.count))
             disclosure.present(metadata, query: searchField.stringValue)
             rows = disclosure.rows
@@ -550,7 +558,7 @@ final class InspectorView: AppearanceAwareView {
             previewContainer.isHidden = true
             return
         }
-        let version = (size: item.size, modified: item.modifiedInterval)
+        let version = item.version
         if let hit = previewImageProvider?(item)
             ?? ThumbnailMemoryStore.shared.preview(url: item.url, version: version, edge: 256)?.image {
             previewCanvas.setCGImage(hit)
@@ -561,17 +569,26 @@ final class InspectorView: AppearanceAwareView {
         previewContainer.isHidden = false
         let url = item.url
         let kind = item.kind
-        previewDecodeQueue.async { [weak self] in
+        let request = PreviewRequest()
+        previewRequest = request
+        previewDecodeQueue.async { [weak self, weak request] in
+            guard request != nil else { return }
             let cgImage: CGImage?
             if kind == .video {
-                cgImage = try? VideoPosterStore.shared.poster(for: url, maxPixelSize: 1024, stamp: version).image
+                cgImage = try? VideoPosterStore.shared.poster(for: url, maxPixelSize: 1024, stamp: version,
+                                                             shouldContinue: { request != nil }).image
             } else {
-                cgImage = try? ThumbnailDecoder.decode(url: url, maxPixelSize: 1024, knownFileSize: version.size).image
+                cgImage = try? ThumbnailDecoder.decode(url: url, maxPixelSize: 1024, knownFileSize: version.size,
+                                                       shouldContinue: { request != nil }).image
             }
-            guard let cgImage else { return }
-            ThumbnailMemoryStore.shared.store(DecodedPreview(image: cgImage), url: url, version: version, edge: 1024)
+            guard request != nil else { return }
+            if let cgImage {
+                ThumbnailMemoryStore.shared.store(DecodedPreview(image: cgImage), url: url, version: version, edge: 1024)
+            }
             DispatchQueue.main.async {
                 guard let self, self.requestToken == token, self.currentURL == url else { return }
+                self.previewRequest = nil
+                guard let cgImage else { return }
                 self.previewCanvas.setCGImage(cgImage)
                 self.previewContainer.isHidden = false
             }
@@ -602,18 +619,25 @@ final class InspectorView: AppearanceAwareView {
         }
     }
 
-    func invalidateCachedContent() {
+    func cancelPendingReads() {
         requestToken &+= 1
+        previewRequest = nil
+        loadingMetadata = false
+        pendingDeferredApply = nil
+        MetadataStore.shared.cancelPending(for: metadataOwner)
+        spinner.stopAnimation(nil)
+    }
+
+    func invalidateCachedContent() {
+        cancelPendingReads()
         loadedStamp = nil
         metadata = nil
         readError = nil
         disclosure.clear()
         subtitleLabel.toolTip = nil
         rawDump = nil
-        pendingDeferredApply = nil
         rawTextView.string = ""
         copyButton.isEnabled = false
-        spinner.stopAnimation(nil)
         if !rows.isEmpty {
             rows = []
             reloadTable()
@@ -639,9 +663,9 @@ final class InspectorView: AppearanceAwareView {
             return
         }
         rawTextView.string = L("正在运行 exiftool…")
-        let stamp = currentItem.map { (size: $0.size, modified: $0.modifiedInterval) }
+        let stamp = currentItem?.version
         let token = requestToken
-        MetadataStore.shared.requestRaw(for: url, stamp: stamp) { [weak self] dump in
+        MetadataStore.shared.requestRaw(for: url, stamp: stamp, owner: metadataOwner) { [weak self] dump in
             guard let self, self.requestToken == token, self.currentURL == url else { return }
             self.rawDump = dump
             if self.isShowingRaw { self.copyButton.isEnabled = !dump.isEmpty }

@@ -117,11 +117,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
         alert.alertStyle = .warning
         alert.messageText = request.title
         alert.informativeText = request.detail
-        alert.addButton(withTitle: L("取消"))
-        let destructive = alert.addButton(withTitle: request.action)
-        destructive.hasDestructiveAction = true
-        alert.beginSheetModal(for: window.attachedSheet ?? window) { [weak self] response in
-            if response == .alertSecondButtonReturn {
+        alert.beginConfirmation(for: window.attachedSheet ?? window, action: request.action, destructive: true) { [weak self] confirmed in
+            if confirmed {
                 self?.model.confirm()
             } else {
                 self?.model.cancelConfirmation()
@@ -129,9 +126,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
         }
     }
 
-    func showOnboardingIfNeeded(browser: BrowserController) {
+    func showOnboardingIfNeeded(browser: BrowserController, openingItems: Bool = false) {
         self.browser = browser
-        guard !UserDefaults.standard.bool(forKey: Self.onboardingShownKey) else { return }
+        guard !openingItems, !UserDefaults.standard.bool(forKey: Self.onboardingShownKey) else { return }
         UserDefaults.standard.set(true, forKey: Self.onboardingShownKey)
         showOnboarding()
     }

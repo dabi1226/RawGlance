@@ -153,4 +153,78 @@ final class ListDragSelectionTests: WallTestCase {
         XCTAssertTrue(table.selectedRowIndexes.isEmpty)
         XCTAssertTrue(browser.session.selection.isEmpty)
     }
+
+    @MainActor
+    func testTrackpadScrollUnderStationaryBlankDragUpdatesBeforeRelease() throws {
+        let b = try makeList(count: 96)
+        defer { b.window?.orderOut(nil) }
+        let table = b.listController.table
+        let scroll = try XCTUnwrap(table.enclosingScrollView)
+        let clip = scroll.contentView
+        let original: IndexSet = [1, 80, 94]
+        b.session.setSelection(original)
+        table.scrollRowToVisible(95)
+        b.window?.layoutIfNeeded()
+        let start = table.rect(ofRow: 95).maxY + 2
+        let y = BrowserTransitionSource.viewport(of: scroll, in: table).midY
+        let pointer = table.convert(CGPoint(x: table.bounds.midX, y: y), to: nil)
+        try mouse(.leftMouseDown, in: table, y: start, flags: .command)
+        try mouse(.leftMouseDragged, in: table, y: y)
+        var previous = table.selectedRowIndexes
+        for delta in [-196.0, 112.0, -252.0] {
+            clip.scroll(to: clip.constrainBoundsRect(clip.bounds.offsetBy(dx: 0, dy: delta)).origin)
+            scroll.reflectScrolledClipView(clip)
+            b.window?.layoutIfNeeded()
+            let row = table.row(at: table.convert(pointer, from: nil))
+            let expected = original.symmetricDifference(IndexSet(integersIn: row..<96))
+            XCTAssertEqual(table.selectedRowIndexes, expected, "指针不动时也要随文档滚动重算高亮")
+            XCTAssertNotEqual(previous, table.selectedRowIndexes)
+            XCTAssertEqual(b.session.selection, original)
+            previous = table.selectedRowIndexes
+        }
+        try mouse(.leftMouseUp, in: table, y: table.convert(pointer, from: nil).y)
+        XCTAssertEqual(b.session.selection, previous, "松手前看到的高亮必须等于最终提交范围")
+        XCTAssertEqual(table.selectedRowIndexes, previous)
+    }
+
+    @MainActor
+    func testLongListExposesBlankPressAreaWithoutCoveringHeaderOrScroller() throws {
+        let b = try makeList(count: 100)
+        let w = try XCTUnwrap(b.window)
+        defer { w.orderOut(nil) }
+        let table = b.listController.table
+        let scroll = try XCTUnwrap(table.enclosingScrollView)
+        let clip = scroll.contentView
+        let header = try XCTUnwrap(table.headerView)
+        for forceHorizontal in [false,true] {
+            if forceHorizontal { table.tableColumns[1].width = 800 }
+            w.layoutIfNeeded()
+            let bottom = clip.constrainBoundsRect(clip.bounds.offsetBy(dx: 0, dy: table.frame.height * 2))
+            clip.scroll(to: bottom.origin)
+            scroll.reflectScrolledClipView(clip)
+            w.layoutIfNeeded()
+            let last = table.rect(ofRow: table.numberOfRows - 1)
+            let below = table.convert(CGPoint(x: last.midX, y: last.maxY), to: scroll)
+            let clipArea = clip.convert(clip.bounds, to: scroll)
+            let free = scroll.isFlipped ? clipArea.maxY - below.y : below.y - clipArea.minY
+            let top = table.convert(CGPoint(x: last.midX, y: last.minY), to: nil)
+            let headerInWindow = header.convert(header.bounds, to: nil)
+            print("PROBE LIST BLANK",forceHorizontal,free,"clip",clip.bounds,"insets",clip.contentInsets,"last",last)
+            XCTAssertGreaterThanOrEqual(free, 20, "长列表滚到底后，真实视口内必须留有足以起拖的空白")
+            XCTAssertGreaterThanOrEqual(clip.contentInsets.top, header.bounds.height)
+            XCTAssertGreaterThanOrEqual(w.contentLayoutRect.maxY + 1, headerInWindow.maxY)
+            XCTAssertTrue(w.contentLayoutRect.contains(top))
+            let point = table.convert(CGPoint(x:last.midX, y:last.maxY+10), to:scroll.superview)
+            let hit = scroll.hitTest(point)
+            XCTAssertTrue(hit === table || hit?.isDescendant(of: table) == true,
+                          "按在末行下方应进入框选，不能落在水平滚动条或状态栏上")
+            if let bar = scroll.horizontalScroller, !bar.isHidden {
+                let center = bar.convert(CGPoint(x: bar.bounds.midX, y: bar.bounds.midY), to: scroll.superview)
+                XCTAssertFalse(scroll.hitTest(center) === table)
+            }
+            let headerPoint = header.convert(CGPoint(x: header.bounds.midX, y: header.bounds.midY), to: scroll.superview)
+            XCTAssertFalse(scroll.hitTest(headerPoint) === table)
+            XCTAssertEqual(table.numberOfRows,100)
+        }
+    }
 }

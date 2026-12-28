@@ -91,6 +91,148 @@ final class LiveRefreshTests: WallTestCase {
 
     // MARK: - 与浏览会话接线
 
+    @MainActor
+    func testClosingOnlyTheWindowPausesReadersAndReopensAtTheSameSelection() throws {
+        let browser = BrowserController()
+        let window = try XCTUnwrap(browser.window)
+        browser.showWindow(nil)
+        defer { window.orderOut(nil) }
+        let s = browser.session
+        browser.open(library)
+        XCTAssertTrue(spin { !s.isLoading })
+        s.selectFirst()
+        let current = try XCTUnwrap(s.currentURL)
+        s.refresh(forceRescan: true)
+        browser.stopMediaTasks()
+        window.orderOut(nil)
+        XCTAssertTrue(s.browsingSuspended)
+        XCTAssertTrue(browser.gridController.thumbnails.isPausedForTesting)
+        XCTAssertTrue(browser.listController.thumbnails.isPausedForTesting)
+        let incoming = try writeJPEG(library.appendingPathComponent("late.jpg"), width: 24, height: 24)
+        s.directoryDidChange()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+        XCTAssertFalse(s.isLoading)
+        XCTAssertNil(s.index(of: incoming))
+        browser.showWindow(nil)
+        XCTAssertTrue(spin { !s.isLoading && s.index(of: incoming) != nil })
+        XCTAssertFalse(browser.gridController.thumbnails.isPausedForTesting)
+        XCTAssertEqual(s.currentURL, current)
+
+        browser.openSelection()
+        XCTAssertTrue(spin { browser.canvas.displayedURL == current && browser.detailTransitionForTesting == nil })
+        browser.canvas.setZoom(2)
+        browser.canvas.moveImage(dx: 32, dy: 7)
+        let center = browser.canvas.observationCenter
+        browser.stopMediaTasks()
+        window.orderOut(nil)
+        XCTAssertNil(browser.pipeline.cachedPreview(index: browser.index))
+        browser.showWindow(nil)
+        XCTAssertTrue(spin { !s.isLoading && browser.canvas.displayedURL == current })
+        XCTAssertEqual(browser.canvas.zoom, 2)
+        XCTAssertEqual(browser.canvas.observationCenter.x, center.x, accuracy: 0.001)
+        XCTAssertEqual(browser.canvas.observationCenter.y, center.y, accuracy: 0.001)
+        XCTAssertTrue(browser.gridController.thumbnails.isPausedForTesting)
+    }
+
+    @MainActor
+    func testVersionOnlyRefreshUpdatesOneListRowAndCannotSkipAReorder() throws {
+        let browser = BrowserController()
+        browser.showWindow(nil)
+        defer { browser.window?.orderOut(nil) }
+        browser.switchMode(.list)
+        browser.open(library)
+        let session = browser.session, table = browser.listController.table
+        XCTAssertTrue(spin { !session.isLoading })
+        browser.window?.layoutIfNeeded()
+        let index = try XCTUnwrap(session.items.firstIndex(where: \.isPhoto))
+        let file = session.items[index]
+        session.select(index: index)
+        let other = try XCTUnwrap(table.rowView(atRow: index + 1, makeIfNecessary: true))
+        let sizeColumn = table.column(withIdentifier: NSUserInterfaceItemIdentifier("\(SortKey.size.rawValue)"))
+        func shownSize() -> String? {
+            (table.view(atColumn: sizeColumn, row: index, makeIfNecessary: true) as? NSTableCellView)?.textField?.stringValue
+        }
+        let priorSize = try XCTUnwrap(shownSize())
+        let prior = session.listingRevision
+        try writeJPEG(file.url, width: 16, height: 10)
+        browser.reloadFolder()
+        XCTAssertTrue(spin { !session.isLoading && session.listingRevision != prior })
+        XCTAssertEqual(session.replacements(since: prior), IndexSet(integer: index))
+        XCTAssertNotEqual(shownSize(), priorSize)
+        XCTAssertTrue(table.rowView(atRow: index + 1, makeIfNecessary: false) === other)
+        let now = session.listingRevision
+        session.setSort(key: .name, ascending: false)
+        XCTAssertNil(session.replacements(since: prior))
+        XCTAssertNil(session.replacements(since: now))
+        XCTAssertNotEqual(session.item(at: index)?.url, file.url)
+    }
+
+    func testInPlaceEditBeyondTheSampleIsPickedUpByTheWatcher() throws {
+        let browser = BrowserController()
+        defer { browser.window?.orderOut(nil) }
+        browser.open(library)
+        let session = browser.session
+        XCTAssertTrue(spin { !session.isLoading })
+        let edited = try XCTUnwrap(session.items.filter(\.isPhoto).max { $0.name < $1.name })
+        session.select(edited.url)
+        let before = try fm.attributesOfItem(atPath: library.path)[.modificationDate] as? Date
+        let writer = try FileHandle(forWritingTo: edited.url)
+        try writer.seekToEnd()
+        try writer.write(contentsOf: Data([1, 2, 3]))
+        try writer.close()
+        XCTAssertEqual(try fm.attributesOfItem(atPath: library.path)[.modificationDate] as? Date, before)
+        XCTAssertTrue(spin(seconds: 5) {
+            !session.isLoading && session.current?.size == edited.size + 3
+        }, "目录时间不变，改动也不在抽样范围，仍须按文件事件刷新")
+        XCTAssertEqual(session.currentURL, edited.url)
+    }
+
+    func testEventBurstDuringScanQueuesOneRescanAndNavigationSupersedesIt() throws {
+        let session = BrowserSession()
+        session.load(library)
+        XCTAssertTrue(spin { !session.isLoading })
+        var scans = 0
+        session.onStatus = { _, kind in if kind == .directory { scans += 1 } }
+        session.refresh(forceRescan: true)
+        try Data([1]).write(to: library.appendingPathComponent("arrival.dng"))
+        for _ in 0..<12 { session.directoryDidChange() }
+        XCTAssertTrue(spin { !session.isLoading })
+        XCTAssertEqual(scans, 2)
+        XCTAssertTrue(session.items.contains { $0.name == "arrival.dng" })
+        XCTAssertTrue(DirectoryIndexCache.shared.memorySnapshot(for: library)?.items.contains {
+            $0.name == "arrival.dng"
+        } == true)
+        let next = try makeFolder("Next")
+        session.refresh(forceRescan: true)
+        session.directoryDidChange()
+        session.load(next)
+        XCTAssertTrue(spin { !session.isLoading })
+        XCTAssertEqual(scans, 4)
+        XCTAssertEqual(session.directory, next)
+        XCTAssertTrue(session.items.isEmpty)
+    }
+
+    func testUnrelatedPendingWriteDoesNotSwallowCurrentFolderEvents() throws {
+        let operations = FileOperations(trashDirectory: root)
+        let browser = BrowserController(fileOperations: operations)
+        defer { browser.window?.orderOut(nil) }
+        browser.open(library)
+        XCTAssertTrue(spin { !browser.scanning })
+        let gate = DispatchSemaphore(value: 0)
+        let other = try makeFolder("Other")
+        operations.performEdit({
+            _ = gate.wait(timeout: .now() + 5)
+            return other
+        }, completion: { _ in })
+        defer { gate.signal() }
+        try Data([9]).write(to: library.appendingPathComponent("new.raw"))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.65))
+        XCTAssertTrue(operations.hasPendingWrites)
+        XCTAssertFalse(browser.session.items.contains { $0.name == "new.raw" })
+        gate.signal()
+        XCTAssertTrue(spin { browser.session.items.contains { $0.name == "new.raw" } })
+    }
+
     func testOpeningAFolderWatchesExactlyThatFolder() throws {
         let folder = try makeFolder("session-watch")
         try writeJPEG(folder.appendingPathComponent("a.jpg"), width: 64, height: 64)

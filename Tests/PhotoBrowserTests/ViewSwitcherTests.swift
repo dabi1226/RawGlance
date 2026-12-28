@@ -216,6 +216,35 @@ final class ViewSwitcherTests: XCTestCase {
 
 /// 在独立夹具里检查操作范围，不对真实文件执行删除，也不改系统剪贴板。
 final class BrowserInteractionTests: WallTestCase {
+    @MainActor
+    func testRapidInspectorSelectionRetiresIntermediateReadsButKeepsAnExplicitRequest() throws {
+        try XCTSkipUnless(ExifTool.isAvailable)
+        let files = try MediaEnumerator.scan(library).filter(\.isPhoto)
+        let first = try XCTUnwrap(files.first)
+        let last = try XCTUnwrap(files.last)
+        let explicit = files[3]
+        let inspector = InspectorView(frame: NSRect(x: 0, y: 0, width: 360, height: 720))
+        let preview = try PreviewDecoder.decode(url: first.url, maxPixelSize: 128).image
+        inspector.previewImageProvider = { _ in preview }
+        var displayed: [URL] = []
+        inspector.onMetadataLoaded = { item, _ in displayed.append(item.url) }
+        var explicitCompleted = false
+        for item in files {
+            inspector.show(item: item)
+            if item == explicit {
+                MetadataStore.shared.requestRaw(for: item.url, stamp: item.version) { text in
+                    explicitCompleted = !text.isEmpty
+                }
+            }
+        }
+        XCTAssertTrue(spin { explicitCompleted && displayed == [last.url] })
+        for skipped in files.dropFirst().dropLast() where skipped != explicit {
+            XCTAssertFalse(MetadataStore.shared.isCached(skipped.url), "不应排队提取已翻过的 \(skipped.name)")
+        }
+        XCTAssertTrue(MetadataStore.shared.isCached(explicit.url))
+        XCTAssertTrue(MetadataStore.shared.isCached(last.url))
+    }
+
     func testPreviewScopesActionsAndRestoresMultiSelectionByURL() throws {
         let browser = BrowserController()
         browser.showWindow(nil)
@@ -363,7 +392,7 @@ final class BrowserInteractionTests: WallTestCase {
         let image = try PreviewDecoder.decode(url: file, maxPixelSize: 256)
         let original = try Data(contentsOf: file)
         memory.store(image, url: file, version: stamp, edge: 256)
-        cache.store(.init(url: file, pixelSize: 256, image: image.image, fileSize: stamp.size, modified: stamp.modified))
+        cache.store(.init(url: file, pixelSize: 256, image: image.image, stamp: stamp))
         cache.flush()
         index.store(try MediaEnumerator.scan(library), for: library)
         XCTAssertEqual(index.entryCount, 1)
@@ -399,5 +428,140 @@ final class BrowserInteractionTests: WallTestCase {
         XCTAssertNotNil(index.memorySnapshot(for: library))
         XCTAssertNotNil(memory.preview(url: file, version: stamp, edge: 256))
         XCTAssertEqual(try Data(contentsOf: file), original)
+    }
+}
+
+/// 只检查按键匹配、焦点和菜单状态，不投递删除或剪贴板命令。
+final class FileShortcutTests: WallTestCase {
+    @MainActor
+    func testOnlyInitialCommandBackspaceMatchesTrash() throws {
+        func matches(_ code: UInt16, _ flags: NSEvent.ModifierFlags, repeated: Bool = false) throws -> Bool {
+            let text = code == 51 ? "\u{7f}" : "\u{f728}"
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                timestamp: 1, windowNumber: 0, context: nil, characters: text,
+                charactersIgnoringModifiers: text, isARepeat: repeated, keyCode: code))
+            return BrowserController.isTrashShortcut(event)
+        }
+        XCTAssertTrue(try matches(51, .command))
+        XCTAssertFalse(try matches(51, .command, repeated: true))
+        let otherFlags: [NSEvent.ModifierFlags] = [[], .shift, .option, .control, [.command, .option],
+                                                   [.command, .shift], [.command, .function], [.command, .control]]
+        for flags in otherFlags {
+            XCTAssertFalse(try matches(51, flags))
+            XCTAssertFalse(try matches(117, flags))
+        }
+        XCTAssertFalse(try matches(117, .command))
+    }
+
+    @MainActor
+    func testFileMenuHasNoPermanentDeleteShortcutAndUsesStandardEditingKeys() throws {
+        let browser = BrowserController()
+        let previous = NSApp.windowsMenu
+        defer { NSApp.windowsMenu = previous; browser.window?.orderOut(nil) }
+        let menu = AppMenus.make(browser: browser)
+        let items = menu.items.flatMap { $0.submenu?.items ?? [] }
+        let shortcuts: [(Selector, String, NSEvent.ModifierFlags)] = [
+            (#selector(BrowserController.moveFocusedSelectionToTrash), "\u{8}", .command),
+            (#selector(BrowserController.undoFileOperation), "z", .command),
+            (#selector(BrowserController.redoFileOperation), "z", [.command, .shift]),
+            (#selector(BrowserController.cutFocusedSelection), "x", .command),
+            (#selector(BrowserController.copyFocusedSelection), "c", .command),
+            (#selector(BrowserController.pasteSelection), "v", .command),
+            (#selector(BrowserController.moveFocusedPastedItems), "v", [.option, .command]),
+            (#selector(BrowserController.selectAllItems), "a", .command)
+        ]
+        for (action, key, modifiers) in shortcuts {
+            let item = try XCTUnwrap(items.first { $0.action == action })
+            XCTAssertEqual(item.keyEquivalent, key)
+            XCTAssertEqual(item.keyEquivalentModifierMask, modifiers)
+            XCTAssertTrue(item.target === browser)
+        }
+        XCTAssertFalse(items.contains { $0.action == #selector(BrowserController.deletePermanently) })
+        XCTAssertFalse(items.contains { $0.keyEquivalent == "\u{7f}" })
+    }
+
+    @MainActor
+    func testFileShortcutsRequireCommittedContentFocus() throws {
+        let browser = BrowserController()
+        let window = try XCTUnwrap(browser.window)
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+        browser.open(library)
+        XCTAssertTrue(spin { !browser.scanning && !browser.session.items.isEmpty })
+        let trash = NSMenuItem(title: "", action: #selector(BrowserController.moveFocusedSelectionToTrash),
+                               keyEquivalent: "\u{8}")
+        XCTAssertFalse(browser.validateMenuItem(trash))
+        let index = try XCTUnwrap(browser.session.items.firstIndex(where: \.isPhoto))
+        browser.session.select(index: index)
+
+        func pressBlank(in view: NSView, at point: NSPoint) throws {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: view.convert(point, to: nil),
+                modifierFlags: [], timestamp: 1, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 1, clickCount: 1, pressure: 1))
+            view.mouseDown(with: event)
+            XCTAssertFalse(browser.hasFileFocus)
+            XCTAssertFalse(browser.validateMenuItem(trash))
+        }
+
+        let grid = browser.gridController.collection
+        XCTAssertTrue(window.makeFirstResponder(grid))
+        XCTAssertEqual(browser.validateMenuItem(trash), window.isKeyWindow)
+        try pressBlank(in: grid, at: NSPoint(x: -10, y: -10))
+        XCTAssertTrue(grid.isTrackingGesture)
+        grid.cancelMarquee()
+        XCTAssertEqual(browser.hasFileFocus, window.isKeyWindow)
+
+        browser.switchMode(.list)
+        window.layoutIfNeeded()
+        let table = browser.listController.table
+        XCTAssertTrue(window.makeFirstResponder(table))
+        XCTAssertEqual(browser.validateMenuItem(trash), window.isKeyWindow)
+        try pressBlank(in: table, at: NSPoint(x: 20, y: table.rect(ofRow: table.numberOfRows - 1).maxY + 10))
+        XCTAssertTrue(table.isSelectingFromBlank)
+        table.cancelBlankSelection()
+        XCTAssertEqual(browser.session.selection, [index])
+
+        browser.switchMode(.single)
+        XCTAssertTrue(window.makeFirstResponder(browser.canvas))
+        XCTAssertEqual(browser.validateMenuItem(trash), window.isKeyWindow)
+        XCTAssertTrue(window.makeFirstResponder(nil))
+        XCTAssertFalse(browser.validateMenuItem(trash))
+    }
+
+    @MainActor
+    func testTextEditorAndOtherWindowNeverTargetBrowserFiles() throws {
+        let browser = BrowserController()
+        let window = try XCTUnwrap(browser.window)
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+        browser.open(library)
+        XCTAssertTrue(spin { !browser.scanning && !browser.session.items.isEmpty })
+        browser.session.selectFirst()
+        let original = browser.session.selection
+        let trash = NSMenuItem(title: "", action: #selector(BrowserController.moveFocusedSelectionToTrash),
+                               keyEquivalent: "\u{8}")
+        let move = NSMenuItem(title: "", action: #selector(BrowserController.moveFocusedPastedItems), keyEquivalent: "v")
+        let editor = NSTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 40))
+        editor.string = "Photo"
+        window.contentView?.addSubview(editor)
+        XCTAssertTrue(window.makeFirstResponder(editor))
+        XCTAssertFalse(browser.hasFileFocus)
+        XCTAssertFalse(browser.validateMenuItem(trash))
+        XCTAssertFalse(browser.validateMenuItem(move))
+        if window.isKeyWindow {
+            XCTAssertTrue(browser.activeTextEditor === editor)
+            browser.selectAllItems()
+            XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: 5))
+        }
+        let other = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 140),
+                             styleMask: [.titled], backing: .buffered, defer: false)
+        other.makeKeyAndOrderFront(nil)
+        defer { other.orderOut(nil) }
+        XCTAssertFalse(browser.activeTextEditor === editor)
+        XCTAssertTrue(window.makeFirstResponder(browser.gridController.collection))
+        XCTAssertFalse(browser.hasFileFocus)
+        XCTAssertFalse(browser.validateMenuItem(trash))
+        browser.selectAllItems()
+        XCTAssertEqual(browser.session.selection, original)
     }
 }

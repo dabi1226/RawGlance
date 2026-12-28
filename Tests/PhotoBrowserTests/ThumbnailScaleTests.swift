@@ -117,9 +117,84 @@ final class ThumbnailScaleTests: XCTestCase {
     func testObsoleteVideoDoesNotStartAVFoundation() {
         let video = item("obsolete.mov")
         XCTAssertThrowsError(try VideoPosterStore().poster(for: video.url, maxPixelSize: 512,
-            stamp: (video.size, video.modifiedInterval), shouldContinue: { false })) {
+            stamp: video.version, shouldContinue: { false })) {
             XCTAssertTrue($0 is CancellationError)
         }
+    }
+
+    func testVideoDurationQueueSkipsRecycledCellsAndKeepsSharedSubscribers() {
+        let gate = DispatchSemaphore(value: 0)
+        let locked = NSLock()
+        let started = expectation(description: "读取第一个视频")
+        let delivered = expectation(description: "滚动落点收到时长")
+        var names = [String]()
+        let store = VideoPosterStore(memoryBudget: 1024) { url, keep in
+            locked.withLock { names.append(url.lastPathComponent) }
+            if url.lastPathComponent == "start.mov" {
+                started.fulfill()
+                _ = gate.wait(timeout: .now() + 3)
+                guard keep() else { throw CancellationError() }
+            }
+            return VideoPosterInfo(duration: 3, pixelSize: .zero)
+        }
+        let stamp = MediaVersion(size: 128, modified: 10)
+        var tokens = [VideoPosterStore.InfoToken]()
+        func transient(_ name: String) {
+            let token = VideoPosterStore.InfoToken()
+            tokens.append(token)
+            store.info(for: root.appendingPathComponent(name), stamp: stamp, token: token) { _ in
+                XCTFail("被回收的格子不应收到旧文件时长")
+            }
+        }
+        transient("start.mov")
+        wait(for: [started], timeout: 2)
+        for n in 1...40 { transient("old\(n).mov") }
+        transient("visible.mov")
+        let current = root.appendingPathComponent("visible.mov")
+        store.info(for: current, stamp: stamp) {
+            XCTAssertTrue(Thread.isMainThread)
+            XCTAssertEqual($0?.durationText, "0:03")
+            delivered.fulfill()
+        }
+        tokens.removeAll()
+        gate.signal()
+        wait(for: [delivered], timeout: 2)
+        XCTAssertEqual(locked.withLock { names }, ["start.mov", "visible.mov"])
+        XCTAssertEqual(store.cachedInfo(for: current, stamp: stamp)?.duration, 3)
+    }
+
+    func testReturningVideoGetsAFreshRequestDuringCancellation() {
+        let started = expectation(description: "首次读取")
+        let cancelled = expectation(description: "旧请求已失效")
+        let received = expectation(description: "重新进入视口")
+        let check = DispatchSemaphore(value: 0)
+        let finish = DispatchSemaphore(value: 0)
+        var first = true
+        let store = VideoPosterStore(memoryBudget: 1024) { _, keep in
+            if first {
+                first = false
+                started.fulfill()
+                _ = check.wait(timeout: .now() + 3)
+                XCTAssertFalse(keep())
+                cancelled.fulfill()
+                _ = finish.wait(timeout: .now() + 3)
+                throw CancellationError()
+            }
+            return VideoPosterInfo(duration: 17, pixelSize: .zero)
+        }
+        let url = root.appendingPathComponent("same.mov")
+        var old: VideoPosterStore.InfoToken? = .init()
+        store.info(for: url, stamp: .init(size: 16, modified: 1), token: old) { _ in XCTFail("旧格子已经离开") }
+        withExtendedLifetime(old) { wait(for: [started], timeout: 2) }
+        old = nil
+        check.signal()
+        wait(for: [cancelled], timeout: 2)
+        store.info(for: url, stamp: .init(size: 16, modified: 1)) { info in
+            XCTAssertEqual(info?.durationText, "0:17")
+            received.fulfill()
+        }
+        finish.signal()
+        wait(for: [received], timeout: 2)
     }
 
     @MainActor

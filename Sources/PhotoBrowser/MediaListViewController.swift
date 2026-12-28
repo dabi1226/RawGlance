@@ -36,20 +36,53 @@ struct BrowserTransitionSource {
     }
 }
 
-/// If a short table ends before the clip view, route the remaining blank
-/// area to the table as well. Leave the header and both scrollers alone.
+/// Route the usable blank area below the last file to the table. AppKit can
+/// return the scroll view itself for a content inset outside the document.
 private final class MediaListScrollView: NSScrollView {
+    private let dragMargin: CGFloat = 22
+
+    override func tile() {
+        super.tile()
+        // AppKit owns the toolbar, table header and scroller insets. A long
+        // inset table otherwise leaves just 5 pt of usable space past its last
+        // row. Keep a finger-sized starting area above any horizontal scroller.
+        let clip = contentView
+        let overlap = horizontalScroller.flatMap { scroller -> CGFloat? in
+            guard hasHorizontalScroller, !scroller.isHidden else { return nil }
+            return scroller.frame.intersection(clip.frame).height
+        } ?? 0
+        let bottom = overlap + dragMargin
+        if abs(clip.contentInsets.bottom - bottom) > 0.5 {
+            clip.contentInsets.bottom = bottom
+        }
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
         let hit = super.hitTest(point)
-        guard hit === contentView, let table = documentView as? FinderListTableView,
-              table.isBelowLastRow(table.convert(point, from: superview)) else { return hit }
+        guard let table = documentView as? FinderListTableView, !isHiddenOrHasHiddenAncestor,
+              contentView.frame.contains(convert(point, from: superview)) else { return hit }
+        let p = table.convert(point, from: superview)
+        guard table.isBelowLastRow(p) else { return hit }
+        let viewport = BrowserTransitionSource.viewport(of: self, in: table)
+        guard p.y >= viewport.minY, p.y < viewport.maxY + dragMargin else { return hit }
+        for scroller in [horizontalScroller, verticalScroller].compactMap({ $0 }) where !scroller.isHidden {
+            if scroller.bounds.contains(scroller.convert(point, from: superview)) { return hit }
+        }
         return table
     }
 }
 
 /// AppKit tracks clicks, double-clicks, vertical selection and horizontal
 /// drags starting on a row. Only gestures originating below the rows are ours.
-final class FinderListTableView: NSTableView {
+final class FinderListTableView: NSTableView, MediaDragOrigin {
+    let dropReceiver = MediaDropReceiver()
+    var draggedMedia: [MediaItem] = []
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        dropReceiver.reset()
+        super.draggingExited(sender)
+    }
+
     private struct BlankDrag {
         let origin: NSPoint
         let original: IndexSet
@@ -59,10 +92,16 @@ final class FinderListTableView: NSTableView {
     }
 
     private var blankDrag: BlankDrag?
-    private var edgeTimer: Timer?
+    private var trackingRow = false
+    private var forceClickGroup: IndexSet?
+    private let edgeScroll = SelectionAutoscroll()
     private var cancelled = false
     var isSelectingFromBlank: Bool { blankDrag != nil }
     var onCommitSelection: ((IndexSet) -> Void)?
+
+    func preserveGroupThroughMouseUp(_ group: IndexSet) {
+        if trackingRow { forceClickGroup = group }
+    }
 
     fileprivate func isBelowLastRow(_ point: NSPoint) -> Bool {
         numberOfRows == 0 || point.y >= rect(ofRow: numberOfRows - 1).maxY
@@ -72,7 +111,18 @@ final class FinderListTableView: NSTableView {
         cancelBlankSelection()
         cancelled = false
         let local = convert(event.locationInWindow, from: nil)
-        guard isBelowLastRow(local) else { return super.mouseDown(with: event) }
+        if !isBelowLastRow(local) {
+            trackingRow = true
+            super.mouseDown(with: event)
+            trackingRow = false
+            // NSTableView can defer the normal single selection until the
+            // end of its tracking loop. A force click has already previewed it.
+            if let group = forceClickGroup {
+                forceClickGroup = nil
+                if group != selectedRowIndexes { selectRowIndexes(group, byExtendingSelection: false) }
+            }
+            return
+        }
         window?.makeFirstResponder(self)
         blankDrag = BlankDrag(origin: event.locationInWindow, original: selectedRowIndexes,
                               flags: event.modifierFlags, pointer: event.locationInWindow)
@@ -84,24 +134,13 @@ final class FinderListTableView: NSTableView {
         updatePointer(event.locationInWindow)
         guard blankDrag?.moved == true else { return }
         previewSelection()
-        if edgeStep == 0 {
-            stopAutoscroll()
-        } else if edgeTimer == nil {
-            let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] timer in
-                MainActor.assumeIsolated {
-                    guard let self else { timer.invalidate(); return }
-                    self.scrollWhileDragging()
-                }
-            }
-            edgeTimer = timer
-            RunLoop.main.add(timer, forMode: .common)
-        }
+        edgeScroll.update(view: self, pointer: event.locationInWindow, maximumSpeed: rowHeight * 60)
     }
 
     override func mouseUp(with event: NSEvent) {
         guard !cancelled else { cancelled = false; return }
         guard blankDrag != nil else { return super.mouseUp(with: event) }
-        stopAutoscroll()
+        edgeScroll.stop()
         updatePointer(event.locationInWindow)
         if blankDrag?.moved == true { previewSelection() }
         else { deselectAll(nil) }
@@ -118,13 +157,14 @@ final class FinderListTableView: NSTableView {
 
     /// Compute from the initial selection every time. Scrolling changes the
     /// document point under a stationary cursor, never the last-row anchor.
-    private func previewSelection() {
-        guard let drag = blankDrag, numberOfRows > 0 else { return }
-        let y = max(0, convert(drag.pointer, from: nil).y)
+    fileprivate func previewSelection() {
+        guard let drag = blankDrag, drag.moved, numberOfRows > 0 else { return }
+        let viewport = enclosingScrollView.map { BrowserTransitionSource.viewport(of: $0, in: self) } ?? visibleRect
+        let y = max(0, viewport.minY, min(convert(drag.pointer, from: nil).y, viewport.maxY))
         let end = rect(ofRow: numberOfRows - 1).maxY
         let range = rows(in: NSRect(x: bounds.midX, y: y, width: 1, height: max(0, end - y)))
         let next: IndexSet
-        if range.length == 0 {
+        if range.length == 0 || range.location == NSNotFound {
             next = drag.original
         } else {
             let hits = IndexSet(integersIn: range.location..<numberOfRows)
@@ -135,41 +175,17 @@ final class FinderListTableView: NSTableView {
         if selectedRowIndexes != next { selectRowIndexes(next, byExtendingSelection: false) }
     }
 
-    private var edgeStep: CGFloat {
-        guard let drag = blankDrag, let scroll = enclosingScrollView else { return 0 }
-        let visible = BrowserTransitionSource.viewport(of: scroll, in: self)
-        let y = convert(drag.pointer, from: nil).y
-        let edge = min(18, visible.height / 4)
-        if y < visible.minY + edge { return max(-rowHeight * 2, y - visible.minY - edge) }
-        if y > visible.maxY - edge { return min(rowHeight * 2, y - visible.maxY + edge) }
-        return 0
-    }
-
-    private func scrollWhileDragging() {
-        let delta = edgeStep
-        guard delta != 0, let scroll = enclosingScrollView else { stopAutoscroll(); return }
-        let clip = scroll.contentView
-        let target = clip.constrainBoundsRect(clip.bounds.offsetBy(dx: 0, dy: delta))
-        guard target.minY != clip.bounds.minY else { stopAutoscroll(); return }
-        clip.scroll(to: target.origin)
-        scroll.reflectScrolledClipView(clip)
-        previewSelection()
-    }
-
-    private func stopAutoscroll() {
-        edgeTimer?.invalidate()
-        edgeTimer = nil
-    }
-
     @discardableResult
     func cancelBlankSelection() -> Bool {
         guard let drag = blankDrag else { return false }
-        stopAutoscroll()
+        edgeScroll.stop()
         selectRowIndexes(drag.original.intersection(IndexSet(integersIn: 0..<numberOfRows)), byExtendingSelection: false)
         blankDrag = nil
         cancelled = true
         return true
     }
+
+    func cancelRowPress() { forceClickGroup = nil }
 
     override func cancelOperation(_ sender: Any?) {
         if !cancelBlankSelection() { super.cancelOperation(sender) }
@@ -187,46 +203,10 @@ final class MediaListViewController: NSViewController {
     let table = FinderListTableView()
     private let scroll = MediaListScrollView()
     private(set) lazy var thumbnails: ThumbnailPipeline = {
-        let pipeline = ThumbnailPipeline(
-            maxPixelSize: ThumbnailTier.small.pixels,
-            memoryBudget: ThumbnailMemoryStore.preferredMemoryBudget.listBytes,
-            boundedDecode: { url, edge in
-                if MediaKind(extension: url.pathExtension) == .video {
-                    let poster = try VideoPosterStore.shared.poster(for: url, maxPixelSize: edge)
-                    return ThumbnailResult(image: poster.image, source: .full, bytesRead: 0,
-                        sourceDimensions: (Int(poster.info.pixelSize.width), Int(poster.info.pixelSize.height)))
-                }
-                return try ThumbnailDecoder.decode(url: url, maxPixelSize: edge, satisfies: edge)
-            },
-            quickDecode: { url, edge in
-                guard MediaKind(extension: url.pathExtension) != .video else { return nil }
-                return try ThumbnailDecoder.decodeQuickly(url: url, maxPixelSize: edge, minimumEdge: 48)
-            },
-            upgradesThumbnails: false
-        )
+        let pipeline = ThumbnailPipeline(maxPixelSize: ThumbnailTier.small.pixels,
+                                         memoryBudget: ThumbnailMemoryStore.preferredMemoryBudget.listBytes)
         pipeline.metadataCache = .shared
-        pipeline.cancellableBoundedDecode = { [weak self] url, edge, knownSize, shouldContinue in
-            if MediaKind(extension: url.pathExtension) == .video {
-                let poster = try VideoPosterStore.shared.poster(for: url, maxPixelSize: edge, shouldContinue: shouldContinue)
-                return ThumbnailResult(image: poster.image, source: .full, bytesRead: 0,
-                    sourceDimensions: (Int(poster.info.pixelSize.width), Int(poster.info.pixelSize.height)))
-            }
-            let budget = self?.session.volume == .network
-                ? ThumbnailDecoder.networkReadBudget
-                : ThumbnailDecoder.defaultReadBudget
-            return try ThumbnailDecoder.decode(url: url, maxPixelSize: edge, readBudget: budget,
-                                               satisfies: edge, knownFileSize: knownSize,
-                                               shouldContinue: shouldContinue)
-        }
-        pipeline.cancellableQuickDecode = { [weak self] url, edge, knownSize, shouldContinue in
-            guard MediaKind(extension: url.pathExtension) != .video else { return nil }
-            let budget = self?.session.volume == .network
-                ? ThumbnailDecoder.networkReadBudget
-                : ThumbnailDecoder.defaultReadBudget
-            return try ThumbnailDecoder.decodeQuickly(url: url, maxPixelSize: edge, readBudget: budget,
-                                                      minimumEdge: 48, knownFileSize: knownSize,
-                                                      shouldContinue: shouldContinue)
-        }
+        pipeline.configureMediaDecoding(volume: session.volume, tier: .small)
         return pipeline
     }()
 
@@ -239,7 +219,10 @@ final class MediaListViewController: NSViewController {
     weak var browser: BrowserController?
 
     private var loadedRevision = -1
+    private var loadedVolume: VolumeKind?
     private var renderedRevision = -1
+    private var pendingFileChange: (old: [MediaItem], removed: Set<URL>, inserted: Set<URL>)?
+    private var filterAnchor: BrowserSession.FilterAnchor?
     private var scrollOffsets: [String: CGFloat] = [:]
     private var scrollOffsetKey: String?
     /// 只在真正进入某目录时恢复一次历史偏移；同一目录内排序或筛选绝不乱跳视口。
@@ -261,7 +244,7 @@ final class MediaListViewController: NSViewController {
     private func cachedRowThumbnail(for item: MediaItem, index: Int) -> CGImage? {
         ThumbnailMemoryStore.shared.preview(
             url: item.url,
-            version: (item.size, item.modifiedInterval),
+            version: item.version,
             edge: max(48, drawnPixels)
         )?.image ?? thumbnails.preview(at: index, matching: item)?.image
     }
@@ -368,6 +351,10 @@ final class MediaListViewController: NSViewController {
         super.viewDidLayout()
         updateThumbnailTarget()
         guard !thumbnails.isPausedForTesting else { return }
+        updateVisibleRows()
+    }
+
+    private func updateVisibleRows() {
         let range = table.rows(in: scroll.contentView.bounds)
         if lastLayoutRevision != loadedRevision || lastLayoutVisibleRange != range {
             lastLayoutRevision = loadedRevision
@@ -380,7 +367,11 @@ final class MediaListViewController: NSViewController {
     private var currentOffset: CGFloat { scroll.contentView.bounds.minY }
 
     @objc private func scrolled() {
-        guard isActive else { return }
+        guard isActive, !suppressSelectionCallback else { return }
+        // Two-finger scrolling can move the document without another mouseDragged.
+        // Preview from the original group and the same window-space pointer that
+        // mouseUp will use. Keep session/EXIF updates deferred until release.
+        table.previewSelection()
         if let key = restoredDirectoryKey, !key.isEmpty, !session.items.isEmpty, !session.isLoading {
             if currentOffset > minimumOffset + 1 {
                 scrollOffsets[key] = currentOffset
@@ -389,7 +380,7 @@ final class MediaListViewController: NSViewController {
             }
         }
         thumbnails.notifyUserInteraction()
-        requestVisibleThumbnails()
+        updateVisibleRows()
     }
 
     deinit { NotificationCenter.default.removeObserver(self) }
@@ -412,7 +403,11 @@ final class MediaListViewController: NSViewController {
     // MARK: - Thumbnail scheduling
 
     func setLoadingAllowed(_ allowed: Bool) {
-        if !allowed { table.cancelBlankSelection() }
+        if !allowed {
+            table.cancelRowPress()
+            pendingFileChange = nil
+            table.cancelBlankSelection()
+        }
         let becameVisible = allowed && !isActive
         isActive = allowed
         thumbnails.setPaused(!allowed)
@@ -445,7 +440,7 @@ final class MediaListViewController: NSViewController {
     }
 
     func scrollToOffsetForTesting(_ y: CGFloat) {
-        let maxOffset = max(minimumOffset, table.frame.height - scroll.contentView.bounds.height)
+        let maxOffset = max(minimumOffset, table.frame.height - scroll.contentView.bounds.height + scroll.contentView.contentInsets.bottom)
         scroll.contentView.scroll(to: NSPoint(x: 0, y: min(max(minimumOffset, y), maxOffset)))
         scroll.reflectScrolledClipView(scroll.contentView)
     }
@@ -472,7 +467,7 @@ final class MediaListViewController: NSViewController {
         restoredDirectoryKey = key
         table.layoutSubtreeIfNeeded()
         if let saved = scrollOffsets[key], saved > minimumOffset + 1 {
-            let maxOffset = max(minimumOffset, table.frame.height - scroll.contentView.bounds.height)
+            let maxOffset = max(minimumOffset, table.frame.height - scroll.contentView.bounds.height + scroll.contentView.contentInsets.bottom)
             let target = min(saved, maxOffset)
             scroll.contentView.scroll(to: NSPoint(x: 0, y: target))
             scroll.reflectScrolledClipView(scroll.contentView)
@@ -495,36 +490,121 @@ final class MediaListViewController: NSViewController {
         suppressSortCallback = false
     }
 
+    func captureFilterAnchor() {
+        guard isViewLoaded, renderedRevision == session.listingRevision, !session.items.isEmpty else { return }
+        let viewport = BrowserTransitionSource.viewport(of: scroll, in: table)
+        let rows = table.rows(in: viewport)
+        guard rows.length > 0 else { return }
+        let range = rows.location..<NSMaxRange(rows)
+        let selected = table.selectedRow
+        let index = range.contains(selected) && session.selection.contains(selected) ? selected
+            : (range.first(where: session.selection.contains) ?? rows.location)
+        guard session.items.indices.contains(index) else { return }
+        filterAnchor = .init(items: session.items, index: index, top: table.rect(ofRow: index).minY - viewport.minY)
+    }
+
     func updateFiles() {
         let currentKey = session.directory?.standardizedFileURL.path ?? ""
         let changingDirectory = scrollOffsetKey != nil && scrollOffsetKey != currentKey
-        if changingDirectory || loadedRevision != session.listingRevision { table.cancelBlankSelection() }
+        if changingDirectory || loadedRevision != session.listingRevision {
+            table.cancelRowPress()
+            table.cancelBlankSelection()
+        }
         if changingDirectory {
             rememberScrollOffset()
             restoredDirectoryKey = nil
+            filterAnchor = nil
+            pendingFileChange = nil
         }
-        guard loadedRevision != session.listingRevision else { return }
+        guard loadedRevision != session.listingRevision || loadedVolume != session.volume else { return }
         loadedRevision = session.listingRevision
+        loadedVolume = session.volume
+        thumbnails.configureMediaDecoding(volume: session.volume, tier: .small)
         thumbnails.reset(items: session.items)
+    }
+
+    func prepareFileChange(removing: [URL], inserting: [URL]) {
+        guard isActive, renderedRevision == session.listingRevision, !table.isSelectingFromBlank,
+              table.window?.isVisible == true, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        pendingFileChange = (session.items, Set(removing), Set(inserting))
+    }
+
+    /// NSTableView requires exact old/new row counts and order. If a concurrent
+    /// edit, filter or sort changed anything else, use the normal reload path.
+    private func animateFileChange() -> Bool {
+        guard let change = pendingFileChange, change.old.count == table.numberOfRows,
+              change.old.count != session.items.count, filterAnchor == nil, session.loadError == nil else { return false }
+        let adding = session.items.count > change.old.count
+        let more = adding ? session.items : change.old
+        let fewer = adding ? change.old : session.items
+        let changed = adding ? change.inserted : change.removed
+        var rows = IndexSet()
+        var next = 0
+        for (row, item) in more.enumerated() {
+            if changed.contains(item.url) {
+                rows.insert(row)
+            } else {
+                guard next < fewer.count, item == fewer[next] else { return false }
+                next += 1
+            }
+        }
+        guard next == fewer.count, !rows.isEmpty else { return false }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.22
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.74, 0.28, 1)
+            table.beginUpdates()
+            if adding { table.insertRows(at: rows, withAnimation: .effectFade) }
+            else { table.removeRows(at: rows, withAnimation: .effectFade) }
+            table.endUpdates()
+        }
+        return true
     }
 
     func reload() {
         updateFiles()
         syncSortIndicator()
         let listingChanged = renderedRevision != session.listingRevision
-        if listingChanged {
+        if pendingFileChange == nil, filterAnchor == nil,
+           let changes = session.replacements(since: renderedRevision),
+           table.numberOfRows == session.items.count {
+            renderedRevision = session.listingRevision
+            suppressSelectionCallback = true
+            table.reloadData(forRowIndexes: changes, columnIndexes: IndexSet(integersIn: 0..<table.numberOfColumns))
+            suppressSelectionCallback = false
+            refreshLiveBadges()
+        } else if listingChanged {
             renderedRevision = session.listingRevision
             // 访达排序原则：重排列表绝不拽走当前滚动视口（停在顶部点大小正/反序永远稳稳停在顶部）。
-            let preservedOrigin = scroll.contentView.bounds.origin
+            var preservedOrigin = scroll.contentView.bounds.origin
             let isSameDirectory = restoredDirectoryKey == (session.directory?.standardizedFileURL.path ?? "")
             suppressSelectionCallback = true
-            table.reloadData()
-            suppressSelectionCallback = false
+            let animated = isSameDirectory && animateFileChange()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
+            let index = filterAnchor.flatMap { session.filterTarget(for: $0) }
+            if let index, let anchor = filterAnchor, index < table.numberOfRows {
+                preservedOrigin.y = table.rect(ofRow: index).minY - anchor.top - scroll.contentView.contentInsets.top
+                if preservedOrigin.y < currentOffset { scroll.contentView.scroll(to: preservedOrigin) }
+            }
+            if !animated { table.reloadData() }
             if isSameDirectory {
+                if let anchor = filterAnchor, let index {
+                    filterAnchor = nil
+                    // NSTableView 由外层滚动视图约束文档高度。仅布局表格会在清除筛选时沿用旧上限。
+                    scroll.layoutSubtreeIfNeeded()
+                    let clip = scroll.contentView
+                    let target = table.rect(ofRow: index).minY - anchor.top - clip.contentInsets.top
+                    let limit = max(minimumOffset, table.frame.height - clip.bounds.height + clip.contentInsets.bottom)
+                    preservedOrigin.y = min(limit, max(minimumOffset, target))
+                }
                 scroll.contentView.scroll(to: preservedOrigin)
                 scroll.reflectScrolledClipView(scroll.contentView)
+                rememberScrollOffset()
             }
+            suppressSelectionCallback = false
         }
+        if listingChanged || !session.isLoading { pendingFileChange = nil }
         if !table.isSelectingFromBlank {
             suppressSelectionCallback = true
             table.selectRowIndexes(session.selection, byExtendingSelection: false)
@@ -558,6 +638,18 @@ final class MediaListViewController: NSViewController {
         return cell.transitionSource(for: item.url, in: container, fallback: fallback)?.clipped(to: viewport)
     }
 
+    private var detailTransitionURL: URL?
+    func setDetailTransitionURL(_ url: URL?) {
+        detailTransitionURL = url
+        let column = table.column(withIdentifier: NSUserInterfaceItemIdentifier("\(SortKey.name.rawValue)"))
+        let visible = table.rows(in: scroll.contentView.bounds)
+        guard column >= 0, visible.length > 0, visible.location != NSNotFound else { return }
+        for row in visible.location..<NSMaxRange(visible) {
+            let cell = table.view(atColumn: column, row: row, makeIfNecessary: false) as? MediaNameCell
+            cell?.updateTransitionVisibility(url)
+        }
+    }
+
     func refreshLiveBadges() {
         guard isViewLoaded, view.window != nil else { return }
         let column = table.column(withIdentifier: NSUserInterfaceItemIdentifier("\(SortKey.name.rawValue)"))
@@ -579,6 +671,7 @@ final class MediaListViewController: NSViewController {
               let cell = table.view(atColumn: column, row: index, makeIfNecessary: false) as? MediaNameCell else { return }
         cell.configure(item: item, thumbnail: cachedRowThumbnail(for: item, index: index),
                        isLive: session.photoCatalog.isLiveComponent(item))
+        cell.updateTransitionVisibility(detailTransitionURL)
     }
 
     // MARK: - Data source
@@ -635,6 +728,7 @@ extension MediaListViewController: NSTableViewDataSource, NSTableViewDelegate {
             ?? MediaNameCell(identifier: identifier)
         cell.configure(item: item, thumbnail: cachedRowThumbnail(for: item, index: row),
                        isLive: session.photoCatalog.isLiveComponent(item))
+        cell.updateTransitionVisibility(detailTransitionURL)
         return cell
     }
 
@@ -667,23 +761,35 @@ extension MediaListViewController: NSTableViewDataSource, NSTableViewDelegate {
         session.setSelection(table.selectedRowIndexes)
     }
 
+    func tableView(_ tableView: NSTableView, didRemove rowView: NSTableRowView, forRow row: Int) {
+        for case let cell as MediaNameCell in rowView.subviews { cell.cancelDurationRequest() }
+    }
+
     func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
         session.item(at: row).map { MediaDrag.pasteboardItem(for: $0.url) }
+    }
+
+    func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession,
+                   willBeginAt screenPoint: NSPoint, forRowIndexes rowIndexes: IndexSet) {
+        table.draggedMedia = rowIndexes.compactMap { self.session.item(at: $0) }
+    }
+
+    func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession,
+                   endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        table.draggedMedia.removeAll()
     }
 
     func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo,
                    proposedRow row: Int, proposedDropOperation dropOperation: NSTableView.DropOperation) -> NSDragOperation {
         let item = dropOperation == .on ? session.item(at: row) : nil
         if item?.isDirectory != true { tableView.setDropRow(-1, dropOperation: .on) }
-        return MediaDrag.plan(info, in: session.directory, over: item)?.operation ?? []
+        return table.dropReceiver.validate(info, browser: browser, over: item)
     }
 
     func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo,
                    row: Int, dropOperation: NSTableView.DropOperation) -> Bool {
         let item = dropOperation == .on ? session.item(at: row) : nil
-        guard let browser, let drop = MediaDrag.plan(info, in: session.directory, over: item) else { return false }
-        browser.transferFiles(drop.urls, to: drop.destination, move: drop.operation == .move)
-        return true
+        return table.dropReceiver.accept(info, browser: browser, over: item)
     }
 
     override func rightMouseDown(with event: NSEvent) {
@@ -725,10 +831,20 @@ private final class DetailTextCell: NSTableCellView {
 
 /// 只给已确认配对的项目创建。角标不接收鼠标事件，保留原图的点击与拖放行为。
 final class LiveComponentBadge: NSImageView {
+    static func glyph(side: CGFloat) -> NSImage? {
+        NSImage(systemSymbolName: "livephoto", accessibilityDescription: L("实况照片"))?
+            .withSymbolConfiguration(.init(pointSize: side * 0.62, weight: .medium))
+    }
+
+    static func placement(in frame: CGRect, side: CGFloat) -> CGRect? {
+        let inset: CGFloat = min(frame.width, frame.height) < 78 ? 4 : 8
+        guard min(frame.width, frame.height) >= side + 2 * inset else { return nil }
+        return CGRect(x: frame.minX + inset, y: frame.maxY - side - inset, width: side, height: side)
+    }
+
     init(side: CGFloat) {
         super.init(frame: NSRect(x: 0, y: 0, width: side, height: side))
-        image = NSImage(systemSymbolName: "livephoto", accessibilityDescription: L("实况照片"))?
-            .withSymbolConfiguration(.init(pointSize: side * 0.62, weight: .medium))
+        image = Self.glyph(side: side)
         contentTintColor = .white
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.withAlphaComponent(0.54).cgColor
@@ -746,6 +862,7 @@ private final class MediaNameCell: NSTableCellView {
     private let playBadge = NSImageView()
     private var liveBadge: LiveComponentBadge?
     private let durationLabel = NSTextField(labelWithString: "")
+    private var durationToken: VideoPosterStore.InfoToken?
     private var representedURL: URL?
     private var symbolTint: NSColor?
 
@@ -814,6 +931,7 @@ private final class MediaNameCell: NSTableCellView {
         if visible {
             let badge = LiveComponentBadge(side: 12)
             liveBadge = badge
+            badge.alphaValue = thumb.alphaValue
             badge.translatesAutoresizingMaskIntoConstraints = false
             addSubview(badge)
             NSLayoutConstraint.activate([
@@ -835,7 +953,18 @@ private final class MediaNameCell: NSTableCellView {
         return BrowserTransitionSource(image: image, frame: frame, imageFrame: frame, cornerRadius: thumb.layer?.cornerRadius ?? 0)
     }
 
+    func cancelDurationRequest() { durationToken = nil }
+
+    func updateTransitionVisibility(_ url: URL?) {
+        let alpha: CGFloat = url != nil && representedURL == url ? 0 : 1
+        guard thumb.alphaValue != alpha else { return }
+        thumb.alphaValue = alpha
+        playBadge.alphaValue = alpha
+        liveBadge?.alphaValue = alpha
+    }
+
     func configure(item: MediaItem, thumbnail: CGImage?, isLive: Bool) {
+        cancelDurationRequest()
         representedURL = item.url
         displayedThumbnail = thumbnail
         setLiveBadge(isLive, for: item.url)
@@ -857,13 +986,15 @@ private final class MediaNameCell: NSTableCellView {
             durationLabel.stringValue = ""
             return
         }
-        let stamp = (size: item.size, modified: item.modifiedInterval)
+        let stamp = item.version
         if let known = VideoPosterStore.shared.cachedInfo(for: item.url, stamp: stamp), known.hasDuration {
             durationLabel.stringValue = known.durationText
             return
         }
         durationLabel.stringValue = ""
-        VideoPosterStore.shared.info(for: item.url, stamp: stamp) { [weak self] info in
+        let token = VideoPosterStore.InfoToken()
+        durationToken = token
+        VideoPosterStore.shared.info(for: item.url, stamp: stamp, token: token) { [weak self] info in
             guard let self, self.representedURL == item.url else { return }
             self.durationLabel.stringValue = info?.hasDuration == true ? (info?.durationText ?? "") : ""
         }

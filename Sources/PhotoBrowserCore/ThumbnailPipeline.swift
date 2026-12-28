@@ -94,14 +94,14 @@ public final class ThumbnailMemoryStore {
     }
 
     public func removeAll() { cache.removeAllObjects() }
-    private func key(_ url: URL, _ version: (size: Int64, modified: TimeInterval)) -> NSString {
-        "\(url.standardizedFileURL.path)|\(version.size)|\(version.modified.bitPattern)" as NSString
+    private func key(_ url: URL, _ version: MediaVersion) -> NSString {
+        "\(url.standardizedFileURL.path)|\(version.cacheKey)" as NSString
     }
-    public func preview(url: URL, version: (size: Int64, modified: TimeInterval), edge: Int) -> DecodedPreview? {
+    public func preview(url: URL, version: MediaVersion, edge: Int) -> DecodedPreview? {
         guard let entry = cache.object(forKey: key(url, version)), entry.edge >= edge else { return nil }
         return entry.preview
     }
-    public func store(_ preview: DecodedPreview, url: URL, version: (size: Int64, modified: TimeInterval), edge: Int) {
+    public func store(_ preview: DecodedPreview, url: URL, version: MediaVersion, edge: Int) {
         guard !preview.isQuick else { return }
         let key = key(url, version)
         storeLock.lock(); defer { storeLock.unlock() }
@@ -147,12 +147,12 @@ public final class ThumbnailPipeline {
     private let quickDecode: ((URL, Int) throws -> ThumbnailResult?)?
     /// Cancellable, size-aware decode hooks used by the built-in views so 256 KiB chunked SMB reads
     /// abort within ~2 ms when the user scrolls or navigates away.
-    public var cancellableBoundedDecode: ((URL, Int, Int64?, () -> Bool) throws -> ThumbnailResult)?
-    public var cancellableQuickDecode: ((URL, Int, Int64?, () -> Bool) throws -> ThumbnailResult?)?
+    public var cancellableBoundedDecode: ((URL, Int, MediaVersion?, () -> Bool) throws -> ThumbnailResult)?
+    public var cancellableQuickDecode: ((URL, Int, MediaVersion?, () -> Bool) throws -> ThumbnailResult?)?
     private let upgradesThumbnails: Bool
     private var files: [URL] = []
     private var listedItems: [MediaItem] = []
-    private var liveVersions: [(size: Int64, modified: TimeInterval)] = []
+    private var liveVersions: [MediaVersion] = []
     public private(set) var memoryHits = 0
     public private(set) var diskHits = 0
     public private(set) var sourceDecodes = 0
@@ -206,6 +206,33 @@ public final class ThumbnailPipeline {
         // 默认供照片墙使用。列表在创建时传入自己的份额。
         self.diskCache = diskCache
         cache.totalCostLimit = memoryBudget ?? ThumbnailMemoryStore.preferredMemoryBudget.gridBytes
+    }
+
+    /// Capture immutable policy when the listing is installed. Workers must not
+    /// read a browser's session or retain its views while waiting for a network file.
+    public func configureMediaDecoding(volume: VolumeKind, tier: ThumbnailTier) {
+        precondition(Thread.isMainThread)
+        let budget = volume == .network ? ThumbnailDecoder.networkReadBudget : ThumbnailDecoder.defaultReadBudget
+        readBudget = budget
+        cancellableBoundedDecode = { url, edge, version, shouldContinue in
+            if MediaKind(extension: url.pathExtension) == .video {
+                let poster = try VideoPosterStore.shared.poster(for: url, maxPixelSize: edge, stamp: version,
+                                                               shouldContinue: shouldContinue)
+                return ThumbnailResult(image: poster.image, source: .full, bytesRead: 0,
+                    sourceDimensions: (Int(poster.info.pixelSize.width), Int(poster.info.pixelSize.height)))
+            }
+            return try ThumbnailDecoder.decode(url: url, maxPixelSize: edge, readBudget: budget,
+                                              satisfies: edge, knownFileSize: version?.size,
+                                              shouldContinue: shouldContinue)
+        }
+        cancellableQuickDecode = { url, edge, version, shouldContinue in
+            // 列表可用小预览。墙只接受 RAW 内嵌快图，避免普通 JPEG 先出现小图和黑边。
+            if tier == .large {
+                guard ThumbnailDecoder.rawExtensions.contains(url.pathExtension.lowercased()) else { return nil }
+            } else if MediaKind(extension: url.pathExtension) == .video { return nil }
+            return try ThumbnailDecoder.decodeQuickly(url: url, maxPixelSize: edge, readBudget: budget,
+                minimumEdge: tier == .large ? 320 : 48, knownFileSize: version?.size, shouldContinue: shouldContinue)
+        }
     }
 
     public func setMemoryBudget(_ value: Int) {
@@ -265,7 +292,7 @@ public final class ThumbnailPipeline {
     public func reset(items: [MediaItem], prefetching indices: IndexSet = []) {
         reset(files: items.map(\.url))
         listedItems = items
-        liveVersions = items.map { ($0.size, $0.modifiedInterval) }
+        liveVersions = items.map(\.version)
         let valid = indices.intersection(IndexSet(items.indices))
         remainingPrefetch = valid
         if quickDecode != nil || cancellableQuickDecode != nil {
@@ -276,8 +303,7 @@ public final class ThumbnailPipeline {
     /// 跨视图借用像素时，隐藏视图的同一索引可能仍对应旧目录、旧排序或旧文件。
     public func preview(at index: Int, matching item: MediaItem) -> DecodedPreview? {
         guard files.indices.contains(index), liveVersions.indices.contains(index),
-              files[index] == item.url, liveVersions[index].size == item.size,
-              liveVersions[index].modified == item.modifiedInterval else { return nil }
+              files[index] == item.url, liveVersions[index] == item.version else { return nil }
         return preview(at: index)
     }
 
@@ -443,7 +469,7 @@ public final class ThumbnailPipeline {
             var entry: ThumbnailCache.Entry?
             var diskHit = false
             var decodedSource = false
-            var decodedVersion: (size: Int64, modified: TimeInterval)?
+            var decodedVersion: MediaVersion?
             let result = Result<DecodedPreview?, Error> {
                 try autoreleasepool {
                     guard keepGoing() else { throw CancellationError() }
@@ -468,7 +494,7 @@ public final class ThumbnailPipeline {
                     if job.quickOnly {
                         let fast: ThumbnailResult?
                         if let cancellableQuick {
-                            fast = try cancellableQuick(url, job.edge, liveVersion?.size, keepGoing)
+                            fast = try cancellableQuick(url, job.edge, liveVersion, keepGoing)
                         } else {
                             fast = try self.quickDecode?(url, job.edge)
                         }
@@ -479,7 +505,7 @@ public final class ThumbnailPipeline {
                         let preview = DecodedPreview(image: fast.image, isQuick: isQuick)
                         if !isQuick {
                             entry = ThumbnailCache.Entry(url: url, pixelSize: job.edge, image: preview.image,
-                                source: .full, fileSize: before.size, modified: before.modified,
+                                source: .full, stamp: before,
                                 sourceDimensions: fast.sourceDimensions)
                         }
                         return preview
@@ -489,7 +515,7 @@ public final class ThumbnailPipeline {
                     if !upgrading {
                         let fast: ThumbnailResult?
                         if let cancellableQuick {
-                            fast = try cancellableQuick(url, job.edge, liveVersion?.size, keepGoing)
+                            fast = try cancellableQuick(url, job.edge, liveVersion, keepGoing)
                         } else {
                             fast = try self.quickDecode?(url, job.edge)
                         }
@@ -501,7 +527,7 @@ public final class ThumbnailPipeline {
                             // round trips for `pixelDimensions` or `stamp`.
                             if isQuick { return preview }
                         } else if let cancellableBounded {
-                            let decoded = try cancellableBounded(url, job.edge, liveVersion?.size, keepGoing)
+                            let decoded = try cancellableBounded(url, job.edge, liveVersion, keepGoing)
                             thumbnail = decoded; preview = DecodedPreview(image: decoded.image)
                         } else if let bounded = self.boundedDecode {
                             let decoded = try bounded(url, job.edge)
@@ -510,7 +536,7 @@ public final class ThumbnailPipeline {
                             preview = try self.decode(url, job.edge)
                         }
                     } else if let cancellableBounded {
-                        let decoded = try cancellableBounded(url, job.edge, liveVersion?.size, keepGoing)
+                        let decoded = try cancellableBounded(url, job.edge, liveVersion, keepGoing)
                         thumbnail = decoded; preview = DecodedPreview(image: decoded.image)
                     } else if let bounded = self.boundedDecode {
                         let decoded = try bounded(url, job.edge)
@@ -536,7 +562,7 @@ public final class ThumbnailPipeline {
                         sourceDimensions: geometry, metadata: metadata)
                     if !preview.isQuick {
                         entry = ThumbnailCache.Entry(url: url, pixelSize: job.edge, image: preview.image,
-                            source: .full, fileSize: before.size, modified: before.modified,
+                            source: .full, stamp: before,
                             sourceDimensions: geometry)
                     }
                     return preview

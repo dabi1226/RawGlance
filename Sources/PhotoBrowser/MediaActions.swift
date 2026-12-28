@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Darwin
 import PhotoBrowserCore
 import QuickLookUI
@@ -51,7 +52,7 @@ enum MediaContextMenu {
         add(L("重新命名…"), #selector(BrowserController.renameSelection), enabled: urls.count == 1)
         let trashTitle = urls.count > 1 ? L("将 %@ 项移到废纸篓", String(urls.count)) : L("移到废纸篓")
         add(trashTitle, #selector(BrowserController.moveToTrash), enabled: !urls.isEmpty)
-        // 按住 ⌥ 就地换成「立即删除…」，和 ⌥Delete 是同一个动作。
+        // 只有显式菜单操作才提供「立即删除…」，按键不触发永久删除。
         let deleteTitle = urls.count > 1 ? L("立即删除 %@ 项…", String(urls.count)) : L("立即删除…")
         let wipe = NSMenuItem(title: deleteTitle, action: #selector(BrowserController.deletePermanently),
                               keyEquivalent: "")
@@ -150,67 +151,125 @@ extension BrowserController {
     }
 }
 
-/// 系统原生 Quick Look 面板控制器：支持空格一键开关、主窗口切选实时同步，以及预览窗激活时方向键连续翻看。
-final class QuickLookPresenter: NSObject, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
+/// 单选时与当前清单共享存储，多选时只记下所选行。Quick Look 按需取 URL，
+/// 普通的状态刷新既不重建数万条路径，也不把用户翻到的页面改回第一张。
+struct QuickLookSelection {
+    enum Update: Equatable { case unchanged, select(Int), reload(Int), close }
+
+    private var revision = -1
+    private var selection = IndexSet()
+    private var items = [MediaItem]()
+    private var rows: [Int]?
+    var count: Int { rows?.count ?? items.count }
+    var isGroup: Bool { rows != nil }
+
+    func url(at index: Int) -> URL? {
+        guard index >= 0, index < count else { return nil }
+        return items[rows?[index] ?? index].url
+    }
+
+    mutating func update(from session: BrowserSession, currentIndex: Int, startingAt preferred: Int? = nil) -> Update {
+        guard let first = session.selection.first else {
+            self = QuickLookSelection()
+            return .close
+        }
+        let sameListing = revision == session.listingRevision
+        if sameListing, selection == session.selection { return .unchanged }
+        let previous = url(at: currentIndex)
+        selection = session.selection
+        if sameListing, !isGroup, selection.count == 1 { return .select(first) }
+        revision = session.listingRevision
+        items = session.items
+        rows = selection.count > 1 ? Array(selection) : nil
+        if let preferred, items.indices.contains(preferred), selection.count > 1 {
+            // A force click outside the group previews just that file. The
+            // underlying selection remains intact when the panel closes.
+            if let position = rows?.firstIndex(of: preferred) { return .reload(position) }
+            rows = [preferred]
+            return .reload(0)
+        }
+        guard let rows else { return .reload(first) }
+        // 排序或移除组中其他文件后继续看同一张，不能按旧下标跳到同组的别张照片。
+        let position = previous.flatMap { url in rows.firstIndex { items[$0].url == url } }
+        return .reload(position ?? 0)
+    }
+}
+
+@MainActor
+final class QuickLookPresenter: NSObject, @preconcurrency QLPreviewPanelDataSource, @preconcurrency QLPreviewPanelDelegate {
     static let shared = QuickLookPresenter()
-    private var items: [URL] = []
+    private var selection = QuickLookSelection()
     private weak var ownerBrowser: BrowserController?
 
     var isVisible: Bool {
         QLPreviewPanel.sharedPreviewPanelExists() && (QLPreviewPanel.shared()?.isVisible == true)
     }
 
-    func closeIfVisible() {
-        guard isVisible else { return }
-        QLPreviewPanel.shared()?.orderOut(nil)
+    private func reset() {
+        selection = QuickLookSelection()
+        ownerBrowser = nil
     }
 
-    func toggle(_ urls: [URL], startingAt index: Int, browser: BrowserController? = nil) {
-        if isVisible {
-            closeIfVisible()
-        } else {
-            show(urls, startingAt: index, browser: browser)
+    func closeIfVisible() {
+        if isVisible { QLPreviewPanel.shared()?.orderOut(nil) }
+        reset()
+    }
+
+    func windowWillClose(_ notification: Notification) { reset() }
+
+    func windowDidResignKey(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            if self?.isVisible == false { self?.reset() }
         }
     }
 
-    /// `urls` 是这次可以左右翻的整份列表，`index` 是当前这张在里面的位置。
-    func show(_ urls: [URL], startingAt index: Int, browser: BrowserController? = nil) {
-        guard !urls.isEmpty, let panel = QLPreviewPanel.shared() else { return }
-        if let browser { ownerBrowser = browser }
-        items = urls
+    func show(browser: BrowserController, startingAt index: Int? = nil) {
+        guard !browser.session.selection.isEmpty, let panel = QLPreviewPanel.shared() else { return }
+        reset()
+        ownerBrowser = browser
         panel.dataSource = self
         panel.delegate = self
-        panel.reloadData()
-        panel.currentPreviewItemIndex = min(max(0, index), urls.count - 1)
+        synchronize(panel, browser: browser, startingAt: index)
         panel.makeKeyAndOrderFront(nil)
     }
 
-    /// Quick Look 已打开时，用户在网格/列表中用方向键或鼠标切换选中项后实时同步预览内容。
-    func syncIfVisible(_ urls: [URL], startingAt index: Int, browser: BrowserController? = nil) {
-        guard isVisible, !urls.isEmpty, let panel = QLPreviewPanel.shared() else { return }
-        if let browser { ownerBrowser = browser }
-        let clamped = min(max(0, index), urls.count - 1)
-        if items == urls, panel.currentPreviewItemIndex == clamped { return }
-        items = urls
-        if panel.dataSource !== self { panel.dataSource = self }
-        if panel.delegate !== self { panel.delegate = self }
-        panel.reloadData()
-        panel.currentPreviewItemIndex = clamped
+    func syncIfVisible(browser: BrowserController) {
+        guard ownerBrowser === browser, isVisible, let panel = QLPreviewPanel.shared() else { return }
+        synchronize(panel, browser: browser)
     }
 
-    func numberOfPreviewItems(in panel: QLPreviewPanel) -> Int { items.count }
+    private func synchronize(_ panel: QLPreviewPanel, browser: BrowserController, startingAt index: Int? = nil) {
+        let result = selection.update(from: browser.session, currentIndex: panel.currentPreviewItemIndex, startingAt: index)
+        switch result {
+        case .unchanged: break
+        case .close: closeIfVisible()
+        case .select(let index): panel.currentPreviewItemIndex = index
+        case .reload(let index):
+            panel.reloadData()
+            panel.currentPreviewItemIndex = index
+        }
+    }
+
+    func numberOfPreviewItems(in panel: QLPreviewPanel) -> Int { selection.count }
+
+    // 系统在收起面板或快速切换清单时仍可能询问旧行。不可用项不借用邻图的地址。
+    private final class UnavailableItem: NSObject, QLPreviewItem {
+        var previewItemURL: URL? { nil }
+    }
 
     func previewPanel(_ panel: QLPreviewPanel, previewItemAt index: Int) -> QLPreviewItem {
-        items[index] as NSURL
+        guard let url = selection.url(at: index) else { return UnavailableItem() }
+        return url as NSURL
     }
 
     func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
         guard let event, event.type == .keyDown else { return false }
         if event.keyCode == 49 || event.keyCode == 53 {
-            panel.orderOut(nil)
+            closeIfVisible()
             return true
         }
-        if [123, 124, 125, 126].contains(event.keyCode), let ownerBrowser {
+        // 多选预览由系统在组内浏览，不能向下方视图转发方向键并清掉多选。
+        if !selection.isGroup, [123, 124, 125, 126].contains(event.keyCode), let ownerBrowser {
             return ownerBrowser.forwardNavigationKeyFromQuickLook(event)
         }
         return false
@@ -307,19 +366,32 @@ final class FileClipboard {
 ///
 /// * 访达拷贝走 `copyfile`，会把扩展属性、ACL、资源分支一起写给目标。SMB 服务器经常直接
 ///   拒绝这些元数据，报出来还是「找不到一个或多个必需的项目」这种看不出原因的错。这里
-///   只搬数据本身：自己读写字节，时间戳尽力而为地补，写不进去不算失败。
+///   分块写入数据，单独处理扩展属性，时间戳尽力保留。跨卷移动还要回读副本核对内容。
 /// * 文件一多，访达的进度、失败清单和取消都靠不住。这里一批操作在后台逐项做，进度按项
 ///   （大文件带百分比）报给状态栏，Esc 随时取消，失败逐项记下来继续做剩下的。
-/// * 回收站自己找：启动卷是 `~/.Trash`，其他卷是 `<卷根>/.Trashes/<uid>`；卷上既没有、
-///   也建不出来（多数 SMB 挂载）时不假装成功，交给调用方确认后永久删除。
+/// * 只移动到同卷的安全废纸篓，不可用时保留原件。永久删除必须另行显式确认。
 /// * 同名一律不覆盖：按「名字 2」「名字 3」往后排，和访达“保留两者”的结果一致，但由这里决定。
 final class FileOperations {
+    /// 只在内存中保存实际提交的目标。恢复时不按文件名猜测废纸篓中的项目。
+    struct Reversal {
+        let source: URL
+        fileprivate let sourceParent: Stamp
+        fileprivate let version: Stamp
+        fileprivate let target: (url: URL, parent: Stamp)? // nil：将生成的副本或空目录移入废纸篓
+        fileprivate let fromTrash: Bool
+        fileprivate let descendants: [String: Stamp]?
+
+        var destination: URL? { target?.url }
+    }
+
     struct Outcome {
         var done: [URL] = []
+        var reversals: [Reversal] = []
         var failed: [String] = []
         var cancelled = false
         var requested = 0
         var partialChanges = false
+        var affectedDirectories = Set<URL>()
 
         func summary(verb: String) -> String {
             let progress = L("完成 %@/%@ 项", String(done.count), String(requested))
@@ -340,9 +412,22 @@ final class FileOperations {
         case transfer(destination: URL, move: Bool)
         case trash
         case delete
+        case reverse([Reversal])
     }
 
     static let shared = FileOperations()
+    private let testTrash: URL?
+
+    init(trashDirectory: URL? = nil) {
+        testTrash = trashDirectory
+    }
+
+    func reverse(_ changes: [Reversal], progress: @escaping (String) -> Void,
+                 completion: @escaping (Outcome) -> Void) {
+        let reversed = Array(changes.reversed())
+        run(.reverse(reversed), urls: reversed.map(\.source), progress: progress, completion: completion)
+    }
+
     private let queue = DispatchQueue(label: "PhotoBrowser.file-operations", qos: .userInitiated)
     private let lock = NSLock()
     private let pendingWrites = DispatchGroup()
@@ -371,7 +456,7 @@ final class FileOperations {
     }
 
     /// 单次改名和新建目录与移动、删除共用串行队列，避免主线程等待 SMB。
-    func performEdit(_ operation: @escaping () throws -> URL, completion: @escaping (Result<URL, Error>) -> Void) {
+    func performEdit<T>(_ operation: @escaping () throws -> T, completion: @escaping (Result<T, Error>) -> Void) {
         pendingWrites.enter()
         queue.async {
             let result = Result { try operation() }
@@ -383,7 +468,8 @@ final class FileOperations {
     }
 
     /// 一批文件操作。`progress` 与 `completion` 都在主线程回调。
-    func run(_ job: Job, urls: [URL], expectedItems: [MediaItem] = [], progress: @escaping (String) -> Void,
+    func run(_ job: Job, urls: [URL], expectedItems: [MediaItem] = [], expectedDestination: MediaItem? = nil,
+             progress: @escaping (String) -> Void,
              completion: @escaping (Outcome) -> Void) {
         guard !urls.isEmpty else { completion(Outcome()); return }
         lock.lock()
@@ -397,6 +483,7 @@ final class FileOperations {
         queue.async {
             var outcome = Outcome(requested: urls.count)
             let shouldCancel = { self.isCancelled }
+            let targetFolder = TransferTarget(expected: expectedDestination)
             // 同一批同时包含父文件夹与其子项时，先拒绝整批，不能移完父目录再操作旧路径。
             let originals = Dictionary(expectedItems.map { ($0.url.standardizedFileURL.path, $0) },
                                        uniquingKeysWith: { first, _ in first })
@@ -409,11 +496,12 @@ final class FileOperations {
             }
             // 状态栏不需要每个字节都刷一次：同一批里最多每 0.1 秒报一条。
             var lastReport = CFAbsoluteTimeGetCurrent() - 1
-            func report(_ text: String, force: Bool = false) {
+            func report(_ text: @autoclosure () -> String, force: Bool = false) {
                 let now = CFAbsoluteTimeGetCurrent()
                 guard force || now - lastReport > 0.1 else { return }
                 lastReport = now
-                DispatchQueue.main.async { progress(text) }
+                let message = text()
+                DispatchQueue.main.async { progress(message) }
             }
             for (offset, url) in urls.enumerated() {
                 if self.isCancelled { outcome.cancelled = true; break }
@@ -425,17 +513,33 @@ final class FileOperations {
                     switch job {
                     case .transfer(let destination, let move):
                         let verb = move ? L("移动") : L("拷贝")
-                        report(L("正在%@ %@：%@", verb, step, name), force: true)
-                        _ = try Self.transfer(url, to: destination, move: move, expected: expected, cancelled: shouldCancel,
-                                              onSourceRemoval: { removedPart = true }) { child, done, total in
+                        report(L("正在%@ %@：%@", verb, step, name))
+                        _ = try Self.transfer(url, to: destination, move: move, expected: expected,
+                                              targetFolder: targetFolder, cancelled: shouldCancel,
+                                              onSourceRemoval: { removedPart = true },
+                                              onCommit: { outcome.reversals.append($0) }) { child, done, total in
+                            if move, done == total, total > 0 {
+                                report(L("正在校验副本 %@：%@", step, child), force: total >= 64 * 1024 * 1024)
+                                return
+                            }
                             let percent = total > 0 ? " (\(Int(Double(done) / Double(total) * 100))%)" : ""
                             report(L("正在%@ %@：%@%@", verb, step, child, percent))
                         }
                     case .trash:
-                        report(L("正在移到废纸篓 %@：%@", step, name), force: true)
-                        try Self.trash(url, expected: expected, cancelled: shouldCancel)
+                        report(L("正在移到废纸篓 %@：%@", step, name))
+                        let inverse = try Self.trash(url, expected: expected, trashDirectory: self.testTrash,
+                                                     cancelled: shouldCancel)
+                        outcome.reversals.append(inverse)
+                    case .reverse(let changes):
+                        guard changes.indices.contains(offset), changes[offset].source == url else {
+                            throw Self.failure(L("无法安全撤销此操作"))
+                        }
+                        report("\(step)  \(name)")
+                        let inverse = try self.reverseItem(changes[offset], cancelled: shouldCancel,
+                                                           onSourceRemoval: { removedPart = true })
+                        outcome.reversals.append(inverse)
                     case .delete:
-                        report(L("正在删除 %@：%@", step, name), force: true)
+                        report(L("正在删除 %@：%@", step, name))
                         try Self.remove(url, expected: expected, cancelled: shouldCancel, onRemoval: { removedPart = true }) { child in
                             report(L("正在删除 %@：%@", step, child))
                         }
@@ -458,6 +562,14 @@ final class FileOperations {
                 if move { affected.formUnion(urls.map { $0.deletingLastPathComponent() }) }
             case .trash, .delete:
                 affected.formUnion(urls.map { $0.deletingLastPathComponent() })
+            case .reverse(let changes):
+                for change in changes {
+                    affected.insert(change.source.deletingLastPathComponent())
+                    if let target = change.destination { affected.insert(target.deletingLastPathComponent()) }
+                }
+            }
+            if !outcome.done.isEmpty || outcome.partialChanges || !outcome.reversals.isEmpty {
+                outcome.affectedDirectories = Set(affected.map(\.standardizedFileURL))
             }
             for folder in affected { DirectoryIndexCache.shared.invalidateDirectory(folder) }
             self.complete(outcome, completion)
@@ -501,7 +613,7 @@ final class FileOperations {
     }
 
     /// lstat 不跟随符号链接，也不会复用 URL 曾经缓存的文件属性。
-    private struct Stamp {
+    fileprivate struct Stamp {
         let info: stat
 
         init(_ url: URL, in parent: Directory? = nil) throws {
@@ -527,6 +639,15 @@ final class FileOperations {
 
         func sameObject(as other: Stamp) -> Bool {
             info.st_dev == other.info.st_dev && info.st_ino == other.info.st_ino && type == other.type
+        }
+
+        func matchesHistory(_ other: Stamp, parent: Bool = false) -> Bool {
+            guard sameObject(as: other), info.st_ino != 0,
+                  info.st_birthtimespec.tv_sec == other.info.st_birthtimespec.tv_sec,
+                  info.st_birthtimespec.tv_nsec == other.info.st_birthtimespec.tv_nsec else { return false }
+            return parent || (info.st_size == other.info.st_size &&
+                info.st_mtimespec.tv_sec == other.info.st_mtimespec.tv_sec &&
+                info.st_mtimespec.tv_nsec == other.info.st_mtimespec.tv_nsec)
         }
 
         /// 确认弹窗和剪贴板传递的是用户看到的版本，不能只比较路径。
@@ -556,7 +677,7 @@ final class FileOperations {
     }
 
     /// 持有真实目录，不沿着操作途中被替换的路径继续写入或删除。
-    private final class Directory {
+    fileprivate final class Directory {
         let url: URL
         let handle: FileHandle
         let stamp: Stamp
@@ -593,7 +714,8 @@ final class FileOperations {
         }
     }
 
-    static func rename(_ item: MediaItem, to target: URL) throws {
+    @discardableResult
+    static func rename(_ item: MediaItem, to target: URL) throws -> Reversal {
         let source = item.url
         guard source.deletingLastPathComponent().standardizedFileURL.path ==
               target.deletingLastPathComponent().standardizedFileURL.path else { throw failure(L("只能在原文件夹内改名")) }
@@ -602,13 +724,19 @@ final class FileOperations {
         try stamp.checkSelection(item, at: source)
         try validateRemoval(source, stamp: stamp, parent: parent)
         try renameExclusive(source, in: parent, original: stamp, to: target, in: parent)
+        return Reversal(source: target, sourceParent: parent.stamp, version: stamp,
+                        target: (source, parent.stamp), fromTrash: false, descendants: nil)
     }
 
-    static func createFolder(named name: String, in directory: URL) throws -> URL {
+    static func createFolder(named name: String, in directory: URL) throws -> Reversal {
         let parent = try Directory(directory)
-        let target = uniqueURL(for: name, in: directory)
+        let target = try uniqueURL(for: name, in: parent, isDirectory: true)
+        try parent.checkLocation()
         guard mkdirat(parent.fd, target.lastPathComponent, 0o777) == 0 else { throw posixError(errno, at: target) }
-        return target
+        let created = try Stamp(target, in: parent)
+        guard created.isDirectory else { throw failure(L("文件夹已变化，无法撤销或重做")) }
+        return Reversal(source: target, sourceParent: parent.stamp, version: created,
+                        target: nil, fromTrash: false, descendants: [:])
     }
 
     /// 清单记录每一项的身份。删除源文件时绝不重新枚举目录，防止一并删掉后来写入的照片。
@@ -645,28 +773,72 @@ final class FileOperations {
         guard stamp.info.st_dev == parent.stamp.info.st_dev else { throw failure(L("不能移走或删除挂载卷")) }
     }
 
+    /// 一批只打开一次目标目录。首次用拖放时的版本核对，后续只核对位置，
+    /// 因为本批第一张照片写入后目录修改时间已经变化。
+    final class TransferTarget {
+        private let expected: MediaItem?
+        private var resolved: Result<Directory, Error>?
+
+        init(expected: MediaItem? = nil) { self.expected = expected }
+
+        fileprivate func open(_ url: URL) throws -> Directory {
+            if let resolved {
+                let directory = try resolved.get()
+                guard directory.url == url else { throw FileOperations.failure(L("无效的文件路径")) }
+                try directory.checkLocation()
+                return directory
+            }
+            let result = Result {
+                let directory = try Directory(url)
+                try directory.stamp.checkSelection(expected, at: url)
+                return directory
+            }
+            resolved = result
+            return try result.get()
+        }
+    }
+
     @discardableResult
     static func transfer(_ url: URL, to directory: URL, move: Bool, expected: MediaItem? = nil,
+                         targetFolder: TransferTarget = TransferTarget(),
                          cancelled: () -> Bool = { false }, onSourceRemoval: () -> Void = {},
+                         onCommit: (Reversal) -> Void = { _ in },
                          progress: (String, Int64, Int64) -> Void) throws -> URL {
         try checkpoint(cancelled)
         guard url.isFileURL, directory.isFileURL else { throw failure(L("无效的文件路径")) }
-        let source = try Stamp(url)
+        let parent = try Directory(url.deletingLastPathComponent(), searchOnly: true)
+        let source = try Stamp(url, in: parent)
         try source.checkSelection(expected, at: url)
         try validateDestination(directory, for: url, stamp: source)
-        let destination = try Directory(directory)
-        let target = uniqueURL(for: url.lastPathComponent, in: directory)
+        let destination = try targetFolder.open(directory)
+        let target = try uniqueURL(for: url.lastPathComponent, in: destination,
+                                   isDirectory: source.isDirectory, cancelled: cancelled)
         if move, source.info.st_dev == destination.stamp.info.st_dev {
-            let parent = try Directory(url.deletingLastPathComponent())
             try validateRemoval(url, stamp: source, parent: parent)
             guard !parent.stamp.sameObject(as: destination.stamp) else { throw failure(L("项目已在该文件夹中")) }
             try checkpoint(cancelled)
+            try destination.checkLocation()
+            try parent.checkLocation()
             try renameExclusive(url, in: parent, original: source, to: target, in: destination)
+            onCommit(Reversal(source: target, sourceParent: destination.stamp, version: source,
+                              target: (url, parent.stamp), fromTrash: false, descendants: nil))
         } else {
-            try copyTree(url, to: target, original: source, destination: destination, removeSource: move,
-                         cancelled: cancelled, onSourceRemoval: onSourceRemoval, progress: progress)
+            let copies = try copyTree(url, to: target, original: source, destination: destination, removeSource: move,
+                                      cancelled: cancelled, onSourceRemoval: onSourceRemoval, progress: progress)
+            onCommit(copyReversal(copies, target: target, in: destination, restore: move ? (url, parent.stamp) : nil))
         }
         return target
+    }
+
+    private static func copyReversal(_ copies: [CopiedItem], target: URL, in directory: Directory,
+                                     restore: (URL, Stamp)?) -> Reversal {
+        var descendants: [String: Stamp] = [:]
+        let prefix = target.path.count + 1
+        for entry in copies.dropFirst() {
+            descendants[String(entry.destination.path.dropFirst(prefix))] = entry.copy
+        }
+        return Reversal(source: target, sourceParent: directory.stamp, version: copies[0].copy,
+                        target: restore, fromTrash: false, descendants: descendants)
     }
 
     /// 跨卷移动先完整复制并核对整批，再逐项核对并删除。取消或失败后已经移动的内容留在目标。
@@ -676,14 +848,14 @@ final class FileOperations {
         let root = try Stamp(source)
         let directory = target.deletingLastPathComponent()
         try validateDestination(directory, for: source, stamp: root)
-        try copyTree(source, to: target, original: root, destination: Directory(directory),
-                     removeSource: removeSource, cancelled: cancelled, onSourceRemoval: onSourceRemoval,
-                     progress: progress)
+        _ = try copyTree(source, to: target, original: root, destination: Directory(directory),
+                         removeSource: removeSource, cancelled: cancelled, onSourceRemoval: onSourceRemoval,
+                         progress: progress)
     }
 
     private static func copyTree(_ source: URL, to target: URL, original root: Stamp, destination: Directory,
                                  removeSource: Bool, cancelled: () -> Bool, onSourceRemoval: () -> Void,
-                                 progress: (String, Int64, Int64) -> Void) throws {
+                                 progress: (String, Int64, Int64) -> Void) throws -> [CopiedItem] {
         if removeSource {
             try validateRemoval(source, stamp: root, parent: Directory(source.deletingLastPathComponent()))
         }
@@ -694,7 +866,7 @@ final class FileOperations {
                           moving: removeSource, cancelled: cancelled, progress: progress)
             try checkpoint(cancelled)
             try destination.checkLocation()
-            guard removeSource else { return }
+            guard removeSource else { return copies }
             try destination.synchronize()
             for item in copies {
                 try checkpoint(cancelled)
@@ -717,6 +889,7 @@ final class FileOperations {
                                 beforeUnlink: { removingSources = true })
                 onSourceRemoval()
             }
+            return copies
         } catch {
             if !removingSources {
                 // 回滚不再次遍历目录；替换了的文件和新增内容一律保留。
@@ -742,6 +915,7 @@ final class FileOperations {
             try checkpoint(cancelled)
             guard mkdirat(destination.fd, target.lastPathComponent, original.info.st_mode & 0o777 | 0o700) == 0 else { throw posixError(errno, at: target) }
             let created = try Directory(target, in: destination)
+            let rootIndex = copies.count
             copies.append(CopiedItem(source: source, original: original, destination: target, copy: created.stamp))
             for child in children {
                 try checkpoint(cancelled)
@@ -759,6 +933,8 @@ final class FileOperations {
                 throw posixError(errno, at: target)
             }
             restoreTimestamp(original, on: created.fd)
+            copies[rootIndex] = CopiedItem(source: source, original: original, destination: target,
+                                           copy: try Stamp(created.handle, at: target))
             if moving { try created.synchronize() }
         } else if original.type == mode_t(S_IFLNK) {
             let path = try manager.destinationOfSymbolicLink(atPath: source.path)
@@ -767,7 +943,8 @@ final class FileOperations {
         } else {
             guard original.type == mode_t(S_IFREG) else { throw failure(L("无法拷贝特殊文件")) }
             progress(source.lastPathComponent, 0, original.info.st_size)
-            let copy = try copyFile(source, to: target, in: destination, original: original, cancelled: cancelled) { done in
+            let copy = try copyFile(source, to: target, in: destination, original: original,
+                                    verifyContents: moving, cancelled: cancelled) { done in
                 progress(source.lastPathComponent, done, original.info.st_size)
             }
             copies.append(CopiedItem(source: source, original: original, destination: target, copy: copy))
@@ -782,11 +959,39 @@ final class FileOperations {
         _ = times.withUnsafeBufferPointer { futimens(fd, $0.baseAddress) }
     }
 
+    private static let transferChunkSize = 4 * 1024 * 1024
+
+    /// 比对已同步并关闭的临时副本。固定目标目录并重新核对打开的对象，
+    /// 不通过路径追随符号链接，也不把整段视频读入内存。
+    private static func verifyStage(_ stage: URL, in destination: Directory, completed: Stamp,
+                                    digest: SHA256.Digest, cancelled: () -> Bool) throws {
+        let descriptor = Darwin.openat(destination.fd, stage.lastPathComponent,
+                                       O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { throw posixError(errno, at: stage) }
+        let reader = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? reader.close() }
+        guard completed.sameObject(as: try Stamp(reader, at: stage)) else {
+            throw failure(L("目标文件校验失败"))
+        }
+        var hash = SHA256()
+        var remaining = completed.info.st_size
+        while remaining > 0 {
+            try checkpoint(cancelled)
+            guard let data = try reader.read(upToCount: min(Int(remaining), transferChunkSize)), !data.isEmpty
+            else { throw failure(L("目标文件校验失败")) }
+            hash.update(data: data)
+            remaining -= Int64(data.count)
+        }
+        try checkpoint(cancelled)
+        guard hash.finalize() == digest else { throw failure(L("目标文件校验失败")) }
+    }
+
     /// 在同一目录隐藏写入。目标名称只在完整写入、同步、关闭并核实源版本后才对外可见。
     private static func copyFile(_ source: URL, to target: URL, in destination: Directory, original: Stamp,
-                                 cancelled: () -> Bool, progress: (Int64) -> Void) throws -> Stamp {
+                                 verifyContents: Bool, cancelled: () -> Bool, progress: (Int64) -> Void) throws -> Stamp {
         try checkpoint(cancelled)
-        let sourceFD = Darwin.open(source.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        // 初次核对之后源路径仍可能被替换成命名管道，不能卡住写入队列和退出流程。
+        let sourceFD = Darwin.open(source.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard sourceFD >= 0 else { throw posixError(errno, at: source) }
         let input = FileHandle(fileDescriptor: sourceFD, closeOnDealloc: true)
         defer { try? input.close() }
@@ -799,10 +1004,12 @@ final class FileOperations {
         let created = try Stamp(output, at: stage)
         do {
             var written: Int64 = 0
+            var hash = verifyContents ? SHA256() : nil
             while true {
                 try checkpoint(cancelled)
-                guard let chunk = try input.read(upToCount: 4 * 1024 * 1024), !chunk.isEmpty else { break }
+                guard let chunk = try input.read(upToCount: transferChunkSize), !chunk.isEmpty else { break }
                 try checkpoint(cancelled)
+                hash?.update(data: chunk)
                 try output.write(contentsOf: chunk)
                 written += Int64(chunk.count)
                 progress(written)
@@ -824,6 +1031,10 @@ final class FileOperations {
             try output.close()
             try checkpoint(cancelled)
             guard completed.info.st_size == written else { throw failure(L("目标文件校验失败")) }
+            if let hash {
+                try verifyStage(stage, in: destination, completed: completed,
+                                digest: hash.finalize(), cancelled: cancelled)
+            }
             try original.check(source)
             try renameExclusive(stage, in: destination, original: completed, to: target, in: destination)
             let final = try Stamp(target, in: destination)
@@ -881,19 +1092,115 @@ final class FileOperations {
         guard result == 0 else { throw posixError(errno, at: url) }
     }
 
+    /// 放回与撤销移动必须使用当时的精确名称。原目录被替换或原名被占用时不猜测、不覆盖。
+    private func reverseItem(_ change: Reversal, cancelled: () -> Bool,
+                             onSourceRemoval: () -> Void) throws -> Reversal {
+        let url = change.source
+        let parent = try Directory(url.deletingLastPathComponent(), searchOnly: true)
+        guard change.sourceParent.matchesHistory(parent.stamp, parent: true) else {
+            throw Self.failure(L("文件夹已变化，无法撤销或重做"))
+        }
+        let current = try Stamp(url, in: parent)
+        // Moving files in and undoing that move updates the directory's mtime.
+        // An originally empty directory must still have its original identity
+        // and pass the complete (including hidden files) emptiness check below.
+        let checkEmpty = current.isDirectory && change.descendants?.isEmpty == true
+        guard change.version.matchesHistory(current, parent: checkEmpty) else {
+            throw Self.failure(L("文件已变化，无法撤销或重做"))
+        }
+        try Self.validateRemoval(url, stamp: current, parent: parent)
+        if current.isDirectory, change.descendants != nil {
+            try Self.checkCopiedTree(change, cancelled: cancelled)
+        }
+        try parent.checkLocation()
+        try Self.checkpoint(cancelled)
+        guard let target = change.target else {
+            // 撤销拷贝只把未改动的副本放进废纸篓。没有废纸篓时不允许改成永久删除。
+            return try Self.sendToTrash(url, in: parent, version: current, trashDirectory: testTrash,
+                                        descendants: change.descendants, reversing: true, cancelled: cancelled)
+        }
+        let folder = target.url.deletingLastPathComponent()
+        let destination = try Directory(folder)
+        guard target.parent.matchesHistory(destination.stamp, parent: true) else {
+            throw Self.failure(L("文件夹已变化，无法撤销或重做"))
+        }
+        try Self.validateDestination(folder, for: url, stamp: current)
+        try destination.checkLocation()
+        var occupied = stat()
+        if fstatat(destination.fd, target.url.lastPathComponent, &occupied, AT_SYMLINK_NOFOLLOW) == 0 {
+            throw Self.failure(L("原位置已被占用，未覆盖任何文件"))
+        }
+        guard errno == ENOENT else { throw Self.posixError(errno, at: target.url) }
+        try Self.checkpoint(cancelled)
+        if current.info.st_dev == destination.stamp.info.st_dev {
+            try Self.renameExclusive(url, in: parent, original: current, to: target.url, in: destination)
+            return Reversal(source: target.url, sourceParent: destination.stamp, version: current,
+                            target: change.fromTrash ? nil : (url, parent.stamp), fromTrash: false,
+                            descendants: change.descendants)
+        }
+        guard !change.fromTrash else { throw Self.failure(L("无法安全撤销此操作")) }
+        let copies = try Self.copyTree(url, to: target.url, original: current, destination: destination,
+                                       removeSource: true, cancelled: cancelled, onSourceRemoval: onSourceRemoval,
+                                       progress: { _, _, _ in })
+        return Self.copyReversal(copies, target: target.url, in: destination, restore: (url, parent.stamp))
+    }
+
+    /// 仅检查根目录时间无法发现子文件被编辑。遇到新增、缺失或换过的内容整项保留。
+    private static func checkCopiedTree(_ change: Reversal, cancelled: () -> Bool) throws {
+        guard let descendants = change.descendants else { return }
+        // 枚举返回的 URL 可能已把 /var 等前缀解析为真实路径。用每层名称拼出相对路径，
+        // 不能按原始绝对路径的字符数去截新 URL。
+        var folders = [(change.source, "")]
+        var seen = 0
+        while let (folder, prefix) = folders.popLast() {
+            try checkpoint(cancelled)
+            for child in try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) {
+                try checkpoint(cancelled)
+                let key = prefix + child.lastPathComponent
+                guard let expected = descendants[key],
+                      expected.matchesHistory(try Stamp(child)) else {
+                    throw failure(L("文件夹已变化，无法撤销或重做"))
+                }
+                if expected.isDirectory { folders.append((child, key + "/")) }
+                seen += 1
+            }
+        }
+        guard seen == descendants.count else { throw failure(L("文件夹已变化，无法撤销或重做")) }
+    }
+
     /// 从源文件所在目录识别卷，绝不跟随符号链接把其它卷当作源卷。
-    static func trash(_ url: URL, expected: MediaItem? = nil, cancelled: () -> Bool = { false }) throws {
+    @discardableResult
+    static func trash(_ url: URL, expected: MediaItem? = nil, trashDirectory: URL? = nil,
+                      cancelled: () -> Bool = { false }) throws -> Reversal {
         let parent = try Directory(url.deletingLastPathComponent())
         let stamp = try Stamp(url, in: parent)
         try stamp.checkSelection(expected, at: url)
         try validateRemoval(url, stamp: stamp, parent: parent)
-        guard let destination = openTrash(for: url) else { throw failure(L("这个卷上没有可用的废纸篓")) }
-        let folder = destination.url
+        return try sendToTrash(url, in: parent, version: stamp, trashDirectory: trashDirectory,
+                               descendants: nil, reversing: false, cancelled: cancelled)
+    }
+
+    private static func sendToTrash(_ url: URL, in parent: Directory, version stamp: Stamp,
+                                    trashDirectory: URL?, descendants: [String: Stamp]?,
+                                    reversing: Bool, cancelled: () -> Bool) throws -> Reversal {
+        let destination: Directory
+        if let trashDirectory {
+            destination = try Directory(trashDirectory, searchOnly: true)
+        } else if let trash = openTrash(for: url) {
+            destination = trash
+        } else {
+            throw failure(reversing ? L("没有可用的废纸篓，未移除副本") : L("这个卷上没有可用的废纸篓"))
+        }
         guard destination.stamp.info.st_dev == stamp.info.st_dev,
               !parent.stamp.sameObject(as: destination.stamp) else { throw failure(L("废纸篓位置不可用")) }
-        let target = uniqueURL(for: url.lastPathComponent, in: folder)
+        let target = try uniqueURL(for: url.lastPathComponent, in: destination,
+                                   isDirectory: stamp.isDirectory, cancelled: cancelled)
         try checkpoint(cancelled)
+        try parent.checkLocation()
+        try destination.checkLocation()
         try renameExclusive(url, in: parent, original: stamp, to: target, in: destination)
+        return Reversal(source: target, sourceParent: destination.stamp, version: stamp,
+                        target: (url, parent.stamp), fromTrash: true, descendants: descendants)
     }
 
     static func trashDirectory(for url: URL) -> URL? { openTrash(for: url)?.url }
@@ -924,20 +1231,30 @@ final class FileOperations {
         return owned
     }
 
-    /// 同名不覆盖：追加「 2」「 3」，和访达一致。
-    static func uniqueURL(for name: String, in directory: URL) -> URL {
+    /// 同名追加序号。在已核对的目录内逐个查询，只有 ENOENT 表示名字空闲。
+    /// 最终提交仍用排他改名或 mkdirat，避免查询后被其他程序抢占。
+    private static func uniqueURL(for name: String, in directory: Directory, isDirectory: Bool,
+                                  cancelled: () -> Bool = { false }) throws -> URL {
+        guard !["", ".", ".."].contains(name), !name.contains("/"), !name.contains("\0") else {
+            throw failure(L("无效的文件路径"))
+        }
         let base = (name as NSString).deletingPathExtension
         let ext = (name as NSString).pathExtension
-        var candidate = directory.appendingPathComponent(name, isDirectory: false)
+        var candidate = name
         var counter = 2
         var occupied = stat()
-        // fileExists 会跟随符号链接，悬空链接同样占有这个名字。
-        while lstat(candidate.path, &occupied) == 0 {
-            let next = ext.isEmpty ? "\(base) \(counter)" : "\(base) \(counter).\(ext)"
-            candidate = directory.appendingPathComponent(next, isDirectory: false)
+        while true {
+            try checkpoint(cancelled)
+            if fstatat(directory.fd, candidate, &occupied, AT_SYMLINK_NOFOLLOW) != 0 {
+                let code = errno
+                if code == EINTR { continue }
+                let url = directory.url.appendingPathComponent(candidate, isDirectory: isDirectory)
+                guard code == ENOENT else { throw posixError(code, at: url) }
+                return url
+            }
+            candidate = ext.isEmpty ? "\(base) \(counter)" : "\(base) \(counter).\(ext)"
             counter += 1
         }
-        return candidate
     }
 }
 
@@ -979,22 +1296,86 @@ enum MediaDrag {
         let operation: NSDragOperation
     }
 
-    /// 指针提示与实际执行必须走同一条判断。源同时允许拷贝和移动时，优先保留原件。
-    static func plan(_ info: NSDraggingInfo, in directory: URL?, over item: MediaItem?) -> Drop? {
-        guard !FileOperations.shared.isRunning, let directory else { return nil }
-        let destination = item.flatMap { $0.isDirectory ? $0.url : nil } ?? directory
-        return plan(urls: read(info.draggingPasteboard), to: destination, mask: info.draggingSourceOperationMask)
+    /// 同时允许拷贝和移动时优先保留原件。
+    static func operation(for mask: NSDragOperation) -> NSDragOperation {
+        if mask.contains(.copy) { return .copy }
+        return mask.contains(.move) ? .move : []
     }
 
     static func plan(urls: [URL], to destination: URL, mask: NSDragOperation) -> Drop? {
-        guard mask.contains(.copy) || mask.contains(.move) else { return nil }
+        let operation = operation(for: mask)
+        guard destination.isFileURL, !operation.isEmpty else { return nil }
         let path = destination.standardizedFileURL.path
         // 拖动时只看路径，真实目录和符号链接交给后台文件队列检查。
         guard !urls.isEmpty, urls.allSatisfy({ url in
             let source = url.standardizedFileURL
-            return source.isFileURL && source.deletingLastPathComponent().path != path
+            return source.isFileURL && source.path != "/" && source.deletingLastPathComponent().path != path
                 && source.path != path && !path.hasPrefix(source.path + "/")
         }) else { return nil }
-        return Drop(urls: urls, destination: destination, operation: mask.contains(.copy) ? .copy : .move)
+        return Drop(urls: urls, destination: destination, operation: operation)
+    }
+}
+
+/// 内部拖动将起拖时的文件版本留在进程内，不写入系统剪贴板。
+@MainActor protocol MediaDragOrigin: AnyObject {
+    var draggedMedia: [MediaItem] { get }
+}
+
+/// 每个接收视图只保留最后一次给出有效指针提示的方案。文件夹发生重排、
+/// 换窗口、粘贴板易主或修饰键改变操作后，松手不能改写为另一个目的地或动作。
+@MainActor
+final class MediaDropReceiver {
+    private struct Input: Equatable {
+        let sequence: Int
+        let name: NSPasteboard.Name
+        let generation: Int
+
+        @MainActor init(_ info: NSDraggingInfo) {
+            sequence = info.draggingSequenceNumber
+            name = info.draggingPasteboard.name
+            generation = info.draggingPasteboard.changeCount
+        }
+    }
+
+    private struct Proposal {
+        let input: Input
+        let directory: URL
+        let folder: MediaItem?
+        let drop: MediaDrag.Drop
+    }
+    private var proposal: Proposal?
+
+    func reset() { proposal = nil }
+
+    func validate(_ info: NSDraggingInfo, browser: BrowserController?, over item: MediaItem?) -> NSDragOperation {
+        guard let browser, browser.canAcceptFileDrop, info.draggingDestinationWindow === browser.window,
+              let directory = browser.session.directory else { reset(); return [] }
+        let folder = item?.isDirectory == true ? item : nil
+        let mask = info.draggingSourceOperationMask
+        let input = Input(info)
+        if let proposal, proposal.input == input, proposal.directory == directory,
+           proposal.folder == folder, proposal.drop.operation == MediaDrag.operation(for: mask) {
+            return proposal.drop.operation
+        }
+        let urls = proposal?.input == input ? proposal?.drop.urls ?? [] : MediaDrag.read(info.draggingPasteboard)
+        guard let drop = MediaDrag.plan(urls: urls, to: folder?.url ?? directory, mask: mask),
+              Input(info) == input else { reset(); return [] }
+        proposal = Proposal(input: input, directory: directory, folder: folder, drop: drop)
+        return drop.operation
+    }
+
+    func accept(_ info: NSDraggingInfo, browser: BrowserController?, over item: MediaItem?) -> Bool {
+        defer { reset() }
+        guard let proposal, let browser, browser.canAcceptFileDrop, info.draggingDestinationWindow === browser.window,
+              proposal.input == Input(info), proposal.directory == browser.session.directory,
+              proposal.folder == (item?.isDirectory == true ? item : nil),
+              proposal.drop.operation == MediaDrag.operation(for: info.draggingSourceOperationMask) else { return false }
+        let drop = proposal.drop
+        let originals = (info.draggingSource as? MediaDragOrigin)?.draggedMedia
+        if let originals {
+            guard originals.count == drop.urls.count, Set(originals.map(\.url)) == Set(drop.urls) else { return false }
+        }
+        return browser.transferFiles(drop.urls, to: drop.destination, move: drop.operation == .move,
+                                     originals: originals, target: proposal.folder)
     }
 }
