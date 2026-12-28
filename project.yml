@@ -67,8 +67,8 @@ targets:
             LSHandlerRank: Alternate
             LSItemContentTypes: [com.apple.quicktime-movie, public.mpeg-4, com.apple.m4v-video]
         CFBundlePackageType: APPL
-        CFBundleShortVersionString: "1.3.1"
-        CFBundleVersion: "243"
+        CFBundleShortVersionString: "1.3.2"
+        CFBundleVersion: "245"
         CFBundleDevelopmentRegion: en
         LSMinimumSystemVersion: "15.0"
         NSHighResolutionCapable: true

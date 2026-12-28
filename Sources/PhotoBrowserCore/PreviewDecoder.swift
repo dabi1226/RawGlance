@@ -2,12 +2,40 @@ import Foundation
 import CoreGraphics
 import ImageIO
 import Darwin
+import UniformTypeIdentifiers
 
 /// A file-backed ImageIO source for network photos. URL-based decoding can
 /// memory-map the whole RAW and keep faulting in pages long after dismissal.
 /// Serve only the ranges ImageIO requests, checking demand between reads.
 final class PreviewFile {
+    /// The decode worker receives a descriptor, never the original path.
+    /// Preserve just the format information needed by the two special cases.
+    enum Format: String {
+        case auto, tiff, arw
+
+        init(url: URL) {
+            switch url.pathExtension.lowercased() {
+            case "arw": self = .arw
+            case "tif", "tiff": self = .tiff
+            default: self = .auto
+            }
+        }
+
+        func sourceOptions(header: Data) -> CFDictionary {
+            var options: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            // Without a filename ImageIO can open Sony RAW as a generic TIFF
+            // with no usable primary image. Never force a renamed JPEG down this path.
+            if self == .arw,
+               header.starts(with: [0x49, 0x49, 0x2a, 0]) || header.starts(with: [0x4d, 0x4d, 0, 0x2a]),
+               let type = UTType(filenameExtension: "arw", conformingTo: .rawImage) {
+                options[kCGImageSourceTypeIdentifierHint] = type.identifier as CFString
+            }
+            return options as CFDictionary
+        }
+    }
+
     let fd: Int32
+    let format: Format
     let length: Int
     let needed: () -> Bool
     private let lock = NSLock()
@@ -22,10 +50,10 @@ final class PreviewFile {
         guard needed() else { throw CancellationError() }
         guard url.isFileURL else { throw CocoaError(.fileReadInvalidFileName) }
         let descriptor = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
-        try self.init(taking: descriptor, byteLimit: byteLimit, needed: needed)
+        try self.init(taking: descriptor, format: Format(url: url), byteLimit: byteLimit, needed: needed)
     }
 
-    init(taking descriptor: Int32, byteLimit: Int, needed: @escaping () -> Bool) throws {
+    init(taking descriptor: Int32, format: Format = .auto, byteLimit: Int, needed: @escaping () -> Bool) throws {
         guard descriptor >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
         var info = stat()
         guard needed() else { close(descriptor); throw CancellationError() }
@@ -43,6 +71,7 @@ final class PreviewFile {
             throw MediaLimits.Limit.photo
         }
         fd = descriptor
+        self.format = format
         self.byteLimit = byteLimit
         length = Int(info.st_size)
         self.needed = needed
@@ -230,31 +259,40 @@ public enum PreviewDecoder {
         let file = try PreviewFile(url: url, byteLimit: limit, needed: shouldContinue)
         if network { _ = fcntl(file.fd, F_RDAHEAD, 0) }
         let ext = url.pathExtension.lowercased()
-        let tiff = ext == "tiff" || ext == "tif"
         var isolate = alreadyInspected || file.length > ThumbnailDecoder.maximumBufferedSourceBytes ||
-            ThumbnailDecoder.rawExtensions.contains(ext) || tiff
+            ThumbnailDecoder.rawExtensions.contains(ext) || file.format == .tiff
         if !isolate, ImageDecodeWorker.isAvailable, file.length > ThumbnailDecoder.networkReadBudget,
            ["jpg", "jpeg", "jfif", "png"].contains(ext) {
             isolate = try file.inspectHeader()
         }
         if isolate, ImageDecodeWorker.isAvailable {
-            return try ImageDecodeWorker.read(file: file, edge: edge, network: network, thumbnail: thumbnail, tiff: tiff)
+            return try ImageDecodeWorker.read(file: file, edge: edge, network: network, thumbnail: thumbnail)
         }
-        return try readPrimary(file: file, edge: edge, network: network, thumbnail: thumbnail, tiff: tiff)
+        return try readPrimary(file: file, edge: edge, network: network, thumbnail: thumbnail)
     }
 
     static func readPrimary(file: PreviewFile, edge: Int, network: Bool,
-                            thumbnail: Bool, tiff: Bool = false) throws -> (preview: DecodedPreview, bytesRead: Int) {
-        if tiff, file.length > ThumbnailDecoder.maximumBufferedSourceBytes,
+                            thumbnail: Bool) throws -> (preview: DecodedPreview, bytesRead: Int) {
+        if file.format == .tiff, file.length > ThumbnailDecoder.maximumBufferedSourceBytes,
            let preview = try StripTIFF.decode(file, edge: edge, network: network, thumbnail: thumbnail) {
             return (preview, file.bytesRead)
         }
-        let header = try file.readPrefix(upTo: ThumbnailDecoder.networkReadBudget)
+        let inspectARW = file.format == .arw && !thumbnail
+        let header = try file.readPrefix(upTo: inspectARW ? 256 * 1024 : ThumbnailDecoder.networkReadBudget)
         guard try ImageIntegrity.consistent(header, length: file.length, read: file.bytes) else {
             throw failure(L("图片损坏或无法解码"))
         }
+        if inspectARW, let photo = try RawPreviewExtractor.fullSizeARWPreview(head: header, file: file, edge: edge),
+           let size = photo.sourceDimensions {
+            try file.check()
+            // Normalize to the worker's sRGB RGBA layout before releasing the JPEG.
+            let pixels = try resize(image: photo.image, maxPixelSize: edge)
+            try file.check()
+            return (DecodedPreview(image: pixels.image, metadata: photo.metadata,
+                sourcePixelSize: CGSize(width: size.width, height: size.height)), file.bytesRead)
+        }
         let provider = try file.provider()
-        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        let options = file.format.sourceOptions(header: header)
         guard let source = CGImageSourceCreateWithDataProvider(provider, options) else {
             try file.check()
             throw failure(L("无法读取图片（文件可能已移动或网络已断开）"))

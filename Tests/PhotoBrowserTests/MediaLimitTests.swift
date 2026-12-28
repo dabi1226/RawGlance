@@ -265,6 +265,90 @@ extension MediaLimitTests {
         XCTAssertThrowsError(try ThumbnailDecoder.decode(url: huge, maxPixelSize: 100, knownFileSize: 1))
     }
 
+    func testSonyTypeHintSurvivesTheDescriptorBoundaryAndStaysScopedToARW() throws {
+        let little = Data([0x49, 0x49, 42, 0, 8, 0, 0, 0])
+        let big = Data([0x4d, 0x4d, 0, 42, 0, 0, 0, 8])
+        func hint(_ format: PreviewFile.Format, _ bytes: Data) -> String? {
+            (format.sourceOptions(header: bytes) as NSDictionary)[kCGImageSourceTypeIdentifierHint] as? String
+        }
+        for ext in ["ARW", "arw", "ArW"] {
+            let url = root.appendingPathComponent("test.\(ext)")
+            try little.write(to: url)
+            let source = try PreviewFile(url: url, needed: { true })
+            let argument = source.format.rawValue
+            XCTAssertEqual(argument, "arw")
+            let worker = try PreviewFile(taking: dup(source.fd), format: XCTUnwrap(.init(rawValue: argument)),
+                                         byteLimit: 1024, needed: { true })
+            let header = try worker.readPrefix(upTo: 8)
+            XCTAssertEqual(hint(worker.format, header), "com.sony.arw-raw-image")
+            XCTAssertEqual(hint(worker.format, big), "com.sony.arw-raw-image")
+            XCTAssertNil(hint(worker.format, Data([0xff, 0xd8, 0xff, 0xe1])))
+            XCTAssertNil(hint(worker.format, Data()))
+            XCTAssertThrowsError(try PreviewDecoder.decode(url: url, maxPixelSize: 512),
+                                 "A type hint must not turn a truncated header into an image")
+        }
+        for ext in ["tif", "TIFF", "DNG", "jpg", "nef"] {
+            let format = PreviewFile.Format(url: root.appendingPathComponent("test.\(ext)"))
+            XCTAssertNil(hint(format, little))
+            XCTAssertEqual(format == .tiff, ["tif", "TIFF"].contains(ext))
+        }
+    }
+
+    func testRenamedJPEGWithARWExtensionStillDecodesAsJPEG() throws {
+        let url = try writeJPEG(root.appendingPathComponent("renamed.ARW"), width: 600, height: 400)
+        let photo = try PreviewDecoder.decodeNetwork(url: url, maxPixelSize: 300, shouldContinue: { true })
+        XCTAssertEqual(photo.image.width, 300)
+        XCTAssertEqual(photo.image.height, 200)
+        XCTAssertEqual(photo.sourcePixelSize, CGSize(width: 600, height: 400))
+    }
+
+    func testFullSizeARWUsesRenderedDimensionsAndValidatesTheRawExtent() throws {
+        let jpeg = try Data(contentsOf: writeJPEG(root.appendingPathComponent("frame.jpg"),
+                                                width: 1200, height: 800))
+        let url = root.appendingPathComponent("camera.ARW")
+        let offset = 300 * 1024
+        let sensor = offset + jpeg.count
+        var data = Data(repeating: 0, count: sensor + 1024 * 1024)
+        func put<T: FixedWidthInteger>(_ n: T, _ p: Int) {
+            withUnsafeBytes(of: n.littleEndian) { data.replaceSubrange(p..<(p + $0.count), with: $0) }
+        }
+        func directory(_ p: Int, _ fields: [(UInt16, UInt32)], next: UInt32 = 0) {
+            put(UInt16(fields.count), p)
+            for (i, field) in fields.enumerated() {
+                let pos = p + 2 + i * 12
+                put(field.0, pos); put(UInt16(4), pos + 2)
+                put(UInt32(1), pos + 4); put(field.1, pos + 8)
+            }
+            put(next, p + 2 + fields.count * 12)
+        }
+        put(UInt32(0x002a4949), 0); put(UInt32(8), 4)
+        directory(8, [(274, 6), (330, 128), (34665, 320)], next: 512)
+        directory(128, [(254, 0), (256, 1280), (257, 896), (262, 32803),
+                        (273, UInt32(sensor)), (279, 1024 * 1024)])
+        directory(320, [(40962, 1200), (40963, 800)])
+        directory(512, [(254, 1), (256, 1200), (257, 800), (259, 7), (262, 6), (277, 3),
+                        (513, UInt32(offset)), (514, UInt32(jpeg.count))])
+        data.replaceSubrange(offset..<sensor, with: jpeg)
+        try data.write(to: url)
+        let decoded = try PreviewDecoder.readPrimary(url: url, edge: 960, network: true,
+                                                     thumbnail: false, shouldContinue: { true })
+        XCTAssertEqual(decoded.preview.sourcePixelSize, CGSize(width: 800, height: 1200))
+        XCTAssertEqual(decoded.preview.image.width, 640)
+        XCTAssertEqual(decoded.preview.image.height, 960)
+        XCTAssertEqual(decoded.bytesRead, 256 * 1024 + jpeg.count)
+        // A truncated raw plane is not made valid by the presence of a complete JPEG.
+        try data.prefix(sensor + 10).write(to: url)
+        XCTAssertThrowsError(try PreviewDecoder.decodeNetwork(url: url, maxPixelSize: 960,
+                                                              shouldContinue: { true }))
+        // A reduced frame must not masquerade as a full-size preview.
+        directory(320, [(40962, 4800), (40963, 3200)])
+        try data.write(to: url)
+        let file = try PreviewFile(url: url, needed: { true })
+        let head = try file.readPrefix(upTo: 256 * 1024)
+        XCTAssertNil(try RawPreviewExtractor.fullSizeARWPreview(head: head, file: file, edge: 960))
+        XCTAssertEqual(file.bytesRead, head.count)
+    }
+
     func testLargeJPEGChoosesWorkerFromHeaderAndOrdinaryPhotoReusesIt() throws {
         // Minimal SOF0 segment, no scan. Reading dimensions must not attempt a decode.
         func header(width: UInt16, height: UInt16) -> Data {

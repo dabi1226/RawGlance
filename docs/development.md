@@ -71,6 +71,7 @@ open PhotoBrowser.xcodeproj
 
 - 普通图片先读一小段。JPEG 的帧头、PNG 的 IHDR 可以提早识别超大尺寸。系统解码器有时只问属性就会申请读完整个文件，所以普通路径复用已读前缀。RAW 直接查内嵌图，未命中才允许在预算内尝试原片。
 - [ImageIntegrity](../Sources/PhotoBrowserCore/ImageIntegrity.swift) 检查 PNG 结尾、BMP 声明的长度、HEIC 与 AVIF 等容器的外层区块范围，以及 JPEG 主图扫描的结束标记。JPEG 可以带尾部数据，EXIF 里的小图结束标记不能代替主图。检查用于识别明确的截断情况，无法判断全部内容是否完整。损坏的缩略图缓存按未命中处理。
+- [ARW 大图](../Sources/PhotoBrowserCore/PreviewDecoder.swift) 在打开文件时记录格式。辅助进程只接收已打开的描述符和格式枚举。针对 TIFF 文件头的 ARW 补充 ImageIO 类型提示。遇到可核实的全尺寸 JPEG，先比对 EXIF 输出尺寸、传感器数据范围、JPEG 位置和实际尺寸，再解码并按方向旋转。没有对应布局时保留系统解码路径。验收时检查高清帧实际尺寸和错误提示，不能仅凭已有缩略图判断成功。
 - [ImageDecodeWorker](../Sources/PhotoBrowserCore/ImageDecodeWorker.swift) 对 RAW 原片回退、TIFF、超过 32 MiB 的原片和识别为超过 6,400 万像素的主图启用辅助进程。生产入口在创建 NSApplication 前调用 `ImageDecodeWorker.prepare()`。需要验证隔离的独立可执行测试入口也要先调用它。辅助进程只接收打开的只读描述符。父进程校验结果的行跨度、尺寸和字节数，不在主线程等待读取。常规图像、内嵌预览和 DNG 局部仍有进程内解码。通过同步解码上下文把当前大图和可见缩略图的优先级传给子进程。用户等待的工作用 userInitiated，预读和外部元数据工具用 utility。参见 [Apple 的工作优先级建议](https://developer.apple.com/library/archive/documentation/Performance/Conceptual/EnergyGuide-iOS/PrioritizeWorkWithQoS.html)。
 - 辅助进程分开限制缩略图和当前大图并发。8 GiB 及以下机型最多同时执行一个缩略图任务和一个大图任务，其他机型最多两个缩略图和一个大图。每个子进程按约 30 毫秒间隔检查自身内存，分别以 1,152 MiB 和 2 GiB 为退出阈值。采样间隔内仍可能超出。主程序、缓存和系统播放器的用量另计。
 - 网络卷的普通文件解码器按单次读取任务分配 32 MiB 缩略图预算或 512 MiB 大图预算。RAW 索引、内嵌图、封面、元数据等请求另计。慢速 DNG、RW2、ORF、SRW、TIFF 和视频等任务同处一个共享时，普通可见照片优先保有一个调度位置。内存压力严重时缩减并发。

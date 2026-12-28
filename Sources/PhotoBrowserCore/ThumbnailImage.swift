@@ -1599,6 +1599,42 @@ enum RawPreviewExtractor {
                          width: sensorWidth, height: sensorHeight, orientation: orientation)
     }
 
+    /// Some Sony cameras store a rendered JPEG at the full EXIF output size.
+    /// The raw plane includes sensor padding and can have a different aspect
+    /// ratio. Never let a small preview or the lossless CFA strip stand in for it.
+    static func fullSizeARWPreview(head: Data, file: PreviewFile, edge: Int) throws -> ThumbnailResult? {
+        guard file.format == .arw, let (little, root) = tiffHeader(head, fileSize: file.length) else { return nil }
+        // Limit index lookups to the existing prefix. Unknown layouts fall back
+        // to the system RAW decoder with the same descriptor and read budget.
+        let index = try directory(at: root, littleEndian: little, fileSize: file.length) { offset, count in
+            guard offset >= 0, count > 0, offset <= head.count - count else { return nil }
+            return head.subdata(in: offset..<(offset + count))
+        }
+        guard let index, index.root.tags[0xC612] == nil, index.root.tags[0x014A] != nil,
+              let raw = index.records.first(where: { $0.tags[0x00FE] == [0] && $0.tags[0x0106] == [32803] }),
+              let rawStart = raw.tags[0x0111], rawStart.count == 1,
+              let rawLength = raw.tags[0x0117], rawLength.count == 1, rawLength[0] > 0,
+              let exif = index.records.first(where: { $0.tags[0xA002] != nil && $0.tags[0xA003] != nil }),
+              let w = exif.tags[0xA002]?.first, let h = exif.tags[0xA003]?.first,
+              MediaLimits.accepts(width: Int(w), height: Int(h), pixels: MediaLimits.automaticPixels),
+              let rendered = index.records.first(where: {
+                  $0.tags[0x00FE] == [1] && $0.tags[0x0103] == [7] && $0.tags[0x0106] == [6] &&
+                  $0.tags[0x0115] == [3] && $0.tags[0x0100] == [w] && $0.tags[0x0101] == [h]
+              }),
+              let start = rendered.tags[0x0201], start.count == 1, start[0] >= 8,
+              let length = rendered.tags[0x0202], length.count == 1, length[0] > 0,
+              Int(start[0]) + Int(length[0]) <= Int(rawStart[0]) else { return nil }
+        guard Int(rawStart[0]) + Int(rawLength[0]) <= file.length else { throw CocoaError(.fileReadCorruptFile) }
+        let slice = JPEGSlice(offset: Int(start[0]), length: Int(length[0]), width: Int(w), height: Int(h))
+        return try decodeViablePreview(slices: [slice], maxPixelSize: edge, minimumEdge: 320,
+            orientation: index.orientation, sensorWidth: slice.width, sensorHeight: slice.height,
+            metadata: index.metadata, readBytes: { offset, count in
+                let data = try file.bytes(at: offset, count: count)
+                guard ThumbnailDecoder.isJPEG(data), data.suffix(2).elementsEqual([0xff, 0xd9]) else { return nil }
+                return data
+            }, currentBytesRead: { file.bytesRead }, shouldContinue: file.needed)
+    }
+
     /// Reuse the RAW directory reader without decoding any image planes. Most
     /// TIFFs put IFD0 after the pixels. Batch nearby tags into one read and
     /// cap the number of distinct ranges even when the offsets are scattered.

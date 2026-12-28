@@ -37,7 +37,8 @@ public enum ImageDecodeWorker {
         let args = CommandLine.arguments
         if args.dropFirst().first == marker {
             guard args.count == 6, let edge = Int(args[2]), (1...MediaLimits.stripSide).contains(edge) else { _exit(1) }
-            run(edge: edge, network: args[3] == "remote", thumbnail: args[4] == "tile", tiff: args[5] == "tiff")
+            guard let format = PreviewFile.Format(rawValue: args[5]) else { _exit(1) }
+            run(edge: edge, network: args[3] == "remote", thumbnail: args[4] == "tile", format: format)
         }
         executable = Bundle.main.executableURL
     }
@@ -47,7 +48,7 @@ public enum ImageDecodeWorker {
         return type == "public.tiff" || size.width * size.height > isolationPixels
     }
 
-    static func read(file: PreviewFile, edge: Int, network: Bool, thumbnail: Bool, tiff: Bool = false)
+    static func read(file: PreviewFile, edge: Int, network: Bool, thumbnail: Bool)
         throws -> (preview: DecodedPreview, bytesRead: Int) {
         guard let executable else { throw CocoaError(.fileReadUnknown) }
         let permit = thumbnail ? wall : detail
@@ -60,7 +61,7 @@ public enum ImageDecodeWorker {
         try file.check()
         let requested = min(MediaLimits.stripSide, max(1, edge))
         let args = [marker, String(requested), network ? "remote" : "local", thumbnail ? "tile" : "photo",
-                    tiff ? "tiff" : "auto"]
+                    file.format.rawValue]
         let input = FileHandle(fileDescriptor: file.fd, closeOnDealloc: false)
         // A test host's injected XCTest bundle must not be loaded into the child.
         let environment = ProcessInfo.processInfo.environment.filter {
@@ -106,7 +107,7 @@ public enum ImageDecodeWorker {
                                sourcePixelSize: source), header.bytesRead)
     }
 
-    private static func run(edge: Int, network: Bool, thumbnail: Bool, tiff: Bool) -> Never {
+    private static func run(edge: Int, network: Bool, thumbnail: Bool, format: PreviewFile.Format) -> Never {
         // ImageIO may allocate much more scratch space than the requested
         // thumbnail. This watchdog lives in the helper and only exits itself.
         let budget: UInt64 = (smallMemory ? 1152 : 2048) * 1024 * 1024
@@ -120,9 +121,9 @@ public enum ImageDecodeWorker {
         defer { watchdog.cancel() }
         do {
             let cap = network ? (thumbnail ? 32 : 512) * 1024 * 1024 : Int(MediaLimits.photoBytes)
-            let file = try PreviewFile(taking: dup(STDIN_FILENO), byteLimit: cap, needed: { true })
+            let file = try PreviewFile(taking: dup(STDIN_FILENO), format: format, byteLimit: cap, needed: { true })
             let (frame, read) = try PreviewDecoder.readPrimary(file: file, edge: edge, network: network,
-                                                              thumbnail: thumbnail, tiff: tiff)
+                                                              thumbnail: thumbnail)
             let image = frame.image
             guard let size = frame.sourcePixelSize, let pixels = image.dataProvider?.data else { _exit(1) }
             let header = Header(width: image.width, height: image.height, stride: image.bytesPerRow,
