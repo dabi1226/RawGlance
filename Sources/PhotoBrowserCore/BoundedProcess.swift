@@ -14,6 +14,15 @@ enum BoundedProcess {
         }
     }
 
+    /// A cancellation must unblock the client, but the child may still be
+    /// uninterruptible in the kernel. The admission slot is held by BOTH the
+    /// caller and Process's termination handler until both have finished.
+    final class Admission: @unchecked Sendable {
+        private let permit: DispatchSemaphore
+        init(acquired permit: DispatchSemaphore) { self.permit = permit }
+        deinit { permit.signal() }
+    }
+
     struct Result {
         let output: Data
         let errors: Data
@@ -24,7 +33,7 @@ enum BoundedProcess {
                     input: FileHandle = .nullDevice,
                     priority: QualityOfService = .utility,
                     timeout: TimeInterval, outputLimit: Int = 8 * 1024 * 1024,
-                    cancelled: () -> Bool = { false }) throws -> Result {
+                    admission: Admission? = nil, cancelled: () -> Bool = { false }) throws -> Result {
         guard !cancelled() else { throw CancellationError() }
         let task = Process()
         let out = Pipe(), err = Pipe()
@@ -36,9 +45,15 @@ enum BoundedProcess {
         task.standardOutput = out
         task.standardError = err
         let exited = DispatchSemaphore(value: 0)
-        task.terminationHandler = { _ in exited.signal() }
+        task.terminationHandler = { [admission] _ in
+            withExtendedLifetime(admission) { _ = exited.signal() }
+        }
         let deadline = ProcessInfo.processInfo.systemUptime + timeout
-        try task.run()
+        do { try task.run() }
+        catch {
+            task.terminationHandler = nil
+            throw error
+        }
         func checkpoint() throws {
             guard !cancelled() else { throw CancellationError() }
             guard ProcessInfo.processInfo.systemUptime < deadline else { throw Failure.timedOut }

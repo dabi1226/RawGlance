@@ -19,8 +19,12 @@ final class AuxiliaryPreview {
     private var operation: BlockOperation?
     var isPending: Bool { operation != nil }
     private let read: Reader
+    private let disk: ThumbnailCache?
 
-    init(read: @escaping Reader = AuxiliaryPreview.decode) { self.read = read }
+    init(disk: ThumbnailCache? = .shared, read: @escaping Reader = AuxiliaryPreview.decode) {
+        self.disk = disk
+        self.read = read
+    }
     deinit { operation?.cancel() }
 
     func cancel() {
@@ -43,11 +47,14 @@ final class AuxiliaryPreview {
                 completion(hit)
                 return
             }
-            request.addExecutionBlock { [weak self, weak request, read = self.read] in
+            request.addExecutionBlock { [weak self, weak request, disk = self.disk, read = self.read] in
                 guard let request, !request.isCancelled else { return }
-                let image = try? read(item, edge, volume) { !request.isCancelled }
+                let hit = disk?.scaledWallImage(for: item, edge: edge)
                 guard !request.isCancelled else { return }
-                let valid = image != nil && item.version.matches(ThumbnailCache.stamp(of: item.url))
+                let cachedImage = hit?.isQuick == false ? hit?.image : nil
+                let image = cachedImage ?? (try? read(item, edge, volume) { !request.isCancelled })
+                guard !request.isCancelled else { return }
+                let valid = cachedImage != nil || (image != nil && (item.url.isSSHLibrary || item.version.matches(ThumbnailCache.stamp(of: item.url))))
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.operation === request, !request.isCancelled else { return }
                     self.operation = nil
@@ -68,6 +75,9 @@ final class AuxiliaryPreview {
         if item.kind == .video {
             return try VideoPosterStore.shared.poster(for: item.url, maxPixelSize: edge, stamp: item.version,
                                                        shouldContinue: needed).image
+        }
+        if item.url.isSSHLibrary {
+            return try SSHLibraryStore.shared.thumbnail(item, edge: edge, needed: needed).image
         }
         let network = volume == .network || volume == .unknown
         return try ThumbnailDecoder.decode(url: item.url, maxPixelSize: edge,

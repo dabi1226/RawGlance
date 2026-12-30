@@ -67,6 +67,8 @@ enum UITests {
     }
 
     static func main() throws {
+    ImageDecodeWorker.prepare()
+    precondition(BrowserStorage.isTesting, "Run with scripts/test.sh to isolate test data")
     // MARK: - Fixtures
 
     let library = Self.root.appendingPathComponent("Photos", isDirectory: true)
@@ -404,12 +406,16 @@ enum UITests {
     Self.check(grid.zoom.columns == 5, "Zoom out returns to five columns")
     browser.fitToWindow()
     Self.check(grid.zoom.columns == 5, "Reset restores default columns")
+    func cropFinished() -> Bool {
+        let cells = grid.collection.visibleItems().compactMap { $0 as? MediaGridItem }
+        return !cells.isEmpty && cells.allSatisfy { !$0.isCroppingForTesting }
+    }
     grid.setStyle(.square)
-    Self.check(spin { !grid.isTransitioning }, "Square transition completes")
+    Self.check(spin { cropFinished() }, "Square transition completes")
     Self.check((grid.collection.collectionViewLayout as? GridLayout)?.captionHeight == grid.effectiveCaptionHeight,
                "Square style keeps the same caption band height as fit")
     grid.setStyle(.fit)
-    Self.check(spin { !grid.isTransitioning }, "Fit transition completes")
+    Self.check(spin { cropFinished() }, "Fit transition completes")
     let visiblePhotos = grid.visibleIndexesForTesting.filter { browser.session.item(at: $0)?.kind == .image && browser.session.item(at: $0)?.isDirectory == false }
     Self.check(spin(seconds: 8) { !visiblePhotos.isEmpty && visiblePhotos.allSatisfy { grid.thumbnails.preview(at: $0) != nil } },
                "Every visible still image has decoded pixels")

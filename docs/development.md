@@ -13,6 +13,8 @@ bash scripts/build-app.sh
 open "dist/RawGlance.app"
 ```
 
+构建脚本默认跳过强制注册和 Spotlight 导入。需要在本机登记该构建时，可在命令前加 `RAWGLANCE_REGISTER_BUILD=1`。
+
 可直接打开仓库中的 `PhotoBrowser.xcodeproj`。修改 [project.yml](../project.yml) 后，需要用 XcodeGen 重新生成工程。
 
 ```sh
@@ -94,6 +96,27 @@ open PhotoBrowser.xcodeproj
 - 普通文件拷贝按已打开的目标目录选择提交方式。通过目录描述符调用 `fstatfs` 和 `fgetattrlist`，按目录复用结果。仅在识别为 SMB 且读到的卷能力未明确声明支持 `VOL_CAP_INT_RENAME_EXCL` 时，使用 `openat` 配合 `O_CREAT | O_EXCL | O_NOFOLLOW` 直接创建新文件，不截断已有文件。写入期间文件名可见。部分共享关闭写句柄时会重置文件时间，所以先关闭，再通过目录句柄以只读方式重新打开并核对设备、文件标识、创建时间和长度，最后尝试恢复修改时间。完成和清理都要核对文件身份与版本，不能仅凭路径删除。其他卷保留临时文件与排他改名。移动、重命名、废纸篓与放回路径不启用这项兼容处理。
 - [CacheFile](../Sources/PhotoBrowserCore/CacheFile.swift) 以目录句柄访问缩略图和目录清单，逐层拒绝符号链接。全部清理也必须识别缓存的命名和层级，不能直接递归删除目录。文件夹封面候选按最近使用情况保留至多 2,048 份，每份最多 8 项，和当前完整清单分开管理。
 
+### 独立 SSH 图库
+
+- [SSHLibrary](../Sources/PhotoBrowserCore/SSHLibrary.swift) 保存本机 UUID、名称、主机与根目录。浏览器内部使用带 UUID 的专用 URL，展示和拷贝时才生成 SSH 路径。切换主机或根目录会换标识并停止旧连接。图库 URL 不能转成本地文件路径，也不接受由外部应用传入的图库地址。
+- [SSHLibraryReader](../Sources/PhotoBrowserCore/SSHLibraryReader.swift) 只处理已注册的图库 URL。普通文件 URL 即使来自网络卷，也只走挂载路径，不发起 SSH 连接。首批最多 96 项，之后每批最多 512 项，按请求编号投递。单目录最多 50 万项、64 MiB 记录。目录出现并发变更时最多重读一次，未完成清单不落盘。
+- [SSHLibraryChannel](../Sources/PhotoBrowserCore/SSHLibraryChannel.swift) 经系统 SSH 启动随包提供的 [SSHLibraryHelper.py](../Sources/PhotoBrowserCore/Resources/SSHLibraryHelper.py)。远端用 Python 3.8 及以上版本的标准库处理命令。主机作为独立参数传递，根目录和相对路径经标准输入发送。握手传递根目录，之后按请求编号列目录、抽样、取预览或分段读取原件。取消后继续接收并丢弃迟到的响应。
+- 每个活跃图库复用自己的登录会话，最多三条在途请求。远端从已打开的根目录逐级使用只读句柄，拒绝跟随符号链接。原件按不超过 2 MiB 的块传输，每段读取均核对大小、修改时间和文件标识。现有 RAW 解析器可通过同一接口读取所需区间。需要可寻址文件的解码器和 ExifTool 可共享同版本的临时副本。副本目录持有独占锁，最后一个使用者返回或进程正常退出时移除。下一次读取完整原件前，仅清理有本应用标记、可获得锁且通过类型检查的异常退出残留。
+- 浏览器通过 SSH 重连，不依赖系统挂载通知。文件操作、菜单、拖放、剪贴板和外部打开入口各自检查来源。[SSHLibraryTests](../Tests/PhotoBrowserTests/SSHLibraryTests.swift) 用临时素材和同一份 Python 助手验证缓存隔离、路径边界、取消、重连、大图及只读限制。[SSHLibraryChannelTests](../Tests/PhotoBrowserTests/SSHLibraryChannelTests.swift) 检查路径校验、版本变更、乱序回包、RAW 方向和运行环境提示。真实 NAS 验收时可只对测试进程禁用对应挂载路径，保留用户已挂载的共享。
+
+### SSH 文件整理与原件导出
+
+- 每个图库可以单独授予整理权限。不存在授权时默认只读。授权绑定验证过的图库根目录设备号、文件编号和独立标识，变更端点不沿用授权。浏览通道的操作集只有列目录、取预览和按区间读取。导出由 [SSHExport](../Sources/PhotoBrowserCore/SSHExport.swift) 分块写入本机临时文件，独占发布，拖出使用 [SSHDrag](../Sources/PhotoBrowser/SSHDrag.swift) 提供文件承诺。
+- [SSHOrganization](../Sources/PhotoBrowserCore/SSHOrganization.swift) 按选区保存文件和父目录身份。同一图库中的一批变更使用独立 [SSHOrganizer.py](../Sources/PhotoBrowserCore/Resources/SSHOrganizer.py) 进程。远程文件名走有长度上限的结构化请求。准备阶段核实来源和目标，复制时分段暂存。提交前复核身份和权限，发布使用 Linux renameat2 的 RENAME_NOREPLACE 或 macOS renameatx_np 的 RENAME_EXCL。无法安全操作时拒绝覆盖或跨卷移动。丢失提交回复时只重连核实，不重复提交。
+- 废纸篓在图库根目录下按随机标识隔离原件并记录原路径和版本。仅为应用新建的私有目录设置权限，遇到不受信任的现成目录时拒绝写入。放回前核实原父目录和待恢复项目。撤销拷贝文件夹时还要检查其子项。[SSHFileActions](../Sources/PhotoBrowser/SSHFileActions.swift) 复用现有文件任务队列，按成功项维护每图库独立历史。
+- [SSHOrganizationTests](../Tests/PhotoBrowserTests/SSHOrganizationTests.swift) 在本机临时目录检查权限、同名冲突、符号链接、复制取消、目录交换、断线核实、剪贴板与恢复。本次 NAS 验收仅将单独创建的测试目录配置为可整理的图库，使用真实照片的独立副本。
+
+### SSH 视频按需读取
+
+- [VideoAssetSource](../Sources/PhotoBrowserCore/VideoAssetSource.swift) 管理 AVURLAsset 与资源加载代理的生命周期。本机文件与系统挂载路径保留直接读取。SSH 视频使用私有资源地址，不向系统播放器暴露 NAS 路径，禁止容器引用其他文件。封面、时长和播放器均使用这套来源，视频不进入照片临时副本流程。
+- 代理在串行队列上处理区间、取消和缓存，实际 SSH 读取在独立队列进行。播放器每块 512 KiB，最多保留 48 MiB，可随内存压力降至 8 MiB 或 1 MiB。每个封面来源每块 256 KiB，最多保留 1 MiB。这个上限只约束应用内的分块缓存。读取时继续核对目录清单中的文件标识、大小和修改时间，取消后到达的结果不交给下一次定位。
+- 远端视频复用 [VideoPosterStore](../Sources/PhotoBrowserCore/VideoPoster.swift) 和 [VideoScrubber](../Sources/PhotoBrowser/VideoScrubber.swift)。[SSHVideoTests](../Tests/PhotoBrowserTests/SSHVideoTests.swift) 覆盖大偏移、版本替换、封面和时长、真实解码帧、拖动后恢复播放以及移除图库时撤销未完成的定位。实机检查应禁用测试进程的 SMB 路径访问，分别记录生成封面、开播、暂停、定位和撤销后的读取范围。
+
 ### 触控板输入与显示
 
 - [BrowserController](../Sources/PhotoBrowser/BrowserController.swift) 的主窗口按起始区域分派事件，[BrowserGestures](../Sources/PhotoBrowser/BrowserGestures.swift) 记录滚动、惯性与捏合的归属。列表、侧栏和信息栏由 AppKit 自行滚动。系统快速查看请求走响应链，压力事件只处理系统报告的第二段。
@@ -139,6 +162,8 @@ open PhotoBrowser.xcodeproj
 xcodebuild -project PhotoBrowser.xcodeproj -scheme PhotoBrowser -configuration Debug \
   -only-testing:PhotoBrowserTests/BrowserInteractionTests test
 ```
+
+XCTest 宿主和独立界面测试使用进程独立的缓存目录、偏好域与应用剪贴板。需要真实相机素材时，在测试进程环境中设置 `RAWGLANCE_CAMERA_SAMPLES`（含 JPG、DNG，照片墙样本超过 100 项）和 `RAWGLANCE_TAIL_DNG_SAMPLES`（尾部 IFD 的 DNG），两者均使用绝对路径。未指定时跳过对应实拍用例。
 
 需要全量回归时去掉 `-only-testing` 参数。`bash scripts/test.sh` 是独立的 AppKit 检查入口，执行 [Tests/ui.swift](../Tests/ui.swift) 中的断言。按 [AGENTS.md](../AGENTS.md) 的约定，先明确要验证的行为，只运行必要的检查。
 

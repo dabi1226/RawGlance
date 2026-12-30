@@ -22,8 +22,11 @@ settings:
     ALWAYS_SEARCH_USER_PATHS: "NO"
     CLANG_ENABLE_OBJC_ARC: "YES"
     SWIFT_STRICT_CONCURRENCY: minimal
-    # The XCTest bundle imports both modules with @testable.
-    ENABLE_TESTABILITY: "YES"
+  configs:
+    Debug:
+      ENABLE_TESTABILITY: "YES"
+    Release:
+      ENABLE_TESTABILITY: "NO"
 
 targets:
   PhotoBrowserCore:
@@ -67,8 +70,8 @@ targets:
             LSHandlerRank: Alternate
             LSItemContentTypes: [com.apple.quicktime-movie, public.mpeg-4, com.apple.m4v-video]
         CFBundlePackageType: APPL
-        CFBundleShortVersionString: "1.3.2"
-        CFBundleVersion: "245"
+        CFBundleShortVersionString: "1.4.0"
+        CFBundleVersion: "278"
         CFBundleDevelopmentRegion: en
         LSMinimumSystemVersion: "15.0"
         NSHighResolutionCapable: true
@@ -78,7 +81,6 @@ targets:
       base:
         PRODUCT_NAME: PhotoBrowser
         PRODUCT_BUNDLE_IDENTIFIER: io.github.dabi1226.RawGlance
-        ENABLE_TESTABILITY: "YES"
         COMBINE_HIDPI_IMAGES: "YES"
 
   PhotoBrowserTests:

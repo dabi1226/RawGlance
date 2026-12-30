@@ -1,6 +1,7 @@
 import AppKit
 import PhotoBrowserCore
 
+@MainActor
 enum AppMenus {
     static func make(browser: BrowserController) -> NSMenu {
         let menu = NSMenu()
@@ -21,6 +22,7 @@ enum AppMenus {
         add(fileMenu, L("打开文件夹…"), #selector(BrowserController.openFolder), "", browser)
         fileMenu.addItem(.separator())
         add(fileMenu, L("打开"), #selector(BrowserController.openItem), "", browser)
+        browser.sshActions.exportItem = add(fileMenu, L("导出原件到 Mac…"), #selector(BrowserController.exportSSHOriginals), "", browser)
         add(fileMenu, L("显示简介"), #selector(BrowserController.showFileInfo), "", browser)
         add(fileMenu, L("在访达中显示"), #selector(BrowserController.revealInFinder), "", browser)
         add(fileMenu, L("快速查看"), #selector(BrowserController.showQuickLook), "", browser)
@@ -30,6 +32,8 @@ enum AppMenus {
         // AppKit 菜单里的退格是 U+0008，U+007F 对应前向删除。
         add(fileMenu, L("移到废纸篓"), #selector(BrowserController.moveFocusedSelectionToTrash), "\u{8}", browser)
         add(fileMenu, L("放回原处"), #selector(BrowserController.putBackLastTrash), "", browser)
+        browser.sshActions.trashItem = add(fileMenu, L("图库废纸篓…"), #selector(BrowserController.showSSHTrash), "", browser)
+        browser.refreshSSHCommands()
         fileMenu.addItem(.separator())
         add(fileMenu, L("重新读取文件夹"), #selector(BrowserController.reloadFolder), "", browser)
         add(fileMenu, L("重建文件夹缓存…"), #selector(BrowserController.hardRefreshFolder), "", browser)

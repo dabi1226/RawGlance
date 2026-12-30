@@ -118,14 +118,15 @@ final class GridColumnsTests: WallTestCase {
     }
 
     /// 默认在缩略图下方显示文件名，菜单可开关；开启或关闭时切换适应/正方形均不改变行高。
+    @MainActor
     func testFilenameCaptionsDefaultOnToggleCleanlyAndKeepFitSquareRowHeightInvariant() throws {
-        let previous = UserDefaults.standard.object(forKey: MediaGridViewController.showsFilenamesKey)
-        UserDefaults.standard.removeObject(forKey: MediaGridViewController.showsFilenamesKey)
+        let previous = BrowserStorage.defaults.object(forKey: MediaGridViewController.showsFilenamesKey)
+        BrowserStorage.defaults.removeObject(forKey: MediaGridViewController.showsFilenamesKey)
         defer {
             if let previous {
-                UserDefaults.standard.set(previous, forKey: MediaGridViewController.showsFilenamesKey)
+                BrowserStorage.defaults.set(previous, forKey: MediaGridViewController.showsFilenamesKey)
             } else {
-                UserDefaults.standard.removeObject(forKey: MediaGridViewController.showsFilenamesKey)
+                BrowserStorage.defaults.removeObject(forKey: MediaGridViewController.showsFilenamesKey)
             }
         }
 

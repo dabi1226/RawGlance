@@ -137,6 +137,7 @@ final class InspectorView: AppearanceAwareView {
     private let previewContainer = AppearanceAwareView()
     private let previewCanvas = InspectorPreviewCanvas()
     private let preview = AuxiliaryPreview()
+    private var videoInfoToken: VideoPosterStore.InfoToken?
     var previewVolume: () -> VolumeKind = { .unknown }
     private let metadataOwner = UUID()
     private var metadataWork: DispatchWorkItem?
@@ -438,6 +439,13 @@ final class InspectorView: AppearanceAwareView {
             previewContainer.isHidden = false
         }
         if let item, currentItem == item, loadingMetadata { return }
+        if let item, currentItem == item, item.url.isSSHLibrary, item.isNativelyPlayableVideo,
+           videoInfoToken != nil || loadedStamp == item.version {
+            if !preview.isPending, previewCanvas.currentImage == nil {
+                updatePreviewThumbnail(for: item, token: requestToken)
+            }
+            return
+        }
         if let item, currentItem == item, readError != nil,
            ProcessInfo.processInfo.systemUptime < retryAfter,
            MetadataStore.shared.cached(for: item.url, stamp: item.version) == nil { return }
@@ -459,7 +467,7 @@ final class InspectorView: AppearanceAwareView {
         rawTextView.string = ""
         readError = nil
         copyButton.isEnabled = false
-        revealButton.isEnabled = item?.isDirectory == false
+        revealButton.isEnabled = item?.isDirectory == false && (item?.url.isFileURL == true || item?.isPhoto == true)
         modeControl.isEnabled = revealButton.isEnabled
         rawScroll.isHidden = !isShowingRaw || !modeControl.isEnabled
         scroll.isHidden = !rawScroll.isHidden
@@ -471,13 +479,32 @@ final class InspectorView: AppearanceAwareView {
         rawDump = nil
         currentItem = item
         guard let item else { currentURL = nil; showPlaceholder(); return }
-        if item.isDirectory {
+        if item.url.isSSHLibrary, item.isNativelyPlayableVideo {
+            currentURL = item.url
+            titleLabel.stringValue = item.name
+            titleLabel.toolTip = item.url.libraryPath
+            updatePreviewThumbnail(for: item, token: token)
+            showVideoInfo(for: item, info: VideoPosterStore.shared.cachedInfo(for: item.url, stamp: item.version))
+            let subscription = VideoPosterStore.InfoToken()
+            videoInfoToken = subscription
+            VideoPosterStore.shared.info(for: item.url, stamp: item.version, token: subscription) { [weak self] info in
+                guard let self, self.requestToken == token, self.currentItem == item else { return }
+                self.videoInfoToken = nil
+                if let info {
+                    self.loadedStamp = item.version
+                    self.showVideoInfo(for: item, info: info)
+                }
+            }
+            return
+        }
+        if item.isDirectory || (item.url.isSSHLibrary && !item.isPhoto) {
             currentURL = nil
             previewCanvas.setCGImage(nil)
             previewContainer.isHidden = true
             titleLabel.stringValue = item.name
-            titleLabel.toolTip = item.url.path
-            subtitleLabel.stringValue = L("文件夹")
+            titleLabel.toolTip = item.url.libraryPath
+            subtitleLabel.stringValue = item.isDirectory ? L("文件夹") :
+                (item.kind == .video ? L("系统无法播放") : L("不支持预览此文件"))
             subtitleLabel.toolTip = nil
             rows = []
             reloadTable()
@@ -493,7 +520,7 @@ final class InspectorView: AppearanceAwareView {
         }
         updatePreviewThumbnail(for: item, token: token)
         titleLabel.stringValue = item.name
-        titleLabel.toolTip = item.url.path
+        titleLabel.toolTip = item.url.libraryPath
         subtitleLabel.stringValue = Self.subtitle(for: item)
         let stamp = item.version
         if let cached = MetadataStore.shared.cached(for: item.url, stamp: stamp) {
@@ -574,6 +601,25 @@ final class InspectorView: AppearanceAwareView {
         reloadTable()
     }
 
+    /// Remote video details come from the same asset as the poster. Never
+    /// download a full movie merely to feed the photo metadata inspector.
+    private func showVideoInfo(for item: MediaItem, info: VideoPosterInfo?) {
+        subtitleLabel.stringValue = Self.subtitle(for: item)
+        rows = [.section(title: L("视频"), symbol: "film"),
+                .row(MetadataRow(label: L("文件类型"), tagName: "FileType",
+                                 value: item.url.pathExtension.uppercased(), isLong: false))]
+        if let info {
+            if info.hasDuration {
+                rows.append(.row(MetadataRow(label: L("时长"), tagName: "Duration", value: info.durationText, isLong: false)))
+            }
+            if MediaLimits.acceptsVideo(info.pixelSize) {
+                let size = "\(Int(info.pixelSize.width)) × \(Int(info.pixelSize.height))"
+                rows.append(.row(MetadataRow(label: L("尺寸"), tagName: "ImageSize", value: size, isLong: false)))
+            }
+        }
+        reloadTable()
+    }
+
     private func updatePreviewThumbnail(for item: MediaItem, token: Int) {
         guard item.kind.hasPoster else {
             previewCanvas.setCGImage(nil)
@@ -623,6 +669,7 @@ final class InspectorView: AppearanceAwareView {
     }
 
     func cancelPendingReads() {
+        videoInfoToken = nil
         requestToken &+= 1
         metadataWork?.cancel()
         metadataWork = nil
@@ -633,8 +680,14 @@ final class InspectorView: AppearanceAwareView {
         spinner.stopAnimation(nil)
     }
 
+    func releasePreview() {
+        preview.cancel()
+        previewCanvas.setCGImage(nil)
+    }
+
     func invalidateCachedContent() {
         cancelPendingReads()
+        releasePreview()
         loadedStamp = nil
         metadata = nil
         readError = nil
@@ -670,11 +723,18 @@ final class InspectorView: AppearanceAwareView {
         rawTextView.string = L("正在运行 exiftool…")
         let stamp = currentItem?.version
         let token = requestToken
-        MetadataStore.shared.requestRaw(for: url, stamp: stamp, owner: metadataOwner) { [weak self] dump in
+        MetadataStore.shared.requestRawResult(for: url, stamp: stamp, owner: metadataOwner) { [weak self] result in
             guard let self, self.requestToken == token, self.currentURL == url else { return }
-            self.rawDump = dump
-            if self.isShowingRaw { self.copyButton.isEnabled = !dump.isEmpty }
-            self.rawTextView.string = dump.isEmpty ? self.readError ?? L("没有原始元数据") : dump
+            switch result {
+            case .success(let dump):
+                self.rawDump = dump
+                if self.isShowingRaw { self.copyButton.isEnabled = !dump.isEmpty }
+                self.rawTextView.string = dump.isEmpty ? self.readError ?? L("没有原始元数据") : dump
+            case .failure(let error):
+                self.rawDump = nil
+                if self.isShowingRaw { self.copyButton.isEnabled = false }
+                self.rawTextView.string = ExifTool.describe(error)
+            }
         }
     }
 
@@ -718,7 +778,7 @@ final class InspectorView: AppearanceAwareView {
 
     private func copy(_ text: String) {
         guard !text.isEmpty else { return }
-        let pasteboard = NSPasteboard.general
+        let pasteboard = AppPreferences.pasteboard
         pasteboard.clearContents()
         if pasteboard.setString(text, forType: .string) { flashCopyConfirmation() }
     }

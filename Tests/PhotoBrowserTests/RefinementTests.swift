@@ -199,8 +199,8 @@ final class RefinementTests: WallTestCase {
         // 目录清单的保鲜期（默认 30 秒）会让"刚写进目录的文件"在紧接着的刷新里还看不到——这是
         // README 里写明的复用取舍，不是刷新语义的一部分。这条用例测的是刷新本身，所以先把保鲜期
         // 关掉（就是设置页那个开关的同一个 key），用完恢复。
-        UserDefaults.standard.set(0, forKey: DirectoryIndexCache.freshnessKey)
-        defer { UserDefaults.standard.removeObject(forKey: DirectoryIndexCache.freshnessKey) }
+        BrowserStorage.defaults.set(0, forKey: DirectoryIndexCache.freshnessKey)
+        defer { BrowserStorage.defaults.removeObject(forKey: DirectoryIndexCache.freshnessKey) }
         let session = BrowserSession()
         session.load(library); XCTAssertTrue(spin { !session.isLoading })
         session.select(index: 5)
@@ -1499,14 +1499,14 @@ final class RefinementTests: WallTestCase {
         XCTAssertEqual(styleItem.control.trackingMode, .selectOne)
 
         // 4. 设置偏好：外观主题（跟随系统/浅色/深色）与关闭窗口行为持久化往返，以及实时切换日/夜间模式时侧栏与底栏背景色同步刷新。
-        let origAppearance = UserDefaults.standard.string(forKey: AppPreferences.appearanceModeKey)
-        let origClose = UserDefaults.standard.string(forKey: AppPreferences.closeBehaviorKey)
+        let origAppearance = BrowserStorage.defaults.string(forKey: AppPreferences.appearanceModeKey)
+        let origClose = BrowserStorage.defaults.string(forKey: AppPreferences.closeBehaviorKey)
         defer {
-            if let origAppearance { UserDefaults.standard.set(origAppearance, forKey: AppPreferences.appearanceModeKey) }
-            else { UserDefaults.standard.removeObject(forKey: AppPreferences.appearanceModeKey) }
+            if let origAppearance { BrowserStorage.defaults.set(origAppearance, forKey: AppPreferences.appearanceModeKey) }
+            else { BrowserStorage.defaults.removeObject(forKey: AppPreferences.appearanceModeKey) }
             AppPreferences.applyAppearance()
-            if let origClose { UserDefaults.standard.set(origClose, forKey: AppPreferences.closeBehaviorKey) }
-            else { UserDefaults.standard.removeObject(forKey: AppPreferences.closeBehaviorKey) }
+            if let origClose { BrowserStorage.defaults.set(origClose, forKey: AppPreferences.closeBehaviorKey) }
+            else { BrowserStorage.defaults.removeObject(forKey: AppPreferences.closeBehaviorKey) }
         }
         func layerBrightness(_ cgColor: CGColor?) throws -> CGFloat {
             let color = try XCTUnwrap(cgColor.flatMap { NSColor(cgColor: $0)?.usingColorSpace(.sRGB) })

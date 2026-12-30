@@ -72,7 +72,7 @@ public enum ExifTool {
 
     public static func invocationText(for url: URL) -> String {
         let executable = locate() ?? "exiftool"
-        return ([executable] + arguments + [url.path]).joined(separator: " ")
+        return ([executable] + arguments + [url.libraryPath]).joined(separator: " ")
     }
 
     /// Blocking call. Never use it from the main thread.
@@ -98,8 +98,13 @@ public enum ExifTool {
             throw ExifToolError.unreadableOutput
         }
         guard dictionary.count <= 16_384 else { throw BoundedProcess.Failure.tooMuchOutput }
+        return try metadata(from: dictionary, executable: executable, invocation: invocation, cancelled: cancelled)
+    }
+
+    private static func metadata(from dictionary: [String: Any], executable: String, invocation: String,
+                                 cancelled: () -> Bool) throws -> ExifMetadata {
         var tags: [ExifTag] = []
-        for (key, value) in dictionary {
+        for (key, value) in dictionary where !(value is NSNull) {
             if tags.count.isMultiple(of: 128), cancelled() { throw CancellationError() }
             let pieces = key.split(separator: ":", maxSplits: 1).map(String.init)
             let group = pieces.count == 2 ? pieces[0] : ""
@@ -176,11 +181,25 @@ public enum ExifTool {
     /// failed item need not discard valid rows from the rest of the batch.
     public static func inspectionData(for files: [URL], cancelled: () -> Bool) throws -> Data {
         guard let tool = locate(), !files.isEmpty else { return Data() }
-        let options = ["-json", "-G", "-s", "-api", "largefilesupport=1",
-                       "-Model", "-LensModel", "-LensID", "-Lens", "-DateTimeOriginal",
+        let options = arguments + ["-Model", "-LensModel", "-LensID", "-Lens", "-DateTimeOriginal",
                        "-MakerNotes:ContentIdentifier", "-Error"]
         return try run(executable: tool, arguments: options + files.map(\.path),
                        timeout: 60, cancelled: cancelled).output
+    }
+
+    /// ExifTool can report an error for a single file in an otherwise useful
+    /// batch. Resolve each successful row by path with the single-file parser.
+    public static func inspectionMetadata(from data: Data,
+                                          cancelled: () -> Bool) throws -> [String: PhotoMetadata] {
+        guard let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [:] }
+        var results = [String: PhotoMetadata]()
+        for row in rows {
+            guard let path = row["SourceFile"] as? String, row.count <= 16_384,
+                  row["ExifTool:Error"] == nil, row["Error"] == nil else { continue }
+            let parsed = try metadata(from: row, executable: "", invocation: "", cancelled: cancelled)
+            results[path] = PhotoMetadata(exif: parsed, inspected: true)
+        }
+        return results
     }
 
     static func readPipes(output: FileHandle, error: FileHandle) throws -> (Data, Data) {
@@ -229,9 +248,16 @@ public final class MetadataStore {
         let owner: UUID?
         var wantsRaw: Bool
         var completions: [Completion]
+        var rawCompletions: [(Result<String, Error>) -> Void]
 
-        func deliver(_ result: Result<ExifMetadata, Error>) {
+        func deliver(_ result: Result<ExifMetadata, Error>, dump: String?) {
             for callback in completions { callback(result) }
+            guard !rawCompletions.isEmpty else { return }
+            let raw = result.flatMap { _ -> Result<String, Error> in
+                guard let dump else { return .failure(ExifToolError.unreadableOutput) }
+                return .success(dump)
+            }
+            for callback in rawCompletions { callback(raw) }
         }
     }
     private var pending: [Request] = []
@@ -279,16 +305,19 @@ public final class MetadataStore {
     /// switching the inspector to raw output is instant.
     public func requestRaw(for url: URL, stamp: MediaVersion? = nil, owner: UUID? = nil,
                            completion: ((String) -> Void)? = nil) {
+        requestRawResult(for: url, stamp: stamp, owner: owner) { result in
+            completion?((try? result.get()) ?? "")
+        }
+    }
+
+    public func requestRawResult(for url: URL, stamp: MediaVersion? = nil, owner: UUID? = nil,
+                                 completion: @escaping (Result<String, Error>) -> Void) {
         precondition(Thread.isMainThread)
         if let key = memoryKey(for: url, stamp: stamp), let dump = rawCache[key] {
-            completion?(dump)
+            completion(.success(dump))
             return
         }
-        enqueue(url: url, stamp: stamp, owner: owner, wantsRaw: true) { [weak self] _ in
-            guard let self else { return }
-            let dump = self.memoryKey(for: url, stamp: stamp).flatMap { self.rawCache[$0] } ?? ""
-            completion?(dump)
-        }
+        enqueue(url: url, stamp: stamp, owner: owner, wantsRaw: true, completion: nil, raw: completion)
     }
 
     /// Loads the neighbouring photos in the background so browsing stays ahead of EXIFTool.
@@ -326,6 +355,13 @@ public final class MetadataStore {
     public func clear() {
         precondition(Thread.isMainThread)
         invalidateInFlight = true
+        releaseCachedValues()
+    }
+
+    /// Pressure should release retained metadata without swallowing a pending
+    /// copy request or a visible inspector's completion.
+    public func releaseCachedValues() {
+        precondition(Thread.isMainThread)
         cache.removeAll()
         order.removeAll()
         rawCache.removeAll()
@@ -346,16 +382,17 @@ public final class MetadataStore {
     }
 
     private func enqueue(url: URL, stamp: MediaVersion?, owner: UUID?,
-                         wantsRaw: Bool, completion: Completion?) {
+                         wantsRaw: Bool, completion: Completion?, raw: ((Result<String, Error>) -> Void)? = nil) {
         let path = url.browsingPath
         if let position = pending.firstIndex(where: {
             $0.owner == owner && $0.path == path && $0.stamp == stamp
         }) {
             if wantsRaw { pending[position].wantsRaw = true }
             if let completion { pending[position].completions.append(completion) }
+            if let raw { pending[position].rawCompletions.append(raw) }
         } else {
             pending.append(Request(path: path, url: url, stamp: stamp, owner: owner, wantsRaw: wantsRaw,
-                                   completions: completion.map { [$0] } ?? []))
+                                   completions: completion.map { [$0] } ?? [], rawCompletions: raw.map { [$0] } ?? []))
         }
         processQueue()
     }
@@ -365,7 +402,7 @@ public final class MetadataStore {
             let next = pending.removeFirst()
             if let key = memoryKey(for: next.url, stamp: next.stamp),
                let hit = cache[key], (!next.wantsRaw || rawCache[key] != nil) {
-                next.deliver(hit)
+                next.deliver(hit, dump: rawCache[key])
             } else {
                 start(next)
             }
@@ -386,16 +423,44 @@ public final class MetadataStore {
             var dump: String?
             let result = Result<ExifMetadata, Error> {
                 guard resolved.size >= 0 else { throw CocoaError(.fileReadUnknown) }
-                let metadata: ExifMetadata
-                if case .success(let cached) = existing, next.stamp != nil {
-                    metadata = cached
-                } else {
-                    metadata = try reader(url, timeout) { task.isCancelled }
+                func read(_ local: URL) throws -> ExifMetadata {
+                    let metadata: ExifMetadata
+                    if case .success(let cached) = existing, next.stamp != nil {
+                        metadata = cached
+                    } else {
+                        metadata = try reader(local, timeout) { task.isCancelled }
+                    }
+                    guard !task.isCancelled else { throw CancellationError() }
+                    if next.wantsRaw {
+                        dump = try ExifTool.rawDump(url: local, timeout: timeout) { task.isCancelled }
+                    }
+                    return metadata
                 }
-                guard !task.isCancelled else { throw CancellationError() }
-                if next.wantsRaw {
-                    dump = try ExifTool.rawDump(url: url, timeout: timeout) { task.isCancelled }
+                if url.isSSHLibrary {
+                    return try SSHLibraryStore.shared.withOriginal(url, version: resolved, needed: { !task.isCancelled }) { local in
+                        let metadata = try read(local)
+                        let folder = local.deletingLastPathComponent().path
+                        let remote = url.deletingLastPathComponent().libraryPath
+                        func display(_ text: String) -> String { text.replacingOccurrences(of: folder, with: remote) }
+                        // ExifTool obtains these from the temporary Mac file, not the NAS.
+                        let localOnly: Set<String> = ["FileCreateDate", "FileAccessDate", "FileInodeChangeDate",
+                                                      "FilePermissions", "FileAttributes", "ResourceForkSize"]
+                        dump = dump.map { text in
+                            display(text.components(separatedBy: "\n").filter { line in
+                                guard line.hasPrefix("[File]") || line.hasPrefix("[System]") else { return true }
+                                let fields = line.split(maxSplits: 2, whereSeparator: \.isWhitespace)
+                                return fields.count < 2 || !localOnly.contains(String(fields[1]))
+                            }.joined(separator: "\n"))
+                        }
+                        let tags = metadata.tags.compactMap { tag -> ExifTag? in
+                            if (tag.group == "File" || tag.group == "System") && localOnly.contains(tag.name) { return nil }
+                            return ExifTag(group: tag.group, name: tag.name, raw: display(tag.raw))
+                        }
+                        return ExifMetadata(executable: metadata.executable, version: metadata.version, tags: tags,
+                                            invocation: display(metadata.invocation))
+                    }
                 }
+                let metadata = try read(url)
                 guard !task.isCancelled, resolved.matches(ThumbnailCache.stamp(of: url)) else {
                     throw ExifToolError.failed(L("读取期间文件已更改"))
                 }
@@ -414,7 +479,7 @@ public final class MetadataStore {
                 if !self.invalidateInFlight, case .success = result {
                     self.store(result, dump: dump, cost: cost, for: key)
                 }
-                next.deliver(result)
+                next.deliver(result, dump: dump)
                 self.processQueue()
             }
         }

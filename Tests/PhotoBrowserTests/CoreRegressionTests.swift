@@ -633,6 +633,24 @@ final class CoreRegressionTests: XCTestCase {
         wait(for: [complete], timeout: 3)
     }
 
+    func testRawMetadataFailureIsReportedAndClearDoesNotLoseVerifiedText() throws {
+        let url = library.appendingPathComponent("Photo1.jpg")
+        let stamp = ThumbnailCache.stamp(of: url)
+        let failure = MetadataStore(cacheLimit: 8) { _, _, _ in throw POSIXError(.EIO) }
+        var expectedError = false
+        failure.requestRawResult(for: url, stamp: stamp) {
+            if case .failure(let error) = $0 { expectedError = (error as? POSIXError)?.code == .EIO }
+        }
+        XCTAssertTrue(spin(seconds: 2) { expectedError })
+        try XCTSkipUnless(ExifTool.isAvailable)
+        let store = MetadataStore()
+        var text: String?
+        store.requestRawResult(for: url, stamp: stamp) { text = try? $0.get() }
+        store.clear()
+        XCTAssertTrue(spin(seconds: 10) { text?.isEmpty == false })
+        XCTAssertNil(store.cached(for: url, stamp: stamp))
+    }
+
     func testMetadataStoreCachesAndNeverBlocksTheCaller() throws {
         try XCTSkipUnless(ExifTool.isAvailable, "exiftool 未安装，跳过元数据缓存断言")
         let exifFixture = root.appendingPathComponent("exif-store.jpg")
@@ -709,6 +727,31 @@ final class CoreRegressionTests: XCTestCase {
         }
         XCTAssertTrue(spin(seconds: 2) { rejected })
         XCTAssertFalse(stale.isCached(b))
+    }
+
+    func testHelperCancellationSurvivesIgnoredTerminationAndBoundsStandardError() {
+        let done = expectation(description: "取消和标准错误超限都能释放进程许可")
+        let marker = root.appendingPathComponent("started").path
+        DispatchQueue.global(qos: .utility).async {
+            defer { done.fulfill() }
+            let slot = DispatchSemaphore(value: 1)
+            guard slot.wait(timeout: .now()) == .success else { return XCTFail() }
+            do {
+                _ = try BoundedProcess.run(executable: URL(fileURLWithPath: "/bin/sh"),
+                    arguments: ["-c", "trap '' TERM; echo ready > \"$1\"; exec /bin/sleep 8", "test", marker],
+                    timeout: 2, admission: .init(acquired: slot),
+                    cancelled: { FileManager.default.fileExists(atPath: marker) })
+                XCTFail("cancelled process returned success")
+            } catch is CancellationError {} catch { XCTFail("\(error)") }
+            XCTAssertEqual(slot.wait(timeout: .now() + 1), .success)
+            do {
+                _ = try BoundedProcess.run(executable: URL(fileURLWithPath: "/bin/sh"),
+                    arguments: ["-c", "exec /usr/bin/yes >&2"], timeout: 3)
+                XCTFail("unbounded stderr")
+            } catch BoundedProcess.Failure.tooMuchOutput {} catch { XCTFail("\(error)") }
+            slot.signal()
+        }
+        wait(for: [done], timeout: 7)
     }
 
     func testReadHelperEnforcesDeadlinesAndOutputBounds() {

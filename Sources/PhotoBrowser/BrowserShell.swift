@@ -104,6 +104,7 @@ final class BrowserSplitViewController: NSSplitViewController {
                 inspectorView?.setSlideAnimating(false, collapsing: false)
             }
             item.isCollapsed = collapsed
+            if isInspector && collapsed { inspectorView?.releasePreview() }
             return
         }
         var generation = 0
@@ -119,6 +120,7 @@ final class BrowserSplitViewController: NSSplitViewController {
         }, completionHandler: { [weak self] in
             guard isInspector, let self, self.inspectorAnimationGeneration == generation else { return }
             self.inspectorView?.setSlideAnimating(false, collapsing: false)
+            if collapsed { self.inspectorView?.releasePreview() }
         })
     }
 }
@@ -192,7 +194,25 @@ final class FolderAddressBar: NSPathControl, NSTextFieldDelegate, NSMenuDelegate
         var urls: [URL] = []
         var crumbs: [NSPathControlItem] = []
         let parts = directory.pathComponents
-        if parts == ["/"] {
+        if directory.isSSHLibrary {
+            guard let library = SSHLibraryStore.shared.library(for: directory), let relative = directory.sshRelativePath else {
+                componentURLs = []
+                pathItems = []
+                return
+            }
+            var running = library.url
+            let root = NSPathControlItem()
+            root.title = "SSH · " + library.name + " · " + (library.allowsOrganizing ? L("可整理") : L("只读"))
+            urls.append(running)
+            crumbs.append(root)
+            for part in relative.split(separator: "/") {
+                running.appendPathComponent(String(part), isDirectory: true)
+                let item = NSPathControlItem()
+                item.title = String(part)
+                urls.append(running)
+                crumbs.append(item)
+            }
+        } else if parts == ["/"] {
             let rootItem = NSPathControlItem()
             rootItem.title = "/"
             rootItem.image = nil
@@ -269,7 +289,7 @@ final class FolderAddressBar: NSPathControl, NSTextFieldDelegate, NSMenuDelegate
 
     @objc func beginEditing() {
         guard editor.isHidden, window != nil else { return }
-        editor.stringValue = currentDirectory?.path ?? ""
+        editor.stringValue = currentDirectory?.libraryPath ?? ""
         showError(nil)
         editor.isHidden = false
         needsDisplay = true
@@ -333,6 +353,10 @@ final class FolderAddressBar: NSPathControl, NSTextFieldDelegate, NSMenuDelegate
                 add(L("在上层文件夹中显示"), .revealInParent)
                 menu.addItem(.separator())
             }
+            if url.isSSHLibrary {
+                add(L("将“%@”拷贝为路径名称", segment.title), .copyPath)
+                return menu
+            }
             add(L("显示简介"), .info)
             add(L("将“%@”拷贝为路径名称", segment.title), .copyPath)
             menu.addItem(.separator())
@@ -362,6 +386,9 @@ final class FolderAddressBar: NSPathControl, NSTextFieldDelegate, NSMenuDelegate
     nonisolated static func destination(for text: String, relativeTo directory: URL?) -> URL? {
         let input = text.trimmingCharacters(in: .newlines)
         guard !input.trimmingCharacters(in: .whitespaces).isEmpty, !input.contains("\0") else { return nil }
+        if let directory, directory.isSSHLibrary {
+            return SSHLibraryStore.shared.library(for: directory)?.resolve(input, from: directory)
+        }
         if input.lowercased().hasPrefix("file:") {
             guard let url = URL(string: input), url.isFileURL,
                   url.host == nil || url.host == "" || url.host?.lowercased() == "localhost",

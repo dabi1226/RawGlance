@@ -28,6 +28,22 @@ final class ThumbnailScaleTests: XCTestCase {
         return ready()
     }
 
+    func testTransientFolderErrorDoesNotPersistAsAnEmptyFolder() {
+        let folder = root.appendingPathComponent("retry", isDirectory: true)
+        var reads = 0
+        let provider = FolderPreviewProvider(diskCache: ThumbnailCache(root: root, byteLimit: 0), scan: { _ in
+            reads += 1
+            if reads == 1 { throw POSIXError(.EIO) }
+            return []
+        })
+        var delivered = 0
+        for i in 1...3 {
+            provider.request(folder: folder, quadrant: 256, isNetwork: true) { _ in delivered += 1 }
+            XCTAssertTrue(waitUntil { delivered == i })
+        }
+        XCTAssertEqual(reads, 2, "A successful empty listing may be cached, an I/O failure may not")
+    }
+
     func testOnlyFailedNetworkFoldersRequestRecovery() {
         let failed = root.appendingPathComponent("Interrupted", isDirectory: true)
         let empty = root.appendingPathComponent("Empty", isDirectory: true)
@@ -226,6 +242,35 @@ final class ThumbnailScaleTests: XCTestCase {
         wait(for: [delivered], timeout: 2)
         XCTAssertEqual(locked.withLock { names }, ["start.mov", "visible.mov"])
         XCTAssertEqual(store.cachedInfo(for: current, stamp: stamp)?.duration, 3)
+    }
+
+    func testClearingWhileReadingVideoDoesNotLendTheOldDurationToTheNewCell() {
+        let started = expectation(description: "首次读取已经开始")
+        let fresh = expectation(description: "清理后的新格子独立请求时长")
+        let finish = DispatchSemaphore(value: 0)
+        var calls = 0
+        let store = VideoPosterStore(memoryBudget: 1024) { _, _ in
+            calls += 1
+            if calls == 1 {
+                started.fulfill()
+                _ = finish.wait(timeout: .now() + 3)
+            }
+            return VideoPosterInfo(duration: calls == 1 ? 11 : 23, pixelSize: CGSize(width: 320, height: 180))
+        }
+        let url = root.appendingPathComponent("replaced.mov")
+        let stamp = MediaVersion(size: 128, modified: 10)
+        var old: VideoPosterStore.InfoToken? = .init()
+        store.info(for: url, stamp: stamp, token: old) { _ in XCTFail("原格子已经离开") }
+        withExtendedLifetime(old) { wait(for: [started], timeout: 2) }
+        old = nil
+        store.removeAll()
+        store.info(for: url, stamp: stamp) { info in
+            XCTAssertEqual(info?.duration, 23)
+            fresh.fulfill()
+        }
+        finish.signal()
+        wait(for: [fresh], timeout: 2)
+        XCTAssertEqual(store.cachedInfo(for: url, stamp: stamp)?.duration, 23)
     }
 
     func testReturningVideoGetsAFreshRequestDuringCancellation() {

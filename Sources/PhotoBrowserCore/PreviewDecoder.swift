@@ -191,9 +191,7 @@ final class PreviewFile {
 public final class DecodedPreview {
     public let image: CGImage
     public var cost: Int { image.bytesPerRow * image.height + (detail?.retainedBytes ?? 0) }
-    /// True when these pixels are the file's own small embedded thumbnail rather than a decode of
-    /// the image. The waterfall shows one immediately and replaces it as soon as the real decode
-    /// lands, so a quick preview is never treated as the finished answer.
+    /// The grid can show an embedded preview while it waits for a higher resolution image.
     public let isQuick: Bool
 
     public let metadata: PhotoMetadata?
@@ -215,14 +213,20 @@ public final class DecodedPreview {
 public enum PreviewDecoder {
     /// Very large TIFF-based raws can take gigabytes of scratch space even for
     /// a small output. Use the camera/editor's rendered frame for initial display.
-    static func largeRawPreview(url: URL, maxPixelSize: Int, network: Bool,
+    static func largeRawPreview(url: URL, maxPixelSize: Int, network: Bool, remote: MediaItem? = nil,
                                 shouldContinue: () -> Bool) throws -> DecodedPreview? {
+        guard url.pathExtension.lowercased() == "dng" else { return nil }
+        let edge = min(MediaLimits.previewSide, maxPixelSize)
         var detail: DNGDetail?
-        guard url.pathExtension.lowercased() == "dng",
-              let hit = try RawPreviewExtractor.extract(url: url, maxPixelSize: min(MediaLimits.previewSide, maxPixelSize),
-                 minimumEdge: 320, network: network, largeDetailOnly: true, onTiledDNG: { detail = $0 },
-                 shouldContinue: shouldContinue)
-        else { return nil }
+        let result: ThumbnailResult?
+        if let remote {
+            result = try RawPreviewExtractor.extract(remote, store: .shared, maxPixelSize: edge, minimumEdge: 320,
+                largeDetailOnly: true, onTiledDNG: { detail = $0 }, shouldContinue: shouldContinue)
+        } else {
+            result = try RawPreviewExtractor.extract(url: url, maxPixelSize: edge, minimumEdge: 320, network: network,
+                largeDetailOnly: true, onTiledDNG: { detail = $0 }, shouldContinue: shouldContinue)
+        }
+        guard let hit = result else { return nil }
         let original = hit.sourceDimensions.map { CGSize(width: $0.width, height: $0.height) }
         guard shouldContinue() else { throw CancellationError() }
         let improved = maxPixelSize > max(hit.image.width, hit.image.height)
@@ -255,14 +259,14 @@ public enum PreviewDecoder {
     /// even when a JPEG has been renamed to a camera extension.
     static func readPrimary(url: URL, edge: Int, network: Bool, thumbnail: Bool, alreadyInspected: Bool = false,
                             shouldContinue: @escaping () -> Bool) throws -> (preview: DecodedPreview, bytesRead: Int) {
-        let limit = network ? (thumbnail ? 32 : 512) * 1024 * 1024 : Int(MediaLimits.photoBytes)
+        let limit = MediaLimits.readByteLimit(network: network, thumbnail: thumbnail)
         let file = try PreviewFile(url: url, byteLimit: limit, needed: shouldContinue)
         if network { _ = fcntl(file.fd, F_RDAHEAD, 0) }
         let ext = url.pathExtension.lowercased()
         var isolate = alreadyInspected || file.length > ThumbnailDecoder.maximumBufferedSourceBytes ||
             ThumbnailDecoder.rawExtensions.contains(ext) || file.format == .tiff
         if !isolate, ImageDecodeWorker.isAvailable, file.length > ThumbnailDecoder.networkReadBudget,
-           ["jpg", "jpeg", "jfif", "png"].contains(ext) {
+           ["jpg", "jpeg", "jpe", "jfif", "png"].contains(ext) {
             isolate = try file.inspectHeader()
         }
         if isolate, ImageDecodeWorker.isAvailable {

@@ -248,6 +248,66 @@ final class LiveRefreshTests: WallTestCase {
         XCTAssertTrue(spin(seconds: 4) { !session.waitingForNetworkMount && !session.isLoading && !session.items.isEmpty })
     }
 
+    @MainActor
+    func testReturnedShareClearsOfflineStatusWhenTheWallRecoversAutomatically() throws {
+        let browser = BrowserController()
+        let window = try XCTUnwrap(browser.window)
+        window.orderBack(nil)
+        defer { window.orderOut(nil) }
+        var mounted = [library.browsingPath]
+        browser.session.mountedNetworkPaths = { mounted }
+        browser.switchMode(.grid)
+        browser.open(library)
+        XCTAssertTrue(spin { !browser.scanning && !browser.session.items.isEmpty })
+        let photo = try XCTUnwrap(browser.session.items.first(where: \.isPhoto))
+        mounted = []
+        browser.session.refresh(trustingCache: false)
+        let disconnected = L("网络共享已断开，请在访达中重新连接。")
+        XCTAssertEqual(browser.statusTextForTesting, disconnected)
+        // The empty-state heading uses the same text. Only the status label repeats it in a tooltip.
+        func findLabel(in view: NSView) -> NSTextField? {
+            if let label = view as? NSTextField, label.stringValue == disconnected,
+               label.toolTip == disconnected { return label }
+            for child in view.subviews {
+                if let label = findLabel(in: child) { return label }
+            }
+            return nil
+        }
+        let label = try XCTUnwrap(findLabel(in: XCTUnwrap(window.contentView)))
+        XCTAssertFalse(label.isHiddenOrHasHiddenAncestor)
+        XCTAssertEqual(label.textColor, .systemRed)
+        mounted = [library.browsingPath]
+        // No manual refresh or mount notification. Let the recovery timer do the work.
+        XCTAssertTrue(spin(seconds: 5) {
+            guard !browser.scanning, !browser.session.waitingForNetworkMount,
+                  let index = browser.session.index(of: photo.url) else { return false }
+            return browser.gridController.thumbnail(at: index) != nil
+        })
+        XCTAssertNil(browser.session.loadError)
+        XCTAssertTrue(browser.statusTextForTesting.isEmpty)
+        XCTAssertTrue(label.isHidden)
+        XCTAssertNil(label.toolTip)
+    }
+
+    func testSuccessfulRescanOfAnEmptyDirectoryClearsOnlyItsOwnError() throws {
+        let browser = BrowserController()
+        let folder = root.appendingPathComponent("Returning", isDirectory: true)
+        browser.open(folder)
+        XCTAssertTrue(spin { !browser.scanning && browser.session.loadError != nil })
+        XCTAssertTrue(browser.statusTextForTesting.hasPrefix(L("目录不可用：")))
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        browser.reloadFolder()
+        XCTAssertTrue(spin { !browser.scanning && browser.session.loadError == nil })
+        XCTAssertTrue(browser.session.items.isEmpty)
+        XCTAssertTrue(browser.statusTextForTesting.isEmpty)
+
+        browser.reloadFolder()
+        let failure = L("原位置已被占用，未覆盖任何文件")
+        browser.session.onStatus?(failure, .error)
+        XCTAssertTrue(spin { !browser.scanning })
+        XCTAssertEqual(browser.statusTextForTesting, failure)
+    }
+
     func testOnlyLocalNavigationCanBorrowASlotFromAStalledShare() {
         let share = "/Volumes/Archive"
         let remote = URL(fileURLWithPath: share, isDirectory: true)
@@ -274,19 +334,43 @@ final class LiveRefreshTests: WallTestCase {
         browser.reloadFolder()
         XCTAssertTrue(browser.session.waitingForNetworkMount)
         XCTAssertFalse(browser.scanning)
+        XCTAssertEqual(browser.statusTextForTesting, L("网络共享已断开，请在访达中重新连接。"))
         mounts = [library.path]
         browser.reloadFolder()
         XCTAssertTrue(spin { !browser.scanning && browser.session.totalUnfilteredCount > 0 })
         XCTAssertFalse(browser.session.waitingForNetworkMount)
         XCTAssertTrue(browser.session.selection.isEmpty)
+        XCTAssertTrue(browser.statusTextForTesting.isEmpty)
+    }
+
+    func testNetworkTimeoutRetriesButPolicyLimitsAndCancellationDoNot() throws {
+        let key = DirectoryIndexCache.freshnessKey
+        let defaults = BrowserStorage.defaults
+        let prior = defaults.object(forKey: key)
+        defaults.set(60, forKey: key)
+        let cache = DirectoryIndexCache.shared
+        defer { defaults.set(prior, forKey: key); cache.invalidateDirectory(library) }
+        let files = try MediaEnumerator.scan(library)
+        cache.store(DirectoryIndexCache.prepareEntry(files, for: library, volume: .network))
+        let session = BrowserSession()
+        session.load(library)
+        XCTAssertEqual(session.volume, .network)
+        var batches: [Set<URL>] = []
+        session.onNetworkRecovery = { batches.append($0) }
+        session.networkReadFailed(files[0].url, error: MediaLimits.Limit.timedOut)
+        session.networkReadFailed(files[1].url, error: MediaLimits.Limit.readBudget)
+        session.networkReadFailed(files[2].url, error: CancellationError())
+        session.refresh()
+        XCTAssertTrue(spin { !session.isLoading })
+        XCTAssertEqual(batches, [[files[0].url]])
     }
 
     func testNetworkRecoveryCoalescesFailedFilesAndStopsOnNavigation() throws {
         let key = DirectoryIndexCache.freshnessKey
-        let saved = UserDefaults.standard.object(forKey: key)
-        UserDefaults.standard.set(60, forKey: key)
+        let saved = BrowserStorage.defaults.object(forKey: key)
+        BrowserStorage.defaults.set(60, forKey: key)
         let cache = DirectoryIndexCache.shared
-        defer { UserDefaults.standard.set(saved, forKey: key); cache.invalidateDirectory(library) }
+        defer { BrowserStorage.defaults.set(saved, forKey: key); cache.invalidateDirectory(library) }
         let files = try MediaEnumerator.scan(library)
         cache.store(DirectoryIndexCache.prepareEntry(files, for: library, volume: .network))
         let session = BrowserSession()
@@ -623,6 +707,51 @@ final class LiveRefreshTests: WallTestCase {
         XCTAssertTrue(session.items.isEmpty)
     }
 
+    @MainActor
+    func testDirectoryEventDuringWriteInvalidatesEvenWhenNavigatingAway() throws {
+        let operations = FileOperations(trashDirectory: root)
+        let browser = BrowserController(fileOperations: operations)
+        defer { browser.window?.orderOut(nil) }
+        browser.open(library)
+        let cache = DirectoryIndexCache.shared
+        XCTAssertTrue(spin { !browser.scanning && cache.memorySnapshot(for: self.library) != nil })
+        let gate = DispatchSemaphore(value: 0)
+        let other = try makeFolder("Another")
+        operations.performEdit({
+            _ = gate.wait(timeout: .now() + 5)
+            return other
+        }, completion: { _ in })
+        defer { gate.signal() }
+        let added = library.appendingPathComponent("outside.raw")
+        try Data([1]).write(to: added)
+        XCTAssertTrue(spin(seconds: 3) { cache.memorySnapshot(for: self.library) == nil })
+        XCTAssertTrue(operations.hasPendingWrites)
+        browser.open(other)
+        XCTAssertTrue(spin { !browser.scanning })
+        browser.open(library)
+        XCTAssertTrue(spin { !browser.scanning && browser.session.index(of: added) != nil })
+    }
+
+    func testRemovalDuringAnActiveScanAlwaysRequiresANewSnapshot() throws {
+        let session = BrowserSession()
+        session.load(library)
+        XCTAssertTrue(spin { !session.isLoading })
+        let first = try XCTUnwrap(session.items.first(where: \.isPhoto))
+        var scans = 0
+        session.onStatus = { _, kind in if kind == .directory { scans += 1 } }
+        session.refresh(forceRescan: true)
+        try fm.removeItem(at: first.url)
+        session.forget([first.url])
+        var stale = false
+        session.onChange = { [weak session] in
+            if session?.index(of: first.url) != nil { stale = true }
+        }
+        XCTAssertTrue(spin { !session.isLoading })
+        XCTAssertFalse(stale)
+        XCTAssertEqual(scans, 2)
+        XCTAssertNil(session.index(of: first.url))
+    }
+
     func testUnrelatedPendingWriteDoesNotSwallowCurrentFolderEvents() throws {
         let operations = FileOperations(trashDirectory: root)
         let browser = BrowserController(fileOperations: operations)
@@ -663,11 +792,11 @@ final class LiveRefreshTests: WallTestCase {
     func testAFileAddedWhileBrowsingShowsUpWithoutManualRefresh() throws {
         let folder = try makeFolder("freshness")
         try writeJPEG(folder.appendingPathComponent("first.jpg"), width: 64, height: 64)
-        let previous = UserDefaults.standard.object(forKey: DirectoryIndexCache.freshnessKey)
-        UserDefaults.standard.set(600, forKey: DirectoryIndexCache.freshnessKey)
+        let previous = BrowserStorage.defaults.object(forKey: DirectoryIndexCache.freshnessKey)
+        BrowserStorage.defaults.set(600, forKey: DirectoryIndexCache.freshnessKey)
         addTeardownBlock {
-            if let previous { UserDefaults.standard.set(previous, forKey: DirectoryIndexCache.freshnessKey) }
-            else { UserDefaults.standard.removeObject(forKey: DirectoryIndexCache.freshnessKey) }
+            if let previous { BrowserStorage.defaults.set(previous, forKey: DirectoryIndexCache.freshnessKey) }
+            else { BrowserStorage.defaults.removeObject(forKey: DirectoryIndexCache.freshnessKey) }
         }
 
         let browser = BrowserController()

@@ -41,6 +41,132 @@ final class MediaLimitTests: WallTestCase {
         return data
     }
 
+    // Synthetic DNG 1.7 with a JPEG cover and two tiled LinearRaw planes.
+    // The 256×256 16-bit RGB JPEG XL tile was encoded losslessly from a
+    // constant (39000, 22000, 10000) PPM. No camera files or tools are needed.
+    private func tiledDNG() throws -> (bytes: Data, tileBytes: Int) {
+        let tile = try XCTUnwrap(Data(base64Encoded: "AAAADEpYTCANCocKAAAAFGZ0eXBqeGwgAAAAAGp4bCAAAAAJanhsbAoAAAC8anhsY/8Kf/ADCQgEAQCgAitZkYKCwr1LAOdKy15xCoByBufL8g/4gDT+fb4j6QQQwHPwDAag2vV8YnV8873yA4AG/EYHwAO+Tg4YkIMVAKiJMT/Ez8eQ55dvEJu/8z25Ef84HwWUocvP/FlIge0bY3DBxrgxaGOw3rgHAPSy7CC/mrSazkE+QfLgNibaYoAfaCGAQ4p49pagePaWoHj2lqDyZ3DSw3nuoXgxMt8FMTLfBTEy3wW8Yg=="))
+        let header = 512 * 1024
+        var bytes = Data(repeating: 0, count: header + 512 * tile.count)
+        func put<T: FixedWidthInteger>(_ word: T, at pos: Int) {
+            withUnsafeBytes(of: word.littleEndian) { bytes.replaceSubrange(pos..<(pos+$0.count), with: $0) }
+        }
+        typealias Tag = (UInt16, UInt16, UInt32, UInt32)
+        func table(_ offset: Int, _ tags: [Tag]) {
+            put(UInt16(tags.count), at: offset)
+            for (i, t) in tags.enumerated() {
+                let p = offset + 2 + 12*i
+                put(t.0, at: p); put(t.1, at: p+2); put(t.2, at: p+4); put(t.3, at: p+8)
+            }
+        }
+        let cover = try Data(contentsOf: writeJPEG(root.appendingPathComponent("cover.jpg"), width: 128, height: 64))
+        put(UInt32(0x002a4949), at: 0); put(UInt32(8), at: 4)
+        for i in 0..<3 {
+            put(UInt16(8), at: 1000+2*i); put(UInt16(16), at: 1010+2*i)
+            put(UInt32(1), at: 1230+8*i); put(UInt32(1), at: 1234+8*i)
+        }
+        put(UInt32(400), at: 1024); put(UInt32(650), at: 1028)
+        let model = Data("RawGlance test\0".utf8)
+        bytes.replaceSubrange(1100..<(1100+model.count), with: model)
+        for i in 0..<9 {
+            put(Int32(i % 4 == 0 ? 100 : 0), at: 1140+i*8); put(Int32(100), at: 1144+i*8)
+        }
+        bytes.replaceSubrange(1400..<(1400+cover.count), with: cover)
+        table(8, [(254,4,1,1), (256,4,1,128), (257,4,1,64), (258,3,3,1000),
+                  (259,3,1,7), (262,3,1,6), (273,4,1,1400), (274,3,1,1), (277,3,1,3),
+                  (278,4,1,64), (279,4,1,UInt32(cover.count)), (284,3,1,1), (330,4,2,1024),
+                  (50706,1,4,0x701), (50707,1,4,0x401), (50708,2,UInt32(model.count),1100),
+                  (50721,10,9,1140), (50728,5,3,1230), (50778,3,1,21)])
+        for (p, width, offsets, start) in [(400,8192,4096,header), (650,2048,9200,12288)] {
+            let count = width / 256 * (width / 512)
+            let lengths = offsets + count*4
+            table(p, [(254,4,1,p == 400 ? 0 : 1), (256,4,1,UInt32(width)), (257,4,1,UInt32(width/2)),
+                      (258,3,3,1010), (259,3,1,52546), (262,3,1,34892), (277,3,1,3),
+                      (284,3,1,1), (322,4,1,256), (323,4,1,256),
+                      (324,4,UInt32(count),UInt32(offsets)), (325,4,UInt32(count),UInt32(lengths)),
+                      (50717,4,1,65535)])
+            for i in 0..<count {
+                let offset = start + i * tile.count
+                put(UInt32(offset), at: offsets + i*4)
+                put(UInt32(tile.count), at: lengths + i*4)
+                bytes.replaceSubrange(offset..<(offset+tile.count), with: tile)
+            }
+        }
+        return (bytes, tile.count)
+    }
+
+    func testDNGOverviewAndPatchUseOnlySelectedTilesAndRejectObsoleteFiles() throws {
+        let fixture = try tiledDNG()
+        let url = root.appendingPathComponent("synthetic.dng")
+        try fixture.bytes.write(to: url)
+        let detail = try XCTUnwrap(DNGDetail(head: fixture.bytes.prefix(512 * 1024),
+                                            length: fixture.bytes.count, sensor: CGSize(width: 8192, height: 4096)))
+        let overview = try XCTUnwrap(detail.overviewImage(edge: 1024))
+        XCTAssertEqual(overview.width, 1024)
+        XCTAssertEqual(overview.height, 512)
+        let item = try XCTUnwrap(MediaEnumerator.scan(root).first { $0.url == url })
+        let viewport = CGRect(x: 6000, y: 1450, width: 860, height: 700)
+        let region = try XCTUnwrap(detail.region(around: viewport))
+        XCTAssertTrue(region.contains(viewport))
+        let patch = try XCTUnwrap(detail.read(item, around: viewport, shouldContinue: { true }))
+        XCTAssertEqual(patch.pixels, region)
+        XCTAssertEqual(patch.image.width, Int(region.width))
+        XCTAssertEqual(patch.image.height, Int(region.height))
+        let cells = Int(region.width / 256) * Int(region.height / 256)
+        XCTAssertEqual(patch.bytesRead, cells * fixture.tileBytes)
+        XCTAssertLessThanOrEqual(cells, 96)
+        XCTAssertLessThan(patch.bytesRead, fixture.bytes.count)
+        XCTAssertEqual(try Data(contentsOf: url), fixture.bytes)
+        var polls = 0
+        XCTAssertThrowsError(try detail.read(item, around: viewport) {
+            polls += 1
+            return polls < 3
+        }) { XCTAssertTrue($0 is CancellationError) }
+        try fixture.bytes.write(to: url, options: .atomic)
+        XCTAssertNil(try detail.read(item, around: viewport, shouldContinue: { true }))
+    }
+
+    func testBigEndianEightBitTIFFRejectsStripGapsAndBadICCProfile() throws {
+        let url = root.appendingPathComponent("big-endian.tif")
+        var data = Data(repeating: 0, count: 8192 + 16*8*3)
+        func put<T: FixedWidthInteger>(_ value: T, _ pos: Int) {
+            withUnsafeBytes(of: value.bigEndian) { data.replaceSubrange(pos..<(pos+$0.count), with: $0) }
+        }
+        let profile = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB)?.copyICCData()) as Data
+        XCTAssertLessThan(profile.count, 8192-512)
+        data.replaceSubrange(512..<(512+profile.count), with: profile)
+        put(UInt32(0x4d4d002a), 0); put(UInt32(8), 4)
+        let fields: [(UInt16, UInt16, UInt32, UInt32)] = [
+            (256,4,1,16), (257,4,1,8), (258,3,3,200), (259,4,1,1), (262,4,1,2),
+            (273,4,2,216), (274,4,1,6), (277,4,1,3), (278,4,1,4), (279,4,2,224),
+            (34675,7,UInt32(profile.count),512)]
+        put(UInt16(fields.count), 8)
+        for (i, t) in fields.enumerated() {
+            let p = 10 + i*12
+            put(t.0,p); put(t.1,p+2); put(t.2,p+4); put(t.3,p+8)
+        }
+        for i in 0..<3 { put(UInt16(8),200+i*2) }
+        put(UInt32(8192),216); put(UInt32(8192+192),220)
+        put(UInt32(192),224); put(UInt32(192),228)
+        for i in 0..<128 { data[8192+i*3+(i < 64 ? 0 : 2)] = 255 }
+        func load() throws -> DecodedPreview? {
+            try data.write(to: url)
+            return try StripTIFF.decode(try PreviewFile(url: url, needed: { true }),
+                                        edge: 512, network: true, thumbnail: true)
+        }
+        let good = try XCTUnwrap(load())
+        XCTAssertEqual(good.image.width, 8)
+        XCTAssertEqual(good.image.height, 16)
+        let left = try XCTUnwrap(averageOfQuadrant(good.image, column: 0, row: 0))
+        let right = try XCTUnwrap(averageOfQuadrant(good.image, column: 1, row: 0))
+        XCTAssertGreaterThan(abs(left.red - right.red), 150)
+        put(UInt32(8192+193),220)
+        XCTAssertNil(try load())
+        put(UInt32(8192+192),220)
+        data.resetBytes(in: 512..<(512+profile.count))
+        XCTAssertNil(try load())
+    }
+
     @MainActor
     func testRenderedPanoramaUsesRealAspectAndClippedTileBoundaries() throws {
         let url = root.appendingPathComponent("wide.dng")
@@ -110,6 +236,25 @@ final class MediaLimitTests: WallTestCase {
 }
 
 extension MediaLimitTests {
+    @MainActor
+    func testPanelCanUseAWallTileWithoutReopeningAnUnavailableOriginal() throws {
+        let item = try XCTUnwrap(MediaEnumerator.scan(library).first(where: \.isPhoto))
+        let image = try PreviewDecoder.decode(url: item.url, maxPixelSize: 1536).image
+        let cache = ThumbnailCache(root: root.appendingPathComponent("panel-cache"))
+        cache.store(.init(url: item.url, pixelSize: 1536, image: image, stamp: item.version))
+        cache.flush()
+        try fm.removeItem(at: item.url)
+        let loader = AuxiliaryPreview(disk: cache) { _,_,_,_ in
+            XCTFail("缓存命中不能再次打开原件")
+            throw POSIXError(.EIO)
+        }
+        var panel: CGImage?
+        loader.load(item, edge: 1024, volume: .network) { panel = $0 }
+        XCTAssertTrue(spin(seconds: 2) { panel != nil })
+        XCTAssertEqual(panel?.width, 1024)
+        XCTAssertNil(cache.scaledWallImage(for: item, edge: 2048))
+    }
+
     @MainActor
     func testPanelReadYieldsToLocalAndRejectsLateVersionOrUnneededRead() throws {
         let items = try MediaEnumerator.scan(library).filter(\.isPhoto)
@@ -243,6 +388,20 @@ extension MediaLimitTests {
 }
 
 extension MediaLimitTests {
+    func testWorkerExitCodesAndByteBudgets() throws {
+        try ImageDecodeWorker.validateExit(0)
+        for (code, error) in [(65, MediaLimits.Limit.photo), (66, .automatic), (67, .memory), (69, .readBudget)] {
+            XCTAssertThrowsError(try ImageDecodeWorker.validateExit(Int32(code))) {
+                XCTAssertEqual($0 as? MediaLimits.Limit, error)
+            }
+        }
+        XCTAssertThrowsError(try ImageDecodeWorker.validateExit(68)) { XCTAssertEqual(($0 as? POSIXError)?.code, .EIO) }
+        XCTAssertThrowsError(try ImageDecodeWorker.validateExit(9)) { XCTAssertEqual(($0 as? CocoaError)?.code, .fileReadCorruptFile) }
+        XCTAssertEqual(MediaLimits.readByteLimit(network: true, thumbnail: true), 32 << 20)
+        XCTAssertEqual(MediaLimits.readByteLimit(network: true, thumbnail: false), 512 << 20)
+        XCTAssertEqual(MediaLimits.readByteLimit(network: false, thumbnail: true), Int(MediaLimits.photoBytes))
+    }
+
     func testDimensionsFileSizeAndMalformedWorkerFramesAreRejectedWithoutAllocation() throws {
         XCTAssertTrue(MediaLimits.accepts(width: 40_000, height: 12_800))
         XCTAssertTrue(MediaLimits.accepts(width: 131_072, height: 1))
@@ -263,6 +422,38 @@ extension MediaLimitTests {
         try handle.close()
         XCTAssertThrowsError(try PreviewDecoder.decode(url: huge, maxPixelSize: 100))
         XCTAssertThrowsError(try ThumbnailDecoder.decode(url: huge, maxPixelSize: 100, knownFileSize: 1))
+    }
+
+    func testRAFReportsOrientedPreviewDimensionsNotTheDownscaledThumbnail() throws {
+        let jpeg = library.appendingPathComponent("Photo1.jpg")
+        let source = try XCTUnwrap(CGImageSourceCreateWithURL(jpeg as CFURL, nil))
+        let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        let bytes = NSMutableData()
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithData(bytes, "public.jpeg" as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, image, [kCGImagePropertyOrientation: 6] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        var raf = Data(repeating: 0, count: 128)
+        let magic = "FUJIFILMCCD-RAW ".utf8
+        raf.replaceSubrange(0..<magic.count, with: magic)
+        withUnsafeBytes(of: UInt32(128).bigEndian) { raf.replaceSubrange(84..<88, with: $0) }
+        withUnsafeBytes(of: UInt32(bytes.length).bigEndian) { raf.replaceSubrange(88..<92, with: $0) }
+        raf.append(bytes as Data)
+        let url = root.appendingPathComponent("test.raf")
+        try raf.write(to: url)
+        let frame = try XCTUnwrap(ThumbnailDecoder.decodeQuickly(url: url, maxPixelSize: 512, minimumEdge: 320))
+        XCTAssertEqual(frame.image.height, 512)
+        XCTAssertEqual(frame.sourceDimensions?.width, image.height)
+        XCTAssertEqual(frame.sourceDimensions?.height, image.width)
+        XCTAssertLessThan(frame.image.width, image.height)
+    }
+
+    func testJPEGStandaloneMarkersDoNotEatTheFollowingSegmentLength() {
+        let data = Data([0xff,0xd8, 0xff,0x01, 0xff,0xd1, 0xff,0xe1,0,4,0,0, 0xff,0xda,0,2])
+        XCTAssertEqual(ThumbnailDecoder.jpegHeaderLength(data), 12)
+        let properties: [CFString: Any] = [kCGImagePropertyOrientation: 8,
+            kCGImagePropertyPixelWidth: 6000, kCGImagePropertyPixelHeight: 4000]
+        XCTAssertEqual(ThumbnailDecoder.dimensions(properties)?.width, 4000)
+        XCTAssertEqual(ThumbnailDecoder.dimensions(properties)?.height, 6000)
     }
 
     func testSonyTypeHintSurvivesTheDescriptorBoundaryAndStaysScopedToARW() throws {
@@ -347,6 +538,39 @@ extension MediaLimitTests {
         let head = try file.readPrefix(upTo: 256 * 1024)
         XCTAssertNil(try RawPreviewExtractor.fullSizeARWPreview(head: head, file: file, edge: 960))
         XCTAssertEqual(file.bytesRead, head.count)
+    }
+
+    func testNetworkJPEGProbesLateDimensionsBeforeReadingTheEntireTail() throws {
+        let url = root.appendingPathComponent("late-sof.jpg")
+        var prefix = Data([0xff, 0xd8])
+        for _ in 0..<2 {
+            prefix.append(contentsOf: [0xff, 0xef, 0xff, 0xfc])
+            prefix.append(Data(repeating: 0, count: 65_530))
+        }
+        // SOF0 after two APP segments and a standalone TEM. Dimensions exceed
+        // the pixel limit. If the pipeline reads the multi-MiB tail first,
+        // cancellation wins instead and no limit error reaches the caller.
+        var oversized = prefix
+        oversized.append(contentsOf: [0xff, 0x01, 0xff, 0xc0, 0, 17, 8, 0x32, 1, 0x9c, 0x40,
+                                      3, 1, 34, 0, 2, 17, 1, 3, 17, 1])
+        oversized.append(Data(repeating: 0, count: 3 * 1024 * 1024))
+        try oversized.write(to: url)
+        var probes = 0
+        XCTAssertThrowsError(try ThumbnailDecoder.decode(url: url, maxPixelSize: 256,
+            readBudget: ThumbnailDecoder.networkReadBudget, network: true,
+            shouldContinue: { probes += 1; return probes < 8 })) { error in
+            guard case MediaLimits.Limit.photo = error else { return XCTFail("应在读完文件前拒绝越界尺寸，实际为 \(error)") }
+        }
+        let original = try writeJPEG(root.appendingPathComponent("landscape.jpg"))
+        var normal = prefix
+        normal.append(try Data(contentsOf: original).dropFirst(2))
+        normal.append(Data(repeating: 0, count: 512 * 1024))
+        try normal.write(to: url)
+        let preview = try ThumbnailDecoder.decode(url: url, maxPixelSize: 256,
+            readBudget: ThumbnailDecoder.networkReadBudget, network: true)
+        XCTAssertEqual(preview.bytesRead, normal.count)
+        XCTAssertEqual(preview.image.width, 256)
+        XCTAssertEqual(preview.sourceDimensions?.width, 1200)
     }
 
     func testLargeJPEGChoosesWorkerFromHeaderAndOrdinaryPhotoReusesIt() throws {

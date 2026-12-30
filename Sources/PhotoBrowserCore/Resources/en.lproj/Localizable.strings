@@ -233,6 +233,7 @@
 "已清理「%@」的缓存" = "Cleared cache for “%@”";
 "已移到废纸篓 %@ 项，可按 ⌘Z 放回" = "Items moved to Trash · %@. Press ⌘Z to put them back.";
 "已移动 %@ 项" = "Items moved: %@";
+"已选 %@" = "%@ selected";
 "已选 %@ / %@ 项" = "%@ of %@ selected";
 "已选 %@ 个项目" = "%@ items selected";
 "帧尺寸" = "Frame Size";
@@ -417,8 +418,8 @@
 "检查实况" = "Check Live Photo";
 "检查实况（%@）" = "Check Live Photo (%@)";
 "欢迎使用 RawGlance" = "Welcome to RawGlance";
-"正在%@ %@：%@" = "%@ %@ — %@";
-"正在%@ %@：%@%@" = "%@ %@ — %@%@";
+"正在拷贝 %@：%@%@" = "Copying %@ — %@%@";
+"正在移动 %@：%@%@" = "Moving %@ — %@%@";
 "正在%@…" = "%@ in progress…";
 "正在删除 %@：%@" = "Deleting %@ — %@";
 "正在取消…" = "Canceling…";
@@ -675,3 +676,68 @@
 "已达到本次预览的读取上限" = "The read limit for this preview was reached";
 "原图 %@（%@） · 网络取样 %@ px" = "Original %@ (%@) · Network sample %@ px";
 "无法计算总大小" = "Unable to calculate total size";
+
+/* SSH library */
+"实验室" = "Labs";
+"SSH 主机" = "SSH host";
+"远程文件夹" = "Remote folder";
+"请输入 SSH 主机别名或用户名@主机，端口请在 SSH 配置中设置。" = "Enter an SSH alias or user@host. Set the port in your SSH configuration.";
+"请输入 NAS 上的完整文件夹路径，例如 /volume1/Photos。" = "Enter the absolute path on the NAS, such as /volume1/Photos.";
+"SSH 连接失败，请先在终端确认主机身份并配置免密登录。" = "SSH connection failed. Verify the host in Terminal and set up passwordless login.";
+"NAS 无法启动只读助手。请确认通过 SSH 可以运行 Python 3.8 或更新版本的 python3 命令。" = "The NAS could not start the read-only helper. Check that python3 runs Python 3.8 or later over SSH.";
+"无法读取 NAS 上的文件，请检查远程路径和读取权限。" = "Cannot read the file on the NAS. Check the remote path and read permissions.";
+"SSH 响应超时，请检查连接后重试。" = "SSH timed out. Check the connection and try again.";
+"无法识别 NAS 返回的图库数据。" = "The NAS returned invalid library data.";
+
+"远程图库" = "Remote Libraries";
+"添加远程图库…" = "Add Remote Library…";
+"添加远程图库" = "Add Remote Library";
+"编辑远程图库" = "Edit Remote Library";
+"图库名称" = "Library name";
+"测试并保存" = "Test and Save";
+"移除" = "Remove";
+"移除远程图库？" = "Remove Remote Library?";
+"仅从本机移除「%@」的连接设置。NAS 上的文件不受影响。" = "Only the connection settings for “%@” will be removed from this Mac. Files on the NAS will stay intact.";
+"请输入不含斜杠的图库名称，最多 80 个字符。" = "Enter a library name with up to 80 characters and no slashes.";
+"已有同名图库或相同的 SSH 目录。" = "This library name or SSH folder is already in use.";
+"SSH 图库不可用，请检查实验室设置。" = "SSH library unavailable. Check the Labs settings.";
+"SSH 图库为只读模式" = "SSH libraries are read-only";
+"原件超过 SSH 单次读取上限（512 MiB）" = "This original exceeds the SSH transfer limit of 512 MiB.";
+"远程目录或文件已更改，请重新读取。" = "The remote folder or file changed. Reload to continue.";
+
+/* SSH file management */
+"SSH 远程图库" = "SSH libraries";
+"不能把文件夹放入自身或其子文件夹。" = "A folder cannot be placed inside itself or a subfolder.";
+"仅支持同一图库、同一存储卷内的整理。" = "Choose a destination in the same library and on the same volume.";
+"使用 Mac 已信任的 SSH 主机和免密登录。NAS 需要 Python 3.8 或更新版本。保存前只检查目录读取权限。" = "Use a trusted SSH host with passwordless login and Python 3.8 or later. Saving checks read access only.";
+"允许文件整理" = "Allow organizing";
+"可以在图库内新建文件夹、改名、移动和拷贝。移到图库废纸篓的项目仍占用 NAS 空间，可放回原处。" = "Create folders, rename, move and copy items within this library. Items in Library Trash still use NAS space and can be put back.";
+"可以浏览和导出原件到 Mac，不会更改 NAS 上的文件。" = "Browse and export originals to your Mac without changing files on the NAS.";
+"可整理" = "Organize";
+"名称或路径无效，不能使用隐藏名称或跳出图库。" = "Invalid name or path. Hidden names and paths outside the library are unavailable.";
+"图库废纸篓" = "Library Trash";
+"图库废纸篓…" = "Library Trash…";
+"图库废纸篓为空" = "Library Trash is empty";
+"图库根目录已变化，请在设置中重新验证。" = "The library root changed. Verify it again in Settings.";
+"导出" = "Export";
+"导出原件到 Mac…" = "Export Originals to Mac…";
+"将 %@ 个原件拷贝到本机或直连硬盘。同名文件自动加序号。" = "Copy %@ originals to the Mac or a directly attached drive. Duplicate names are numbered.";
+"将选中的 %@ 项移到图库废纸篓？" = "Move %@ selected items to Library Trash?";
+"已拷贝 %@ 项，请在同一图库中粘贴" = "Copied %@ items. Paste within this library.";
+"文件夹过大或层级过深，请分批整理。" = "The folder is too large or too deeply nested. Work in smaller batches.";
+"文件操作失败，请检查存储和权限。" = "File operation failed. Check storage and permissions.";
+"无法处理链接、特殊文件或受保护的目录。" = "Links, special files and protected folders cannot be processed.";
+"无法安全使用图库废纸篓，未删除原件。" = "Library Trash is unavailable. The original was kept.";
+"无法确认操作结果，已停止。请重新读取并核对原位置和目标位置。" = "Could not confirm the result. Stopped. Reload and check both the source and destination.";
+"无需挂载 SMB。图库默认只读，可单独开启文件整理。" = "No SMB mount required. Libraries are read-only by default. Enable organizing per library.";
+"有 %@ 条记录无法核实，已保留在 NAS 上。" = "%@ unverified entries were left on the NAS.";
+"此存储卷不支持防覆盖操作，已停止。" = "Stopped. This volume cannot prevent overwriting.";
+"没有权限执行此操作。" = "Permission denied.";
+"目标位置已有同名项目，未覆盖。" = "An item with this name already exists. Nothing was overwritten.";
+"目标空间或配额不足。" = "Insufficient disk space or quota at the destination.";
+"移到图库废纸篓" = "Move to Library Trash";
+"访问模式" = "Access";
+"请选择 Mac 本机或直连硬盘上的文件夹。" = "Choose a folder on this Mac or a directly attached drive.";
+"请重新读取文件夹后再整理。" = "Reload the folder before organizing items.";
+"选中的文件夹会连同所有内容一起移入，可从图库废纸篓放回。" = "Selected folders will move with all their contents. You can put them back from Library Trash.";
+"项目保留在 NAS 上。放回原处时不会覆盖同名文件。" = "Items stay on the NAS. Putting them back never overwrites a file with the same name.";

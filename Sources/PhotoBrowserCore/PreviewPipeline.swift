@@ -306,9 +306,10 @@ public final class PreviewPipeline {
         reads[key] = permit
         let remote = network
         if remote { networkReads.insert(key) }
-        let stamp: MediaVersion?
-        if case .items(let items) = listing { stamp = items[key.index].version }
-        else { stamp = nil }
+        let item: MediaItem?
+        if case .items(let items) = listing { item = items[key.index] }
+        else { item = nil }
+        let stamp = item?.version
         inFlight.insert(key)
         if isForeground { foregroundKeys.insert(key) } else { backgroundCount += 1 }
         (isForeground ? foreground : prefetch).async { [weak self] in
@@ -316,7 +317,19 @@ public final class PreviewPipeline {
             let result: Result<DecodedPreview, Error> = ImageDecodeWorker.request(visible: isForeground) {
                 guard permit.active else { throw CancellationError() }
                 let frame: DecodedPreview
-                if remote { frame = try networkDecoder(url, key.pixels) { permit.active } }
+                if url.isSSHLibrary {
+                    guard let item, let stamp else { throw SSHLibraryError.removed }
+                    // Large tiled DNGs can exceed the full-file budget. Keep their
+                    // overview and subsequent detail patches on range reads.
+                    if item.kind == .raw, item.size > ThumbnailDecoder.maximumBufferedSourceBytes,
+                       let large = try PreviewDecoder.largeRawPreview(url: url, maxPixelSize: key.pixels, network: true,
+                                                                     remote: item, shouldContinue: { permit.active }) {
+                        return large
+                    }
+                    return try SSHLibraryStore.shared.withOriginal(url, version: stamp, needed: { permit.active }) { local in
+                        try networkDecoder(local, key.pixels) { permit.active }
+                    }
+                } else if remote { frame = try networkDecoder(url, key.pixels) { permit.active } }
                 else if let decode { return try decode(url, key.pixels) }
                 else { frame = try PreviewDecoder.load(url: url, edge: key.pixels, network: false) { permit.active } }
                 guard permit.active else { throw CancellationError() }

@@ -80,6 +80,82 @@ final class ThumbnailCacheTests: XCTestCase {
                                     stamp: stamp)
     }
 
+    func testDelayedBadReadDoesNotRemoveANewerPublication() throws {
+        let cache = ThumbnailCache(root: cacheRoot)
+        defer { cache.closeTestDatabase() }
+        let key = ThumbnailCache.Key(url: photo, pixelSize: 128)
+        cache.store(try entry(pixelSize: 128))
+        cache.flush()
+        let stale = try XCTUnwrap(cache.registration(for: key))
+        // The old reader returns after a replacement has already committed.
+        cache.store(try entry(pixelSize: 128))
+        cache.flush()
+        let bytes = cache.allocatedBytes
+        cache.drop(stale)
+        cache.flush()
+        XCTAssertEqual(cache.allocatedBytes, bytes)
+        XCTAssertNotNil(cache.image(for: key))
+    }
+
+    func testRegistrationRequiresTheListedPathVersionAndSafeDimensions() throws {
+        let cache = ThumbnailCache(root: cacheRoot)
+        cache.store(try entry(pixelSize: 128))
+        cache.flush()
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(cache.databasePath, &db, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let key = ThumbnailCache.Key(url: photo, pixelSize: 128)
+        let small = ThumbnailCache.Key(url: photo, pixelSize: 64)
+        XCTAssertEqual(sqlite3_exec(db, "UPDATE cached_images SET source_width=9223372036854775807, source_height=13",
+                                    nil, nil, nil), SQLITE_OK)
+        XCTAssertNil(try XCTUnwrap(cache.image(for: key)).sourceDimensions)
+        XCTAssertEqual(sqlite3_exec(db, "UPDATE cached_images SET source_path='/another.jpg'", nil, nil, nil), SQLITE_OK)
+        XCTAssertNil(cache.image(for: key))
+        XCTAssertNil(cache.image(for: small))
+        XCTAssertFalse(cache.contains(key))
+        cache.store(try entry(pixelSize: 128))
+        cache.flush()
+        XCTAssertEqual(sqlite3_exec(db, "UPDATE cached_images SET source_version='unknown'", nil, nil, nil), SQLITE_OK)
+        XCTAssertNil(cache.image(for: key))
+    }
+
+    func testAlternateUnicodeSpellingInvalidatesBothKindsOfDiskCache() throws {
+        // appendingPathComponent normalizes both spellings before they reach the cache.
+        // A URL supplied by another application can retain its original percent encoding.
+        let nfc = try XCTUnwrap(URL(string: root.absoluteString + "Caf%C3%A9/"))
+        let nfd = try XCTUnwrap(URL(string: root.absoluteString + "Cafe%CC%81/"))
+        XCTAssertFalse(nfc.browsingPath.utf8.elementsEqual(nfd.browsingPath.utf8))
+        let index = DirectoryIndexCache(root: root.appendingPathComponent("Index"))
+        let cache = ThumbnailCache(root: cacheRoot)
+        let image = try makeImage(128)
+        let stamp = ThumbnailCache.stamp(of: photo)
+        for folder in [nfc, nfd] {
+            index.store([], for: folder)
+            _ = index.entryCount
+            let url = try XCTUnwrap(URL(string: folder.absoluteString + "img.jpg"))
+            cache.store(.init(url: url, pixelSize: 128, image: image, stamp: stamp))
+        }
+        cache.flush()
+        XCTAssertEqual(cache.cachedSubtree(of: nfc).count, 2)
+        XCTAssertEqual(cache.purgeSubtree(of: nfd).count, 2)
+        index.invalidateDirectory(nfd)
+        XCTAssertEqual(index.entryCount, 0)
+        XCTAssertEqual(cache.entryCount, 0)
+    }
+
+    func testFolderThumbnailCanUseSampleWithoutLoadingFullListingFromDisk() throws {
+        let index = DirectoryIndexCache(root: cacheRoot)
+        let images = try MediaEnumerator.scan(root).filter { $0.url == photo }
+        let now = try XCTUnwrap(DirectoryIndexCache.directoryModified(root))
+        index.store(images, for: root)
+        XCTAssertEqual(index.entryCount, 1)
+        let next = DirectoryIndexCache(root: cacheRoot)
+        next.storeFolderSample(images, for: root, directoryModified: now)
+        XCTAssertEqual(next.cachedFolderSample(for: root, directoryModified: now), images)
+        XCTAssertNil(next.memorySnapshot(for: root))
+        XCTAssertEqual(next.localSnapshot(for: root)?.items, images)
+    }
+
     func testInterruptedSchemaUpgradeKeepsExistingRowsAndFillsOnlyMissingColumns() throws {
         try FileManager.default.createDirectory(at: cacheRoot, withIntermediateDirectories: true)
         let path = cacheRoot.appendingPathComponent("thumbnails.sqlite").path
@@ -135,7 +211,7 @@ final class ThumbnailCacheTests: XCTestCase {
     }
 
     func testOversizedDiskPreferenceCannotOverflowTheByteBudget() {
-        let defaults = UserDefaults.standard
+        let defaults = BrowserStorage.defaults
         let key = ThumbnailCache.limitDefaultsKey
         let old = defaults.object(forKey: key)
         defer { defaults.set(old, forKey: key) }
@@ -352,6 +428,7 @@ final class ThumbnailCacheTests: XCTestCase {
 
     func testPartiallyWrittenJPEGIsAMissEvenWhenDimensionsMatch() throws {
         let cache = ThumbnailCache(root: cacheRoot)
+        defer { cache.closeTestDatabase() }
         cache.store(try entry(pixelSize: 384))
         cache.flush()
         let key = ThumbnailCache.Key(url: photo, pixelSize: 384)

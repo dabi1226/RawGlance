@@ -10,7 +10,9 @@ public enum MediaKind: String, CaseIterable, Codable, Sendable {
 
     /// True when the containing item can be shown on the canvas.
     /// Extensions are matched case-insensitively, without touching the filesystem.
-    private static let imageExtensions: Set<String> = ["jpg", "jpeg", "png", "heic", "heif", "gif", "bmp", "tif", "tiff", "webp", "avif", "jfif"]
+    private static let imageExtensions: Set<String> = [
+        "jpg", "jpeg", "jpe", "jfif", "png", "heic", "heif", "gif", "bmp", "tif", "tiff", "webp", "avif", "avifs"
+    ]
     private static let rawExtensions: Set<String> = ["dng", "cr2", "cr3", "nef", "arw", "raf", "rw2", "orf", "pef", "srw", "srw2"]
     /// Containers that AVFoundation and QuickTime Player open natively. These play in the app.
     private static let nativeVideoExtensions: Set<String> = ["mov", "mp4", "m4v", "qt"]
@@ -193,10 +195,15 @@ public enum MediaEnumerator {
 
     /// Checks that a directory can still be opened before using its cached listing.
     public static func verifyReadableDirectory(_ directory: URL) throws {
+        if directory.isSSHLibrary {
+            _ = try SSHLibraryStore.shared.scan(directory, limit: 1)
+            return
+        }
         close(try openDirectory(directory))
     }
 
     private static func openDirectory(_ directory: URL, noFollow: Bool = false) throws -> Int32 {
+        guard directory.isFileURL else { throw CocoaError(.fileReadInvalidFileName) }
         let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | (noFollow ? O_NOFOLLOW : 0), 0)
         guard fd >= 0 else {
             let code = errno
@@ -222,7 +229,10 @@ public enum MediaEnumerator {
                                      firstBatchSize: Int = 96,
                                      shouldContinue: () -> Bool = { true },
                                      onPartial: (([MediaItem]) -> Void)? = nil) throws -> [MediaItem] {
-        try read(directory, volume: volume, firstBatchSize: firstBatchSize, shouldContinue: shouldContinue,
+        if directory.isSSHLibrary {
+            return try SSHLibraryStore.shared.scan(directory, needed: shouldContinue, onPartial: onPartial)
+        }
+        return try read(directory, volume: volume, firstBatchSize: firstBatchSize, shouldContinue: shouldContinue,
                  onPartial: onPartial, readBatch: systemRead)
     }
 
@@ -231,6 +241,9 @@ public enum MediaEnumerator {
                               skippingHidden: Bool = true,
                               shouldContinue: () -> Bool = { true }) throws -> [MediaItem] {
         guard count > 0 else { return [] }
+        if directory.isSSHLibrary {
+            return try SSHLibraryStore.shared.scan(directory, limit: min(32, count), sample: true, needed: shouldContinue)
+        }
         return try read(directory, volume: volume, sampleLimit: count, skipFlags: skippingHidden,
                         shouldContinue: shouldContinue, readBatch: systemRead)
     }
@@ -269,7 +282,7 @@ public enum MediaEnumerator {
             onPartial(items)
             lastPartial = ProcessInfo.processInfo.systemUptime
         }) { record in
-            guard let item = try record.item(in: directory) else { return true }
+            guard let item = try record.item(in: directory, shouldContinue: shouldContinue) else { return true }
             if let limit = sampleLimit {
                 guard item.kind == .image || item.kind == .raw else { return true }
                 items.append(item)
@@ -368,8 +381,10 @@ public enum MediaEnumerator {
                   base.load(fromByteOffset: offset + size - 1, as: UInt8.self) == 0 else { throw POSIXError(.EIO) }
             let bytes = UnsafeRawBufferPointer(start: base + offset, count: size - 1)
             if (!includingHidden && bytes.first == 46) || bytes.isEmpty { return nil }
-            guard let name = String(bytes: bytes, encoding: .utf8),
-                  !name.utf8.contains(0), !name.utf8.contains(47) else { throw POSIXError(.EILSEQ) }
+            // Skip an unrepresentable filename. Lossy decoding could address
+            // another file. Malformed record boundaries must still abort a scan.
+            guard !bytes.contains(0), !bytes.contains(47) else { throw POSIXError(.EILSEQ) }
+            guard let name = String(bytes: bytes, encoding: .utf8) else { return nil }
             return name == "." || name == ".." ? nil : name
         }
 
@@ -380,7 +395,7 @@ public enum MediaEnumerator {
                         + Double(time.tv_nsec) / 1_000_000_000)
         }
 
-        mutating func item(in directory: URL) throws -> MediaItem? {
+        mutating func item(in directory: URL, shouldContinue: () -> Bool) throws -> MediaItem? {
             guard let name = try name() else { return nil }
             let type = has(ATTR_CMN_OBJTYPE) ? try take(fsobj_type_t.self) : 0
             if has(ATTR_CMN_OBJTAG) { _ = try take(UInt32.self) }
@@ -391,6 +406,7 @@ public enum MediaEnumerator {
             let folder = type == UInt32(bitPattern: Int32(VDIR.rawValue))
             let url = directory.appendingPathComponent(name, isDirectory: folder)
             let candidate = folder ? MediaKind.other : MediaKind(extension: (name as NSString).pathExtension)
+            if type == UInt32(VLNK.rawValue), !shouldContinue() { throw CancellationError() }
             let kind = MediaEnumerator.checkedKind(candidate, url: url, regular: type == 0 || type == UInt32(VREG.rawValue),
                                                    link: type == UInt32(VLNK.rawValue))
             return MediaItem(url: url, name: name, kind: kind,

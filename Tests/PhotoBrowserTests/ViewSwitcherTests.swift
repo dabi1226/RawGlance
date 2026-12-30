@@ -387,6 +387,60 @@ final class BrowserInteractionTests: WallTestCase {
     }
 
     @MainActor
+    func testDeletingCacheWhileReadingResumesWallListAndDetail() throws {
+        XCTAssertTrue(BrowserStorage.isTesting)
+        guard BrowserStorage.isTesting else { return }
+        let browser = BrowserController()
+        let model = CacheSettingsModel()
+        model.browser = browser
+        browser.showWindow(nil)
+        defer { browser.window?.orderOut(nil) }
+        browser.open(library)
+        XCTAssertTrue(spin { !browser.scanning && !browser.session.items.isEmpty })
+        let index = try XCTUnwrap(browser.session.items.firstIndex(where: \.isPhoto))
+        let photo = browser.session.items[index]
+        browser.session.select(index: index)
+        model.requestClearSubtree(library.path)
+        model.confirm()
+        XCTAssertTrue(browser.gridController.thumbnails.isPausedForTesting)
+        browser.refreshUI()
+        XCTAssertTrue(browser.gridController.thumbnails.isPausedForTesting)
+        XCTAssertTrue(spin { !model.busy && browser.gridController.thumbnail(at: index) != nil })
+        XCTAssertNil(model.errorMessage)
+        browser.switchMode(.list)
+        model.requestClearAll()
+        model.confirm()
+        XCTAssertTrue(spin { !model.busy && browser.listController.thumbnail(at: index) != nil })
+        browser.activateItem(photo)
+        model.requestClearAll()
+        model.confirm()
+        XCTAssertTrue(spin { !model.busy && browser.singleControllerForTesting.isShowing(photo) &&
+            browser.pipeline.cachedPreview(index: index) != nil })
+        XCTAssertTrue(browser.gridController.thumbnails.isPausedForTesting)
+        XCTAssertTrue(browser.listController.thumbnails.isPausedForTesting)
+        XCTAssertEqual(browser.deletionTargets, [photo.url])
+        XCTAssertNil(model.errorMessage)
+    }
+
+    @MainActor
+    func testHiddenInspectorReleasesPreviewAndCanShowTheSameFileAgain() throws {
+        let browser = BrowserController()
+        browser.showWindow(nil)
+        defer { browser.window?.orderOut(nil) }
+        browser.open(library)
+        XCTAssertTrue(spin { !browser.scanning })
+        let photo = try XCTUnwrap(browser.session.items.first(where: \.isPhoto))
+        browser.activateItem(photo)
+        XCTAssertTrue(spin { browser.canvas.displayedImage != nil })
+        if browser.inspectorCollapsed { browser.toggleInspector() }
+        XCTAssertTrue(spin { browser.inspector.hasPreviewImageForTesting && !browser.inspectorCollapsed })
+        browser.toggleInspector()
+        XCTAssertTrue(spin { browser.inspectorCollapsed && !browser.inspector.hasPreviewImageForTesting })
+        browser.toggleInspector()
+        XCTAssertTrue(spin { browser.inspector.hasPreviewImageForTesting })
+    }
+
+    @MainActor
     func testCacheDraftIsReversibleAndOnlyConfirmationDeletesDiskData() throws {
         let name = "CacheSettingsTest.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))

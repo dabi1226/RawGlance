@@ -15,6 +15,7 @@ public enum VolumeKind: String, Codable, Sendable {
     /// SMB, NFS and AFP mounts all report `volumeIsLocal == false`; non-local wins over every other
     /// flag, because that is the case worth naming.
     public static func of(_ url: URL) -> VolumeKind {
+        if url.isSSHLibrary { return .network }
         let keys: Set<URLResourceKey> = [.volumeIsLocalKey, .volumeIsInternalKey,
                                          .volumeIsRemovableKey, .volumeIsEjectableKey]
         guard let values = try? url.resourceValues(forKeys: keys) else { return .unknown }

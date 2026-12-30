@@ -275,6 +275,40 @@ final class MediaDisplayTests: WallTestCase {
     }
 
     @MainActor
+    func testFailedVideoWaitsForExplicitRetryOfTheCurrentFile() throws {
+        let file = try makeVideo(in: library, named: "Retry.mp4", seconds: 2)
+        let data = try Data(contentsOf: file)
+        try Data(repeating: 0, count: data.count).write(to: file)
+        let session = BrowserSession()
+        let controller = SinglePhotoViewController(session: session)
+        _ = controller.view
+        controller.setThumbnailsAllowed(true)
+        defer { controller.setThumbnailsAllowed(false) }
+        session.load(library)
+        XCTAssertTrue(spin { !session.isLoading })
+        session.select(file)
+        let item = try XCTUnwrap(session.current)
+        controller.showSelection()
+        XCTAssertTrue(spin { controller.visibleNoticeForTesting?.hasPrefix(L("无法播放：")) == true })
+        let message = controller.visibleNoticeForTesting
+        controller.showSelection()
+        XCTAssertEqual(controller.visibleNoticeForTesting, message)
+        XCTAssertFalse(controller.retryPlayback(afterRecoveryOf: [library]))
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.write(contentsOf: data)
+        try handle.close()
+        try fm.setAttributes([.modificationDate: item.modified], ofItemAtPath: file.path)
+        XCTAssertTrue(item.version.matches(ThumbnailCache.stamp(of: file)))
+        controller.handleSpace()
+        XCTAssertTrue(spin { controller.playerForTesting?.currentItem?.status == .readyToPlay })
+        let player = try XCTUnwrap(controller.playerForTesting)
+        XCTAssertFalse(controller.retryPlayback(afterRecoveryOf: [file]))
+        controller.pauseForMiniaturization()
+        XCTAssertEqual(player.rate, 0)
+        XCTAssertTrue(player === controller.playerForTesting)
+    }
+
+    @MainActor
     func testBrokenMovieWithCachedPosterReportsFailureAndDoesNotLeakIntoNextPhoto() throws {
         let movie = library.appendingPathComponent("damaged.mov")
         try Data("not a movie".utf8).write(to: movie)
@@ -337,6 +371,60 @@ final class MediaDisplayTests: WallTestCase {
         VideoPosterStore.shared.info(for: url) { info = $0; known.fulfill() }
         wait(for: [known], timeout: 15)
         XCTAssertEqual(info?.hasDuration, true)
+    }
+
+    @MainActor
+    func testWallPersistsVideoDurationAndRejectsAnotherVersionWithoutReopeningMovie() throws {
+        let dir = root.appendingPathComponent("films", isDirectory: true)
+        let url = try makeVideo(in: dir, named: "persist.mp4", seconds: 7)
+        let item = try XCTUnwrap(MediaEnumerator.scan(dir, volume: .network).first)
+        let db = root.appendingPathComponent("tiles", isDirectory: true)
+        let cache = ThumbnailCache(root: db)
+        let wall = ThumbnailPipeline(maxPixelSize: 1536, diskCache: cache, upgradesThumbnails: true)
+        wall.configureMediaDecoding(volume: .network, tier: .large)
+        wall.reset(items: [item])
+        wall.request(indices: [0])
+        defer { wall.setPaused(true) }
+        XCTAssertTrue(spin { wall.preview(at: 0) != nil })
+        cache.flush()
+        try fm.removeItem(at: url)
+        let reopened = ThumbnailCache(root: db)
+        var sourceReads = 0
+        let info = VideoPosterStore(memoryBudget: 1024, disk: reopened) { _, _ in
+            sourceReads += 1
+            throw POSIXError(.EIO)
+        }
+        var first: VideoPosterInfo?
+        info.info(for: url, stamp: item.version) { first = $0 }
+        XCTAssertTrue(spin(seconds: 2) { first != nil })
+        XCTAssertEqual(first?.durationText, "0:07")
+        XCTAssertEqual(first?.pixelSize, CGSize(width: 320, height: 180))
+        XCTAssertEqual(sourceReads, 0)
+        let other = MediaVersion(size: item.size + 1, modified: item.modifiedInterval)
+        var completed = false
+        info.info(for: url, stamp: other) { value in XCTAssertNil(value); completed = true }
+        XCTAssertTrue(spin(seconds: 2) { completed })
+        XCTAssertEqual(sourceReads, 1)
+        XCTAssertTrue(reopened.purgeSubtree(of: dir).succeeded)
+        XCTAssertNil(reopened.videoInfo(path: url.browsingPath, stamp: item.version))
+    }
+
+    func testTransientVideoInfoFailureOrMissingDurationCanBeRetried() {
+        let file = root.appendingPathComponent("retry.mov")
+        let stamp = MediaVersion(size: 64, modified: 100)
+        var count = 0
+        let store = VideoPosterStore(memoryBudget: 1024) { _, _ in
+            count += 1
+            if count == 1 { throw POSIXError(.ETIMEDOUT) }
+            return VideoPosterInfo(duration: count == 2 ? 0 : 23, pixelSize: CGSize(width: 320, height: 180))
+        }
+        var answers: [Double] = []
+        for n in 1...3 {
+            store.info(for: file, stamp: stamp) { answers.append($0?.duration ?? -1) }
+            XCTAssertTrue(spin(seconds: 2) { answers.count == n })
+        }
+        XCTAssertEqual(answers, [-1, 0, 23])
+        XCTAssertEqual(store.cachedInfo(for: file, stamp: stamp)?.duration, 23)
     }
 
     func testMovieSizeLimitHandlesRotationAndInvalidGeometry() {
@@ -521,51 +609,6 @@ final class MediaDisplayTests: WallTestCase {
         let value = MetadataPresenter.sections(for: metadata).flatMap(\.rows)
             .first { $0.tagName == "FilePermissions" }?.value
         XCTAssertEqual(value, "rw-r--r--", "100644 要翻成 rw-r--r--，不能把模式位原样丢给用户")
-    }
-
-    // MARK: - Fixtures
-
-    /// A real, tiny H.264 clip: the video paths must be exercised against a file AVFoundation can
-    /// actually open, not a stub with the right extension.
-    @discardableResult
-    private func makeVideo(in folder: URL? = nil, named name: String, seconds: Int,
-                           size: CGSize = CGSize(width: 320, height: 180)) throws -> URL {
-        let directory = folder ?? root!
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let url = directory.appendingPathComponent(name)
-        try? FileManager.default.removeItem(at: url)
-        let writer = try AVAssetWriter(outputURL: url, fileType: name.hasSuffix(".mp4") ? .mp4 : .mov)
-        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.h264,
-            AVVideoWidthKey: Int(size.width), AVVideoHeightKey: Int(size.height)
-        ])
-        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input,
-            sourcePixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32ARGB,
-                                          kCVPixelBufferWidthKey as String: Int(size.width),
-                                          kCVPixelBufferHeightKey as String: Int(size.height)])
-        writer.add(input)
-        XCTAssertTrue(writer.startWriting())
-        writer.startSession(atSourceTime: .zero)
-        let frames = seconds * 12
-        for frame in 0..<frames {
-            XCTAssertTrue(spin { input.isReadyForMoreMediaData })
-            var buffer: CVPixelBuffer?
-            XCTAssertEqual(CVPixelBufferPoolCreatePixelBuffer(nil, try XCTUnwrap(adaptor.pixelBufferPool), &buffer),
-                           kCVReturnSuccess)
-            let pixels = try XCTUnwrap(buffer)
-            CVPixelBufferLockBaseAddress(pixels, [])
-            // 每一帧颜色不同，这样"取到的是哪一帧"也能看出来。
-            memset(CVPixelBufferGetBaseAddress(pixels), Int32(40 + frame * 200 / max(1, frames)),
-                   CVPixelBufferGetDataSize(pixels))
-            CVPixelBufferUnlockBaseAddress(pixels, [])
-            XCTAssertTrue(adaptor.append(pixels, withPresentationTime: CMTime(value: Int64(frame), timescale: 12)))
-        }
-        input.markAsFinished()
-        let done = expectation(description: "video fixture encoded")
-        writer.finishWriting { done.fulfill() }
-        wait(for: [done], timeout: 30)
-        XCTAssertEqual(writer.status, .completed)
-        return url
     }
 }
 

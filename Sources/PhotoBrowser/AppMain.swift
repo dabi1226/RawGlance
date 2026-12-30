@@ -37,18 +37,20 @@ enum CloseWindowBehavior: String, CaseIterable {
 }
 
 enum AppPreferences {
+    static let pasteboard: NSPasteboard = BrowserStorage.isTesting ? .withUniqueName() : .general
+
     static let appearanceModeKey = "AppAppearanceMode"
     static let closeBehaviorKey = "CloseWindowBehavior"
     static let lastDirectoryKey = "LastOpenedDirectoryPath"
 
     static var appearanceMode: AppAppearanceMode {
         get {
-            guard let raw = UserDefaults.standard.string(forKey: appearanceModeKey),
+            guard let raw = BrowserStorage.defaults.string(forKey: appearanceModeKey),
                   let mode = AppAppearanceMode(rawValue: raw) else { return .system }
             return mode
         }
         set {
-            UserDefaults.standard.set(newValue.rawValue, forKey: appearanceModeKey)
+            BrowserStorage.defaults.set(newValue.rawValue, forKey: appearanceModeKey)
             applyAppearance(newValue)
         }
     }
@@ -65,20 +67,20 @@ enum AppPreferences {
 
     static var closeWindowBehavior: CloseWindowBehavior {
         get {
-            guard let raw = UserDefaults.standard.string(forKey: closeBehaviorKey),
+            guard let raw = BrowserStorage.defaults.string(forKey: closeBehaviorKey),
                   let behavior = CloseWindowBehavior(rawValue: raw) else { return .keepRunning }
             return behavior
         }
         set {
-            UserDefaults.standard.set(newValue.rawValue, forKey: closeBehaviorKey)
+            BrowserStorage.defaults.set(newValue.rawValue, forKey: closeBehaviorKey)
         }
     }
 
     static var lastOpenedDirectoryPath: String? {
-        get { UserDefaults.standard.string(forKey: lastDirectoryKey) }
+        get { BrowserStorage.defaults.string(forKey: lastDirectoryKey) }
         set {
             if let newValue, !newValue.isEmpty {
-                UserDefaults.standard.set(newValue, forKey: lastDirectoryKey)
+                BrowserStorage.defaults.set(newValue, forKey: lastDirectoryKey)
             }
         }
     }
@@ -123,9 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #if STANDALONE_UI_TEST
         return true
         #else
-        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-            || ProcessInfo.processInfo.environment["XCTestBundlePath"] != nil
-            || NSClassFromString("XCTestCase") != nil
+        BrowserStorage.isTesting
         #endif
     }
 
@@ -149,7 +149,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             let saved = AppPreferences.lastOpenedDirectoryPath
             resolveLocation {
-                if let saved, Self.isQuicklyReachableDirectory(saved) {
+                if let saved, saved.hasPrefix("rawglance-ssh://") {
+                    let remote = URL.directoryForCacheKey(saved)
+                    if SSHLibraryStore.shared.library(for: remote) != nil { return .folder(remote) }
+                } else if let saved, Self.isQuicklyReachableDirectory(saved) {
                     return .folder(URL(fileURLWithPath: saved, isDirectory: true))
                 }
                 guard let home = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first,
@@ -165,7 +168,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let previous = browser.session.directory
         let selection = browser.session.selection
         pendingOpen = Task { @MainActor [weak self] in
-            let result = await Task.detached(priority: .userInitiated, operation: resolve).value
+            let result = try? await MediaFileWork.read { _ in resolve() }
             guard !Task.isCancelled, let self else { return }
             self.pendingOpen = nil
             guard self.browser.session.directory == previous, self.browser.session.selection == selection else { return }

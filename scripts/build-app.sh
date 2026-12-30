@@ -14,6 +14,10 @@ cp "$PROJECT_DIR/Resources/Info.plist" "$APP_DIR/Contents/Info.plist"
 cp "$PROJECT_DIR/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 
 cp -R "$PROJECT_DIR"/Sources/PhotoBrowserCore/Resources/*.lproj "$APP_DIR/Contents/Resources/"
+# Rebuilding in an existing dist directory must not ship the former dual-mode helper.
+rm -f "$APP_DIR/Contents/Resources/SSHPreview.py"
+cp "$PROJECT_DIR/Sources/PhotoBrowserCore/Resources/SSHLibraryHelper.py" "$APP_DIR/Contents/Resources/"
+cp "$PROJECT_DIR/Sources/PhotoBrowserCore/Resources/SSHOrganizer.py" "$APP_DIR/Contents/Resources/"
 
 # 源码压缩包和浅克隆也保留发布构建号。开发版沿用提交计数递增。
 RELEASE_BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_DIR/Contents/Info.plist")
@@ -28,12 +32,12 @@ codesign --force --sign - "$APP_DIR"
 # 访达显示的是 .app 这个**目录**的时间戳，而上面的 cp 只改目录里的文件，目录自己的时间戳不动，
 # 所以一直显示的是第一次创建它的那天。这里补一次，让"修改日期"跟着这次编译走。
 touch "$APP_DIR"
-# 让 LaunchServices 重新登记，否则访达/信息面板还会拿旧元数据（实测登记的还是 0.1.0）。
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
-  -f "$APP_DIR" >/dev/null 2>&1 || true
-# 再让 Spotlight 重新导入一次：lsregister 只更新启动服务，访达的"版本/修改日期"读的是 Spotlight
-# 的元数据索引（实测不导入的话，那边一直显示 0.1.0 / 9月13日）。
-mdimport "$APP_DIR" >/dev/null 2>&1 || true
+# 构建产物与已安装的正式版使用同一标识。只在显式请求时登记此副本。
+if [[ "${RAWGLANCE_REGISTER_BUILD:-0}" == 1 ]]; then
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
+    -f "$APP_DIR" >/dev/null 2>&1 || true
+  mdimport "$APP_DIR" >/dev/null 2>&1 || true
+fi
 printf '已生成：%s（版本 %s，build %s）\n' "$APP_DIR" \
   "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_DIR/Contents/Info.plist")" \
   "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_DIR/Contents/Info.plist")"

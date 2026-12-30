@@ -4,6 +4,66 @@ import XCTest
 @testable import PhotoBrowserCore
 
 final class DetailTransitionTests: WallTestCase {
+    @MainActor
+    func testMountedBrowserRebindsShiftedFilesWhileDetailIsOpen() throws {
+        let browser = try populatedWindow()
+        let window = try XCTUnwrap(browser.window)
+        defer { window.orderOut(nil) }
+        for mode in [ViewMode.grid, .list] {
+            browser.switchMode(mode)
+            let photos = browser.session.items.filter(\.isPhoto)
+            let target = photos[3]
+            let old = try XCTUnwrap(browser.session.index(of: target.url))
+            browser.activateItem(target)
+            XCTAssertTrue(spin { browser.canvas.displayedURL == target.url })
+            try fm.removeItem(at: photos[0].url)
+            browser.reloadFolder()
+            XCTAssertTrue(spin { !browser.scanning && browser.session.index(of: target.url) == old - 1 })
+            window.setContentSize(NSSize(width: window.frame.width - 120, height: 650))
+            window.layoutIfNeeded()
+            XCTAssertTrue(browser.singleControllerIsVisible)
+            XCTAssertEqual(browser.deletionTargets, [target.url])
+            let grid = browser.gridController
+            if mode == .grid {
+                XCTAssertTrue(grid.thumbnails.isPausedForTesting)
+                XCTAssertEqual(grid.collection.numberOfItems(inSection: 0), browser.session.items.count)
+                for case let cell as MediaGridItem in grid.collection.visibleItems() {
+                    let path = try XCTUnwrap(grid.collection.indexPath(for: cell))
+                    XCTAssertEqual(cell.representedURL, browser.session.item(at: path.item)?.url)
+                }
+            } else {
+                XCTAssertEqual(browser.listController.table.numberOfRows, browser.session.items.count)
+                XCTAssertTrue(browser.listController.thumbnails.isPausedForTesting)
+            }
+            browser.goBack()
+            XCTAssertEqual(browser.session.currentURL, target.url)
+            XCTAssertTrue(spin { mode == .grid ? grid.thumbnail(at: old - 1) != nil :
+                browser.listController.thumbnail(at: old - 1) != nil })
+        }
+    }
+
+    @MainActor
+    func testMagnifiedPhotoOwnsBothEdgesEvenAfterHover() throws {
+        let browser = try populatedWindow()
+        let window = try XCTUnwrap(browser.window)
+        defer { window.orderOut(nil) }
+        let photos = browser.session.items.filter(\.isPhoto)
+        browser.activateItem(photos[2])
+        let canvas = browser.canvas
+        XCTAssertTrue(spin { canvas.displayedImage != nil && browser.detailTransitionForTesting == nil })
+        let single = browser.singleControllerForTesting
+        canvas.setZoom(2)
+        window.layoutIfNeeded()
+        for x in [CGFloat(30), canvas.bounds.width - 30] {
+            let point = CGPoint(x: x, y: canvas.bounds.midY)
+            single.simulateHoverInCanvasForTesting(at: point)
+            let host = try XCTUnwrap(single.view.superview)
+            XCTAssertTrue(single.view.hitTest(canvas.convert(point, to: host)) === canvas)
+        }
+        canvas.setZoom(1)
+        XCTAssertTrue(single.canStepPreviousForTesting && single.canStepNextForTesting)
+    }
+
     private func populatedWindow() throws -> BrowserController {
         let browser = BrowserController()
         browser.showWindow(nil)
@@ -154,7 +214,7 @@ final class DetailTransitionTests: WallTestCase {
     @MainActor
     func testReopenRemembersLastNormalFrameWithoutSavingFullScreenTransition() throws {
         let key = "PhotoBrowser.WindowFrame"
-        let defaults = UserDefaults.standard
+        let defaults = BrowserStorage.defaults
         let previous = defaults.object(forKey: key)
         defer { defaults.set(previous, forKey: key) }
         let browser = BrowserController()

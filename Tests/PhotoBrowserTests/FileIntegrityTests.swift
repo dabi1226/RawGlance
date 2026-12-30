@@ -29,6 +29,45 @@ final class FileIntegrityTests: XCTestCase {
         try XCTUnwrap(MediaEnumerator.scan(root).first { $0.name == url.lastPathComponent })
     }
 
+    func testZeroIdentityNeverAuthorizesRemovalAndTrashMustBePrivate() {
+        var a = stat()
+        a.st_dev = 19
+        a.st_mode = S_IFDIR | 0o700
+        a.st_uid = geteuid()
+        XCTAssertFalse(FileOperations.sameObject(a, a))
+        a.st_ino = 42
+        XCTAssertTrue(FileOperations.sameObject(a, a))
+        XCTAssertTrue(FileOperations.isPrivateTrash(a))
+        var b = a
+        b.st_dev += 1
+        XCTAssertFalse(FileOperations.sameObject(a, b))
+        b = a
+        b.st_uid &+= 1
+        XCTAssertFalse(FileOperations.isPrivateTrash(b))
+        b = a
+        b.st_mode |= 0o010
+        XCTAssertFalse(FileOperations.isPrivateTrash(b))
+        b.st_mode = S_IFREG | 0o600
+        XCTAssertFalse(FileOperations.sameObject(a, b))
+        XCTAssertFalse(FileOperations.isPrivateTrash(b))
+    }
+
+    func testCancellationAfterFirstSourceRemovalRetainsAllVerifiedDestinations() throws {
+        let source = root.appendingPathComponent("album", isDirectory: true)
+        let destination = target.appendingPathComponent("album", isDirectory: true)
+        try manager.createDirectory(at: source, withIntermediateDirectories: false)
+        let originals = ["a.dng": Data([1, 2]), "b.jpg": Data([3]), "c.xmp": Data([4, 5])]
+        for (name, bytes) in originals { try bytes.write(to: source.appendingPathComponent(name)) }
+        var removed = 0
+        XCTAssertThrowsError(try FileOperations.copyTree(source, to: destination, removeSource: true,
+            cancelled: { removed > 0 }, onSourceRemoval: { removed += 1 }, progress: { _,_,_ in }))
+        XCTAssertEqual(removed, 1)
+        XCTAssertEqual(try manager.contentsOfDirectory(atPath: source.path).count, 2)
+        for (name, bytes) in originals {
+            XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent(name)), bytes)
+        }
+    }
+
     func testClipboardKeepsOriginalVersionAndNewPasteboardOwner() throws {
         let a = try selection(file("A.jpg"))
         let b = try selection(file("B.jpg"))
@@ -459,6 +498,29 @@ final class FileUndoTests: XCTestCase {
         XCTAssertTrue(outcome.reversals.isEmpty)
     }
 
+    func testCaseOnlyRenameUndoAndRedoKeepIdentityAndOriginalContents() throws {
+        let source = root.appendingPathComponent("photo.JpG")
+        let renamed = root.appendingPathComponent("PHOTO.jpg")
+        let bytes = Data([3, 1, 4])
+        try bytes.write(to: source)
+        let item = try XCTUnwrap(MediaEnumerator.scan(root).first { $0.name == source.lastPathComponent })
+        let action = try FileOperations.rename(item, to: renamed)
+        func check(_ name: String) throws {
+            let photos = try MediaEnumerator.scan(root).filter(\.isPhoto)
+            XCTAssertEqual(photos.map(\.name), [name])
+            let file = try XCTUnwrap(photos.first)
+            XCTAssertEqual(file.fileID, item.fileID)
+            XCTAssertEqual(try Data(contentsOf: file.url), bytes)
+        }
+        try check(renamed.lastPathComponent)
+        let undo = try result { ops.reverse([action], progress: { _ in }, completion: $0) }
+        XCTAssertTrue(undo.failed.isEmpty)
+        try check(source.lastPathComponent)
+        let redo = try reverse(undo)
+        XCTAssertTrue(redo.failed.isEmpty)
+        try check(renamed.lastPathComponent)
+    }
+
     func testTrashCollisionAndOccupiedRestoreCanBeRetried() throws {
         let original = root.appendingPathComponent("旅行.jpg")
         let existing = fakeTrash.appendingPathComponent("旅行.jpg")
@@ -606,7 +668,7 @@ final class FileUndoTests: XCTestCase {
 /// Let AppKit dispatch the keys. Only this window's private fixtures can be file targets.
 final class FileHistoryIntegrationTests: WallTestCase {
     /// 不向系统发送鼠标拖动，不使用通用剪贴板，测试期间其他窗口不能接收样本。
-    private final class TestDrag: NSObject, NSDraggingInfo {
+    final class TestDrag: NSObject, NSDraggingInfo {
         var draggingDestinationWindow: NSWindow?
         var draggingSourceOperationMask: NSDragOperation = [.copy, .move]
         var draggingLocation: NSPoint = .zero

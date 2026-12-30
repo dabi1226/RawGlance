@@ -46,6 +46,33 @@ final class FolderCollageTests: WallTestCase {
         return parent
     }
 
+    @MainActor
+    func testHardRefreshReplacesCollageEvenWhenDirectoryVersionIsUnchanged() throws {
+        let parent = try makeFolderWithSubfolders()
+        let browser = BrowserController()
+        browser.showWindow(nil)
+        defer { browser.window?.orderOut(nil) }
+        browser.open(parent)
+        XCTAssertTrue(spin { !browser.scanning && browser.session.items.count == 3 })
+        browser.window?.layoutIfNeeded()
+        let grid = browser.gridController
+        let row = try XCTUnwrap(browser.session.items.firstIndex { $0.name == "Trip" })
+        XCTAssertTrue(spin { grid.folderPreviewForTesting(at: row) != nil })
+        let old = try XCTUnwrap(grid.folderPreviewForTesting(at: row))
+        let folder = browser.session.items[row]
+        let oldColor = try XCTUnwrap(averageOfQuadrant(old, column: 0, row: 0))
+        for i in 0..<6 {
+            try writeJPEG(folder.url.appendingPathComponent("p\(i).jpg"), number: 0)
+        }
+        try fm.setAttributes([.modificationDate: folder.modified], ofItemAtPath: folder.url.path)
+        browser.performHardRefresh(parent)
+        XCTAssertTrue(spin { !browser.scanning && grid.folderPreviewForTesting(at: row).map { $0 !== old } == true })
+        let updated = try XCTUnwrap(grid.folderPreviewForTesting(at: row))
+        let color = try XCTUnwrap(averageOfQuadrant(updated, column: 0, row: 0))
+        XCTAssertGreaterThan(color.red - color.green, oldColor.red - oldColor.green + 10)
+        XCTAssertEqual(folder.modifiedInterval, browser.session.items[row].modifiedInterval, accuracy: 0.000001)
+    }
+
     func testFolderTileShowsACollageOfItsOwnPictures() throws {
         let parent = try makeFolderWithSubfolders()
         let browser = BrowserController()

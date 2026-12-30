@@ -301,6 +301,49 @@ final class SelectionBehaviorTests: WallTestCase {
     }
 
     @MainActor
+    func testListDoubleClickRestoresOnlyTheOriginalGroupForThatRow() throws {
+        let browser = BrowserController()
+        browser.showWindow(nil)
+        defer { browser.window?.orderOut(nil) }
+        browser.switchMode(.list)
+        browser.open(library)
+        XCTAssertTrue(spin { !browser.scanning })
+        let list = browser.listController, session = browser.session
+        let group = IndexSet(session.items.indices.filter { session.items[$0].isPhoto }.prefix(3))
+        let row = try XCTUnwrap(group.last)
+        session.setSelection(group)
+        list.table.trackClick(row: row, count: 1, modifiers: [])
+        session.select(index: row)
+        list.table.trackClick(row: row, count: 2, modifiers: [])
+        list.openItem(at: row, restoring: list.table.groupForDoubleClick(at: row))
+        XCTAssertEqual(browser.deletionTargets, [session.items[row].url])
+        browser.goBack()
+        XCTAssertEqual(session.selection, group)
+        list.table.trackClick(row: row, count: 1, modifiers: [])
+        list.table.trackClick(row: row - 1, count: 2, modifiers: [])
+        XCTAssertNil(list.table.groupForDoubleClick(at: row - 1))
+        list.table.trackClick(row: row, count: 1, modifiers: [])
+        list.table.cancelRowPress()
+        list.table.trackClick(row: row, count: 2, modifiers: [])
+        XCTAssertNil(list.table.groupForDoubleClick(at: row))
+    }
+
+    func testCommandDeselectKeepsNearbyAnchorForShiftSelection() throws {
+        let browser = BrowserController()
+        browser.showWindow(nil)
+        defer { browser.window?.orderOut(nil) }
+        browser.open(library)
+        XCTAssertTrue(spin { !browser.scanning })
+        let wall = browser.gridController.collection
+        _ = wall.onClick?(1, [])
+        _ = wall.onClick?(8, .command)
+        _ = wall.onClick?(10, .command)
+        _ = wall.onClick?(10, .command)
+        XCTAssertEqual(browser.session.selection, [1, 8])
+        _ = wall.onClick?(11, .shift)
+        XCTAssertEqual(browser.session.selection, IndexSet(integersIn: 8...11))
+    }
+
     func testCompleteDoubleClickOnSelectedTileRestoresGroupButSingleClickCommitsImmediately() throws {
         let b = BrowserController()
         let window = try XCTUnwrap(b.window)

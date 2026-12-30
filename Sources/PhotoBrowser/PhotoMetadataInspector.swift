@@ -11,8 +11,9 @@ enum PhotoMetadataInspector {
         let photos = items.filter(\.isPhoto)
         guard !photos.isEmpty else { return [] }
         let properties: [String: PhotoMetadata]
-        if ExifTool.isAvailable {
-            properties = try readBatch(photos, cancelled: cancelled)
+        let local = photos.filter { $0.url.isFileURL }
+        if ExifTool.isAvailable && !local.isEmpty {
+            properties = try readBatch(local, cancelled: cancelled)
         } else {
             properties = [:]
         }
@@ -20,6 +21,19 @@ enum PhotoMetadataInspector {
         var verified: [(MediaItem, PhotoMetadata)] = []
         for item in photos {
             guard !cancelled() else { throw CancellationError() }
+            if item.url.isSSHLibrary {
+                let info = try SSHLibraryStore.shared.withOriginal(item.url, version: item.version, needed: { !cancelled() }) {
+                    local -> PhotoMetadata? in
+                    if ExifTool.isAvailable {
+                        let data = try ExifTool.inspectionData(for: [local], cancelled: cancelled)
+                        let values = try ExifTool.inspectionMetadata(from: data, cancelled: cancelled)
+                        if let tags = values[local.path] { return tags }
+                    }
+                    return ThumbnailDecoder.metadataForInspection(of: local) { !cancelled() }
+                }
+                if let info { verified.append((item, info)) }
+                continue
+            }
             // 未安装 ExifTool、个别格式无法解析时用系统解析器。有效的空记录不重复读。
             let info = properties[item.url.path] ?? ThumbnailDecoder.metadataForInspection(of: item.url) { !cancelled() }
             guard !cancelled() else { throw CancellationError() }
@@ -35,34 +49,76 @@ enum PhotoMetadataInspector {
                                   cancelled: @escaping () -> Bool) throws -> [String: PhotoMetadata] {
         let data = try ExifTool.inspectionData(for: items.map(\.url), cancelled: cancelled)
         guard !cancelled() else { throw CancellationError() }
-        // 一批里可能只有一个文件出错；按路径认领结果，不能根据数组顺序推测。
-        guard let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [:] }
-        var results = [String: PhotoMetadata]()
-        for row in rows {
-            guard let path = row["SourceFile"] as? String,
-                  row["ExifTool:Error"] == nil, row["Error"] == nil else { continue }
-            func tag(_ names: String...) -> String? {
-                for name in names {
-                    for group in ["EXIF", "MakerNotes", "XMP", "Composite", "QuickTime", "IFD0", "ExifIFD"] {
-                        if let text = row[group + ":" + name] as? String,
-                           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return text }
-                    }
-                }
-                return nil
-            }
-            results[path] = PhotoMetadata(camera: tag("Model"), lens: tag("LensModel", "LensID", "Lens"),
-                                          date: tag("DateTimeOriginal"), liveID: row["MakerNotes:ContentIdentifier"] as? String,
-                                          inspected: true)
-        }
-        return results
+        return try ExifTool.inspectionMetadata(from: data, cancelled: cancelled)
     }
 }
 
 extension MediaItem {
     var isPhoto: Bool { !isDirectory && (kind == .image || kind == .raw) }
-    var canHavePhotoMetadata: Bool { isPhoto || (kind == .video && !isDirectory && url.pathExtension.lowercased() == "mov") }
+    var canHavePhotoMetadata: Bool { isPhoto || (kind == .video && !isDirectory && url.isFileURL && url.pathExtension.lowercased() == "mov") }
 }
 
 extension PhotoMetadata {
     var needsInspection: Bool { !inspected && (camera == nil || lens == nil || date == nil) }
+}
+
+/// Synchronous filesystem calls can remain blocked after cancellation. Keep
+/// them off Swift's cooperative executor, with separate limits for slow EXIF
+/// processes and short path checks. Never wait for a blocked syscall to cancel
+/// the Swift caller, and never release a worker slot until that syscall returns.
+enum MediaFileWork {
+    private static func queue(_ name: String, limit: Int) -> OperationQueue {
+        let q = OperationQueue()
+        q.name = name
+        q.qualityOfService = .userInitiated
+        q.maxConcurrentOperationCount = limit
+        return q
+    }
+    private static let paths = queue("RawGlance.pathChecks", limit: 4)
+    private static let metadata = queue("RawGlance.liveMetadata", limit: 2)
+
+    private final class Ticket<Value>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        private var continuation: CheckedContinuation<Value, Error>?
+
+        var isCancelled: Bool { lock.withLock { cancelled } }
+
+        func install(_ value: CheckedContinuation<Value, Error>) -> Bool {
+            lock.withLock {
+                guard !cancelled else { return false }
+                continuation = value
+                return true
+            }
+        }
+
+        func finish(_ result: Result<Value, Error>, cancelling: Bool = false) {
+            let target = lock.withLock {
+                if cancelling { cancelled = true }
+                defer { continuation = nil }
+                return continuation
+            }
+            target?.resume(with: result)
+        }
+    }
+
+    static func read<Value>(metadataRead: Bool = false,
+                            _ action: @escaping @Sendable (@escaping () -> Bool) throws -> Value) async throws -> Value {
+        let ticket = Ticket<Value>()
+        let worker = metadataRead ? metadata : paths
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                guard ticket.install(continuation) else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                worker.addOperation {
+                    guard !ticket.isCancelled else { return }
+                    ticket.finish(Result { try action { ticket.isCancelled } })
+                }
+            }
+        } onCancel: {
+            ticket.finish(.failure(CancellationError()), cancelling: true)
+        }
+    }
 }

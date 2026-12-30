@@ -26,7 +26,7 @@ final class MemoryPressureTests: WallTestCase {
     @MainActor
     func testManualBudgetNeverChangesAndDynamicModeRecoversAcrossAllPools() {
         let key = ThumbnailMemoryStore.memoryBudgetKey
-        let defaults = UserDefaults.standard
+        let defaults = BrowserStorage.defaults
         let saved = defaults.object(forKey: key)
         let browser = BrowserController()
         defer {

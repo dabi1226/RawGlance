@@ -12,6 +12,49 @@ import QuickLookUI
 /// `FileOperations`，不走访达那套语义。
 enum MediaContextMenu {
     static func make(browser: BrowserController, clickedItem: MediaItem?) -> NSMenu {
+        if browser.isSSHLocation || clickedItem?.url.isSSHLibrary == true {
+            let menu = NSMenu()
+            menu.allowsContextMenuPlugIns = false
+            func add(_ title: String, _ action: Selector, item: MediaItem? = nil) {
+                let command = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+                command.target = browser
+                command.representedObject = item
+            }
+            if let clickedItem {
+                if !browser.singleControllerIsVisible, clickedItem.isDirectory || clickedItem.isPhoto || clickedItem.isNativelyPlayableVideo {
+                    add(clickedItem.isDirectory ? L("打开文件夹") : L("打开"),
+                        #selector(BrowserController.openContextItem(_:)), item: clickedItem)
+                }
+                if browser.allowsSSHOrganization {
+                    if clickedItem.isDirectory, browser.session.selection.count == 1, browser.session.current == clickedItem {
+                        addPasteItems(to: menu, browser: browser, folder: clickedItem)
+                    }
+                    add(L("移到图库废纸篓"), #selector(BrowserController.moveToTrash))
+                    add(L("重新命名…"), #selector(BrowserController.renameSelection))
+                    menu.addItem(.separator())
+                    add(L("拷贝"), #selector(BrowserController.copySelection))
+                    add(L("剪切"), #selector(BrowserController.cutSelection))
+                }
+                if !clickedItem.isDirectory {
+                    add(L("导出原件到 Mac…"), #selector(BrowserController.exportSSHOriginals))
+                }
+                add(L("拷贝文件路径"), #selector(BrowserController.copyFilePaths))
+                if clickedItem.isPhoto, browser.session.selection.count == 1 {
+                    menu.addItem(.separator())
+                    add(L("重新读取元数据"), #selector(BrowserController.reloadExif))
+                    add(L("复制全部 EXIF 元数据"), #selector(BrowserController.copyExif))
+                }
+            } else {
+                if browser.allowsSSHOrganization {
+                    add(L("新建文件夹"), #selector(BrowserController.newFolder))
+                    addPasteItems(to: menu, browser: browser, folder: nil)
+                    menu.addItem(.separator())
+                    add(L("图库废纸篓…"), #selector(BrowserController.showSSHTrash))
+                }
+                add(L("重新读取文件夹"), #selector(BrowserController.reloadFolder))
+            }
+            return menu
+        }
         guard let target = clickedItem else { return background(browser: browser) }
         return item(browser: browser, target: target)
     }
@@ -255,7 +298,7 @@ final class QuickLookPresenter: NSObject, @preconcurrency QLPreviewPanelDataSour
     }
 
     func show(browser: BrowserController, startingAt index: Int? = nil) {
-        guard !browser.session.selection.isEmpty, let panel = QLPreviewPanel.shared() else { return }
+        guard !browser.isSSHLocation, !browser.session.selection.isEmpty, let panel = QLPreviewPanel.shared() else { return }
         reset()
         ownerBrowser = browser
         panel.dataSource = self
@@ -266,6 +309,7 @@ final class QuickLookPresenter: NSObject, @preconcurrency QLPreviewPanelDataSour
 
     func syncIfVisible(browser: BrowserController) {
         guard ownerBrowser === browser, isVisible, let panel = QLPreviewPanel.shared() else { return }
+        if browser.isSSHLocation { closeIfVisible(); return }
         synchronize(panel, browser: browser)
     }
 
@@ -318,7 +362,7 @@ final class FileClipboard {
     private(set) var isCut = false
     private var publishedChangeCount: Int?
 
-    init(pasteboard: NSPasteboard = .general) {
+    init(pasteboard: NSPasteboard = AppPreferences.pasteboard) {
         self.pasteboard = pasteboard
     }
 
@@ -363,6 +407,16 @@ final class FileClipboard {
         return pasteboard.availableType(from: MediaDrag.pasteboardTypes) == nil
     }
     var changeCount: Int { pasteboard.changeCount }
+
+    /// Only mark ownership. Keep SSH paths, versions and transfer intent in
+    /// the browser process. Never publish a remote item as a local file URL.
+    func markSSHSelection() -> Int? {
+        clear()
+        pasteboard.clearContents()
+        let marker = NSPasteboard.PasteboardType("io.github.dabi1226.RawGlance.ssh-selection")
+        guard pasteboard.setString(UUID().uuidString, forType: marker) else { return nil }
+        return pasteboard.changeCount
+    }
 
     /// 只消耗本次成功移动的项目。用户在等待期间复制的新内容始终优先。
     func didMove(_ moved: [URL], from expectedChangeCount: Int) {
@@ -501,6 +555,33 @@ final class FileOperations {
         return cancelled
     }
 
+    /// SSH jobs use separate file primitives, with the same progress,
+    /// cancellation and termination lifetime as mounted file operations.
+    func runSSH<T>(_ operation: @escaping (@escaping () -> Bool) -> T,
+                   completion: @escaping (T) -> Void) -> Bool {
+        lock.lock()
+        guard !running, !hasPendingWrites else { lock.unlock(); return false }
+        pendingWrites.enter()
+        running = true
+        cancelled = false
+        lock.unlock()
+        queue.async {
+            let result = operation { !self.isCancelled }
+            DispatchQueue.main.async {
+                defer { self.pendingWrites.leave() }
+                self.lock.withLock { self.running = false }
+                completion(result)
+            }
+        }
+        return true
+    }
+
+    func fulfillPromise(_ operation: () throws -> Void) rethrows {
+        pendingWrites.enter()
+        defer { pendingWrites.leave() }
+        try queue.sync(execute: operation)
+    }
+
     /// 单次改名和新建目录与移动、删除共用串行队列，避免主线程等待 SMB。
     func performEdit<T>(_ operation: @escaping () throws -> T, completion: @escaping (Result<T, Error>) -> Void) {
         pendingWrites.enter()
@@ -518,6 +599,14 @@ final class FileOperations {
              progress: @escaping (String) -> Void,
              completion: @escaping (Outcome) -> Void) {
         guard !urls.isEmpty else { completion(Outcome()); return }
+        let destIsFile: Bool
+        if case .transfer(let destination, _) = job { destIsFile = destination.isFileURL }
+        else { destIsFile = true }
+        guard destIsFile, urls.allSatisfy(\.isFileURL), expectedItems.allSatisfy({ $0.url.isFileURL }),
+              expectedDestination?.url.isFileURL != false else {
+            completion(Outcome(failed: [SSHLibraryError.readOnly.localizedDescription], requested: urls.count))
+            return
+        }
         lock.lock()
         guard !running else {
             lock.unlock()
@@ -558,8 +647,11 @@ final class FileOperations {
                 do {
                     switch job {
                     case .transfer(let destination, let move):
-                        let verb = move ? L("移动") : L("拷贝")
-                        report(L("正在%@ %@：%@", verb, step, name))
+                        func progressText(_ file: String, suffix: String = "") -> String {
+                            move ? L("正在移动 %@：%@%@", step, file, suffix)
+                                 : L("正在拷贝 %@：%@%@", step, file, suffix)
+                        }
+                        report(progressText(name))
                         _ = try Self.transfer(url, to: destination, move: move, expected: expected,
                                               targetFolder: targetFolder, cancelled: shouldCancel,
                                               onSourceRemoval: { removedPart = true },
@@ -569,7 +661,7 @@ final class FileOperations {
                                 return
                             }
                             let percent = total > 0 ? " (\(Int(Double(done) / Double(total) * 100))%)" : ""
-                            report(L("正在%@ %@：%@%@", verb, step, child, percent))
+                            report(progressText(child, suffix: percent))
                         }
                     case .trash:
                         report(L("正在移到废纸篓 %@：%@", step, name))
@@ -671,11 +763,19 @@ final class FileOperations {
         if cancelled() { throw CancellationError() }
     }
 
+    /// A missing filesystem identity cannot prove that two paths are the
+    /// same object. In particular, never unlink a replacement on that basis.
+    static func sameObject(_ a: stat, _ b: stat) -> Bool {
+        a.st_ino != 0 && a.st_ino == b.st_ino && a.st_dev == b.st_dev &&
+            (a.st_mode & S_IFMT) == (b.st_mode & S_IFMT)
+    }
+
     /// lstat 不跟随符号链接，也不会复用 URL 曾经缓存的文件属性。
     fileprivate struct Stamp {
         let info: stat
 
         init(_ url: URL, in parent: Directory? = nil) throws {
+            guard url.isFileURL else { throw SSHLibraryError.readOnly }
             var value = stat()
             let status: Int32
             if let parent {
@@ -697,11 +797,11 @@ final class FileOperations {
         var isDirectory: Bool { type == mode_t(S_IFDIR) }
 
         func sameObject(as other: Stamp) -> Bool {
-            info.st_dev == other.info.st_dev && info.st_ino == other.info.st_ino && type == other.type
+            FileOperations.sameObject(info, other.info)
         }
 
         func sameCreation(as other: Stamp) -> Bool {
-            sameObject(as: other) && info.st_ino != 0 &&
+            sameObject(as: other) &&
                 info.st_birthtimespec.tv_sec == other.info.st_birthtimespec.tv_sec &&
                 info.st_birthtimespec.tv_nsec == other.info.st_birthtimespec.tv_nsec
         }
@@ -721,7 +821,7 @@ final class FileOperations {
                 let value = Double(time.tv_sec) + Double(time.tv_nsec) / 1_000_000_000
                 return abs(value - expected.timeIntervalSince1970) < 0.000001
             }
-            guard item.url.standardizedFileURL.path == url.standardizedFileURL.path,
+            guard item.url.isFileURL, url.isFileURL, item.url.standardizedFileURL.path == url.standardizedFileURL.path,
                   item.isDirectory == isDirectory,
                   item.fileID == 0 || item.fileID == info.st_ino,
                   isDirectory || type == mode_t(S_IFLNK) || item.size == info.st_size,
@@ -778,6 +878,7 @@ final class FileOperations {
         lazy var copyPublication = CopyPublication.forDirectory(fd)
 
         init(_ url: URL, in parent: Directory? = nil, searchOnly: Bool = false) throws {
+            guard url.isFileURL else { throw SSHLibraryError.readOnly }
             let flags = (searchOnly ? O_SEARCH : O_RDONLY) | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
             let descriptor = parent.map { Darwin.openat($0.fd, url.lastPathComponent, flags) }
                 ?? Darwin.open(url.path, flags)
@@ -811,6 +912,7 @@ final class FileOperations {
     @discardableResult
     static func rename(_ item: MediaItem, to target: URL) throws -> Reversal {
         let source = item.url
+        guard source.isFileURL, target.isFileURL else { throw SSHLibraryError.readOnly }
         guard source.deletingLastPathComponent().standardizedFileURL.path ==
               target.deletingLastPathComponent().standardizedFileURL.path else { throw failure(L("只能在原文件夹内改名")) }
         let parent = try Directory(source.deletingLastPathComponent())
@@ -1274,9 +1376,19 @@ final class FileOperations {
         try destination.checkLocation()
         var occupied = stat()
         if fstatat(destination.fd, target.url.lastPathComponent, &occupied, AT_SYMLINK_NOFOLLOW) == 0 {
-            throw Self.failure(L("原位置已被占用，未覆盖任何文件"))
+            // On case-insensitive APFS the old spelling still resolves to our
+            // renamed item. Only let this exact self-alias reach RENAME_EXCL.
+            let name = url.lastPathComponent, previous = target.url.lastPathComponent
+            guard !change.fromTrash, name != previous,
+                  name.caseInsensitiveCompare(previous) == .orderedSame,
+                  parent.stamp.sameCreation(as: destination.stamp),
+                  Self.sameObject(current.info, occupied),
+                  fpathconf(destination.fd, _PC_CASE_SENSITIVE) == 0 else {
+                throw Self.failure(L("原位置已被占用，未覆盖任何文件"))
+            }
+        } else if errno != ENOENT {
+            throw Self.posixError(errno, at: target.url)
         }
-        guard errno == ENOENT else { throw Self.posixError(errno, at: target.url) }
         try Self.checkpoint(cancelled)
         if current.info.st_dev == destination.stamp.info.st_dev {
             try Self.renameExclusive(url, in: parent, original: current, to: target.url, in: destination)
@@ -1372,14 +1484,19 @@ final class FileOperations {
 
     /// Keep the verified handle through the exclusive rename. A path lookup after
     /// checking .Trashes would be able to land in a different user's directory.
+    static func isPrivateTrash(_ info: stat) -> Bool {
+        info.st_mode & S_IFMT == S_IFDIR && info.st_uid == geteuid() && info.st_mode & 0o077 == 0
+    }
+
     private static func openTrash(for url: URL) throws -> Directory? {
+        guard url.isFileURL else { throw SSHLibraryError.readOnly }
         func privateTrash(_ directory: Directory) throws -> Directory? {
             let info = directory.stamp.info
             guard faccessat(directory.fd, ".", W_OK | X_OK, 0) == 0 else {
                 throw posixError(errno, at: directory.url)
             }
             // Some writable shares cannot provide a private per-user directory.
-            return info.st_uid == geteuid() && info.st_mode & 0o077 == 0 ? directory : nil
+            return isPrivateTrash(info) ? directory : nil
         }
         func openOrCreate(_ folder: URL, in parent: Directory, mode: mode_t) throws -> Directory? {
             if mkdirat(parent.fd, folder.lastPathComponent, mode) != 0 {
@@ -1447,7 +1564,7 @@ enum FinderReveal {
     static func show(_ selection: @escaping () -> [URL]) {
         queue.async {
             let urls = selection()
-            if !urls.isEmpty { NSWorkspace.shared.activateFileViewerSelecting(urls) }
+            if !urls.isEmpty, urls.allSatisfy(\.isFileURL) { NSWorkspace.shared.activateFileViewerSelecting(urls) }
         }
     }
 }
@@ -1462,6 +1579,7 @@ enum MediaDrag {
     /// 三种读法（文件 URL、老文件名数组、纯文本）都能读到。
     static func pasteboardItem(for url: URL) -> NSPasteboardItem {
         let item = NSPasteboardItem()
+        guard url.isFileURL else { return item }
         item.setString(url.absoluteString, forType: .fileURL)
         item.setString(url.path, forType: .string)
         return item
@@ -1472,7 +1590,7 @@ enum MediaDrag {
     @discardableResult
     static func write(_ urls: [URL], to pasteboard: NSPasteboard,
                       marker: (NSPasteboard.PasteboardType, String)? = nil) -> Bool {
-        guard !urls.isEmpty else { return false }
+        guard !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
         let items = urls.map(pasteboardItem(for:))
         if let marker, !items[0].setString(marker.1, forType: marker.0) { return false }
         pasteboard.clearContents()
@@ -1565,6 +1683,7 @@ final class MediaDropReceiver {
         let drop: MediaDrag.Drop?
     }
     private var proposal: Proposal?
+    private var sshDrop: (selection: SSHSelection, target: SSHDestination)?
     private var payload: (input: Input, sources: MediaDrag.Sources?)?
     private let read: (NSPasteboard) -> [URL]
 
@@ -1575,6 +1694,7 @@ final class MediaDropReceiver {
     func reset() {
         proposal = nil
         payload = nil
+        sshDrop = nil
     }
 
     func validate(_ info: NSDraggingInfo, browser: BrowserController?, over item: MediaItem?) -> NSDragOperation {
@@ -1587,6 +1707,24 @@ final class MediaDropReceiver {
         if let proposal, proposal.input == input, proposal.directory == directory,
            proposal.folder == folder, proposal.operation == operation {
             return proposal.drop?.operation ?? []
+        }
+        sshDrop = nil
+        if directory.isSSHLibrary {
+            // Accept only same-library drags from our own views, never an
+            // external promised file or a fabricated remote pasteboard URL.
+            guard !operation.isEmpty, let folder, let origin = info.draggingSource as? MediaDragOrigin,
+                  let selection = try? SSHLibraryStore.shared.selection(origin.draggedMedia),
+                  selection.libraryID == directory.sshLibraryID,
+                  !selection.items.contains(where: { $0.url == folder.url }),
+                  folder.url.deletingLastPathComponent().browsingPath == directory.browsingPath,
+                  let target = try? SSHLibraryStore.shared.destination(folder.url, selectedFolder: folder) else {
+                reset()
+                return []
+            }
+            sshDrop = (selection, target)
+            let drop = MediaDrag.Drop(urls: selection.items.map(\.url), destination: folder.url, operation: operation)
+            proposal = Proposal(input: input, directory: directory, folder: folder, operation: operation, drop: drop)
+            return operation
         }
         if payload?.input != input {
             let urls = (info.draggingSource as? MediaDragOrigin)?.draggedMedia.map(\.url)
@@ -1609,6 +1747,12 @@ final class MediaDropReceiver {
         let originals = (info.draggingSource as? MediaDragOrigin)?.draggedMedia
         if let originals {
             guard originals.map(\.url) == drop.urls else { return false }
+        }
+        if proposal.directory.isSSHLibrary {
+            guard let sshDrop, originals == sshDrop.selection.items, sshDrop.target.url == drop.destination,
+                  let folder = proposal.folder, browser.session.item(at: browser.session.index(of: folder.url) ?? -1) == folder
+            else { return false }
+            return browser.sshTransfer(sshDrop.selection, to: sshDrop.target, move: drop.operation == .move)
         }
         return browser.transferFiles(drop.urls, to: drop.destination, move: drop.operation == .move,
                                      originals: originals, target: proposal.folder)

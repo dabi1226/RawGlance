@@ -15,11 +15,11 @@ final class ThumbnailOrderTests: WallTestCase {
     override func setUpWithError() throws {
         try super.setUpWithError()
         let key = DirectoryIndexCache.freshnessKey
-        let original = UserDefaults.standard.object(forKey: key)
-        UserDefaults.standard.set(60, forKey: key)
+        let original = BrowserStorage.defaults.object(forKey: key)
+        BrowserStorage.defaults.set(60, forKey: key)
         addTeardownBlock {
-            if let original { UserDefaults.standard.set(original, forKey: key) }
-            else { UserDefaults.standard.removeObject(forKey: key) }
+            if let original { BrowserStorage.defaults.set(original, forKey: key) }
+            else { BrowserStorage.defaults.removeObject(forKey: key) }
         }
     }
 
@@ -115,9 +115,69 @@ final class ThumbnailOrderTests: WallTestCase {
         XCTAssertEqual(list.sourceDecodes, 1)
     }
 
+    func testNetworkGridReadsLocalTilesBehindThreeBlockedOriginals() throws {
+        let files = Array(try MediaEnumerator.scan(library).filter(\.isPhoto).prefix(5))
+        let cache = ThumbnailCache(root: root.appendingPathComponent("blocked-wall"))
+        defer { cache.closeTestDatabase() }
+        let image = try PreviewDecoder.decode(url: files[3].url, maxPixelSize: 960).image
+        cache.store(.init(url: files[3].url, pixelSize: 1536, image: image, stamp: files[3].version))
+        cache.flush()
+        try fm.removeItem(at: files[3].url)
+        let grid = ThumbnailPipeline(maxPixelSize: 1536, diskCache: cache, upgradesThumbnails: true)
+        grid.configureMediaDecoding(volume: .network, tier: .large)
+        grid.maxConcurrentJobs = 3
+        let gate = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var opened = [URL]()
+        grid.cancellableBoundedDecode = { url, _, _, _ in
+            lock.withLock { opened.append(url) }
+            _ = gate.wait(timeout: .now() + 4)
+            return ThumbnailResult(image: image, source: .full, bytesRead: 1)
+        }
+        defer { grid.setPaused(true); for _ in 0..<3 { gate.signal() } }
+        grid.reset(items: files)
+        grid.request(indices: [0, 1, 2])
+        XCTAssertTrue(spin { lock.withLock { opened.count == 3 } })
+        grid.request(indices: [0, 1, 2, 3, 4], visibleCount: 4)
+        XCTAssertTrue(spin(seconds: 1) { grid.diskHits == 1 })
+        XCTAssertEqual(grid.preview(at: 3)?.image.width, image.width)
+        XCTAssertEqual(grid.bytesTransferred, 0)
+        XCTAssertEqual(Set(lock.withLock { opened }), Set(files.prefix(3).map(\.url)))
+    }
+
+    func testNetworkGridCanSkipIntermediateDemandAndUpgradeAnEmbeddedDiskHit() throws {
+        let files = Array(try MediaEnumerator.scan(library).filter(\.isPhoto).prefix(5))
+        let cache = ThumbnailCache(root: root.appendingPathComponent("quick-wall"))
+        defer { cache.closeTestDatabase() }
+        let full = try PreviewDecoder.decode(url: files[3].url, maxPixelSize: 960).image
+        let tiny = try PreviewDecoder.resize(image: full, maxPixelSize: 150).image
+        cache.store(.init(url: files[3].url, pixelSize: 1536, image: tiny, source: .embedded, stamp: files[3].version))
+        cache.flush()
+        let grid = ThumbnailPipeline(maxPixelSize: 1536, diskCache: cache, upgradesThumbnails: true)
+        grid.configureMediaDecoding(volume: .network, tier: .large)
+        let lock = NSLock()
+        var opened = [URL]()
+        grid.cancellableBoundedDecode = { url, _, _, _ in
+            lock.withLock { opened.append(url) }
+            return ThumbnailResult(image: full, source: .full, bytesRead: 1)
+        }
+        defer { grid.setPaused(true) }
+        grid.reset(items: files)
+        grid.notifyUserInteraction()
+        grid.request(indices: [0, 1])
+        grid.request(indices: [3])
+        XCTAssertTrue(spin { grid.preview(at: 3)?.image.width == full.width })
+        XCTAssertEqual(grid.diskHits, 1)
+        XCTAssertEqual(lock.withLock { opened }, [files[3].url])
+        cache.flush()
+        XCTAssertEqual(cache.image(for: .init(url: files[3].url, pixelSize: 1536, stamp: files[3].version))?.image.width,
+                       full.width)
+    }
+
     func testListReadsWallTilesWhileAllNetworkSlotsAreOccupiedAndNeverWritesSmallCopies() throws {
         let files = Array(try MediaEnumerator.scan(library, volume: .network).filter(\.isPhoto).prefix(4))
         let cache = ThumbnailCache(root: root.appendingPathComponent("row-cache"))
+        defer { cache.closeTestDatabase() }
         let photo = try PreviewDecoder.decode(url: files[2].url, maxPixelSize: 1536).image
         let tiny = try PreviewDecoder.resize(image: photo, maxPixelSize: 240).image
         for (item, pixels) in zip(files.suffix(2), [photo, tiny]) {
@@ -159,6 +219,7 @@ final class ThumbnailOrderTests: WallTestCase {
     func testListRejectsStaleWallTileAndStillChecksVersionAfterReadingTheSource() throws {
         let item = try XCTUnwrap(MediaEnumerator.scan(library).first { $0.kind == .image })
         let cache = ThumbnailCache(root: root.appendingPathComponent("row-cache"))
+        defer { cache.closeTestDatabase() }
         let old = try PreviewDecoder.decode(url: item.url, maxPixelSize: 1536)
         cache.store(.init(url: item.url, pixelSize: 1536, image: old.image, stamp: item.version))
         cache.flush()

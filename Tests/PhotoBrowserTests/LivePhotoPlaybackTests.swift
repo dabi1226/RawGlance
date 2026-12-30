@@ -95,6 +95,33 @@ final class LivePhotoPlaybackTests: WallTestCase {
         XCTAssertEqual(lookups, 3)
     }
 
+    func testCancelledFileWorkReturnsBeforeBlockedReadAndIgnoresLateCompletion() async throws {
+        let entered = expectation(description: "read started")
+        let returned = expectation(description: "Swift caller released")
+        let finished = expectation(description: "late result discarded")
+        let gate = DispatchSemaphore(value: 0)
+        let job = Task {
+            defer { returned.fulfill() }
+            do {
+                _ = try await MediaFileWork.read { cancelled in
+                    entered.fulfill()
+                    _ = gate.wait(timeout: .now() + 5)
+                    XCTAssertTrue(cancelled())
+                    finished.fulfill()
+                    return 1
+                }
+                XCTFail("late read result escaped")
+            } catch is CancellationError {} catch { XCTFail("\(error)") }
+        }
+        await fulfillment(of: [entered], timeout: 2)
+        job.cancel()
+        await fulfillment(of: [returned], timeout: 1)
+        gate.signal()
+        await fulfillment(of: [finished], timeout: 2)
+        let result = try await MediaFileWork.read { _ in 42 }
+        XCTAssertEqual(result, 42)
+    }
+
     func testLiveVerificationProbesNamesFirstAndBoundsTheFirstBatchWithoutAssumingUniqueness() async {
         let still = entry("camera.heic"), named = entry("Camera.MOV")
         let others = (0..<4000).map { entry("clip\($0).mov") }

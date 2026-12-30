@@ -142,11 +142,7 @@ public final class DirectoryIndexCache {
     }
 
     public static func defaultRoot() -> URL {
-        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        let bundle = Bundle.main.bundleIdentifier ?? "io.github.dabi1226.RawGlance"
-        return base.appendingPathComponent(bundle, isDirectory: true)
-            .appendingPathComponent("DirectoryIndex", isDirectory: true)
+        BrowserStorage.cacheDirectory.appendingPathComponent("DirectoryIndex", isDirectory: true)
     }
 
     public struct Snapshot {
@@ -193,6 +189,7 @@ public final class DirectoryIndexCache {
             remove(path: path, scannedAt: entry.scannedAt)
             return nil
         }
+        if directory.isSSHLibrary { return nil } // Expired snapshots need a fresh SSH listing.
         let liveVolume = VolumeKind.of(directory)
         guard entry.volume == liveVolume, let live = Self.directoryModified(directory),
               abs(live - entry.directoryModified) < 0.001 else { return stale() }
@@ -220,8 +217,8 @@ public final class DirectoryIndexCache {
 
     /// 0 表示关闭：每次进目录都验证。默认 30 秒。
     public static var freshness: TimeInterval {
-        if UserDefaults.standard.object(forKey: freshnessKey) == nil { return 30 }
-        return TimeInterval(UserDefaults.standard.integer(forKey: freshnessKey))
+        if BrowserStorage.defaults.object(forKey: freshnessKey) == nil { return 30 }
+        return TimeInterval(BrowserStorage.defaults.integer(forKey: freshnessKey))
     }
 
     public static var freshnessEnabled: Bool { freshness > 0 }
@@ -271,12 +268,17 @@ public final class DirectoryIndexCache {
     public func cachedFolderSample(for directory: URL, directoryModified: TimeInterval) -> [MediaItem]? {
         guard directoryModified > 0 else { return nil }
         let path = directory.browsingPath
-        if let fullEntry = load(path: path),
-           abs(fullEntry.directoryModified - directoryModified) < 0.000001 {
+        func candidates(_ fullEntry: Entry) -> [MediaItem]? {
+            guard abs(fullEntry.directoryModified - directoryModified) < 0.000001 else { return nil }
             let stills = fullEntry.items.lazy.filter { !$0.isDirectory && ($0.kind == .image || $0.kind == .raw) }
             let regular = stills.filter { $0.kind == .image }
             let first = Array(regular.prefix(8))
             return first.count >= 4 ? first : Array(stills.prefix(8))
+        }
+        // A compact sample is enough. Avoid decoding a large listing from disk
+        // unless both the in-memory listing and this sample missed.
+        if let entry = memoryLock.withLock({ cachedLocked(path) }), let items = candidates(entry) {
+            return items
         }
         ensureSamplesLoaded()
         let hit = memoryLock.withLock { () -> SampleEntry? in
@@ -286,10 +288,10 @@ public final class DirectoryIndexCache {
             return candidate
         }
         let prefix = path == "/" ? "/" : path + "/"
-        guard let hit, hit.items.count <= 8, hit.items.allSatisfy({
-                  Self.isDirectChild($0, prefix: prefix) && !$0.isDirectory && ($0.kind == .raw || $0.kind == .image)
-              }) else { return nil }
-        return hit.items
+        if let hit, hit.items.count <= 8, hit.items.allSatisfy({
+            Self.isDirectChild($0, prefix: prefix) && !$0.isDirectory && ($0.kind == .raw || $0.kind == .image)
+        }) { return hit.items }
+        return load(path: path).flatMap(candidates)
     }
 
     public func storeFolderSample(_ items: [MediaItem], for directory: URL, directoryModified: TimeInterval) {
@@ -399,7 +401,7 @@ public final class DirectoryIndexCache {
     private func purge(subtree: String? = nil, onDiskOnly: Bool = false) -> CacheMutationResult {
         func matches(_ path: String) -> Bool {
             guard let subtree else { return true }
-            return subtree == "/" || path == subtree || path.hasPrefix(subtree + "/")
+            return path == subtree || path.hasPrefix(subtree == "/" ? "/" : subtree + "/")
         }
 
         var removed = Set<String>()
@@ -495,8 +497,13 @@ public final class DirectoryIndexCache {
     }
 
     private static func isDirectChild(_ item: MediaItem, prefix: String) -> Bool {
-        return item.url.isFileURL && !item.name.isEmpty && !item.name.hasPrefix(".") &&
-            !item.name.contains("/") && !item.name.contains("\0") && item.url.path == prefix + item.name
+        guard !item.name.isEmpty, !item.name.hasPrefix("."), !item.name.contains("/"), !item.name.contains("\0") else { return false }
+        if prefix.hasPrefix("rawglance-ssh://") {
+            guard let folder = URL(string: prefix), item.url.sshRelativePath != nil else { return false }
+            return item.url == folder.appendingPathComponent(item.name, isDirectory: item.isDirectory) &&
+                item.kind == SSHLibraryStore.kind(for: item.name, directory: item.isDirectory)
+        }
+        return item.url.isFileURL && item.url.path == prefix + item.name
     }
 
     // MARK: - Plumbing
@@ -538,7 +545,9 @@ public final class DirectoryIndexCache {
         memoryOnlySamples.remove(path)
         queue.async { [self] in
             guard diskPersistenceEnabled else { return }
-            _ = try? CacheFile(root: root, name: Self.fileName(for: path)).remove()
+            for spelling in cachePathSpellings(path) {
+                _ = try? CacheFile(root: root, name: Self.fileName(for: spelling)).remove()
+            }
             var removedFromDisk = false
             if loadSamples {
                 loadSamplesOnQueue()
@@ -561,7 +570,7 @@ public final class DirectoryIndexCache {
     }
 
     static func directoryModified(_ directory: URL) -> TimeInterval? {
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: directory.path),
+        guard directory.isFileURL, let attributes = try? FileManager.default.attributesOfItem(atPath: directory.path),
               let date = attributes[.modificationDate] as? Date else { return nil }
         return date.timeIntervalSince1970
     }

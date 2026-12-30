@@ -57,7 +57,8 @@ public enum ImageDecodeWorker {
             try file.check()
             if ProcessInfo.processInfo.systemUptime >= until { throw MediaLimits.Limit.timedOut }
         }
-        defer { permit.signal() }
+        let admission = BoundedProcess.Admission(acquired: permit)
+        defer { withExtendedLifetime(admission) {} }
         try file.check()
         let requested = min(MediaLimits.stripSide, max(1, edge))
         let args = [marker, String(requested), network ? "remote" : "local", thumbnail ? "tile" : "photo",
@@ -69,18 +70,26 @@ public enum ImageDecodeWorker {
         }
         let result = try BoundedProcess.run(executable: executable, arguments: args, environment: environment,
             input: input, priority: priority, timeout: network ? (thumbnail ? 25 : 120) : (thumbnail ? 12 : 30),
-            outputLimit: maxOutput, cancelled: { !file.needed() })
+            outputLimit: maxOutput, admission: admission, cancelled: { !file.needed() })
         try file.check()
-        switch result.status {
-        case 0: break
-        case 65: throw MediaLimits.Limit.photo
-        case 66: throw MediaLimits.Limit.automatic
-        case 67: throw MediaLimits.Limit.memory
-        case 68: throw POSIXError(.EIO)
-        case 69: throw MediaLimits.Limit.readBudget
-        default: throw CocoaError(.fileReadCorruptFile)
-        }
+        try validateExit(result.status)
         return try unpack(result.output, maximum: requested)
+    }
+
+    private enum ExitStatus: Int32 {
+        case ok = 0, photo = 65, automatic, memory, io, readBudget
+    }
+
+    static func validateExit(_ code: Int32) throws {
+        switch ExitStatus(rawValue: code) {
+        case .ok: return
+        case .photo: throw MediaLimits.Limit.photo
+        case .automatic: throw MediaLimits.Limit.automatic
+        case .memory: throw MediaLimits.Limit.memory
+        case .io: throw POSIXError(.EIO)
+        case .readBudget: throw MediaLimits.Limit.readBudget
+        case nil: throw CocoaError(.fileReadCorruptFile)
+        }
     }
 
     /// Validate the child response before forming a CGImage. Stride includes
@@ -114,13 +123,13 @@ public enum ImageDecodeWorker {
         let watchdog = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
         watchdog.schedule(deadline: .now(), repeating: .milliseconds(30))
         watchdog.setEventHandler {
-            if footprint() > budget { _exit(67) }
+            if footprint() > budget { _exit(ExitStatus.memory.rawValue) }
             if getppid() == 1 { _exit(1) }
         }
         watchdog.resume()
         defer { watchdog.cancel() }
         do {
-            let cap = network ? (thumbnail ? 32 : 512) * 1024 * 1024 : Int(MediaLimits.photoBytes)
+            let cap = MediaLimits.readByteLimit(network: network, thumbnail: thumbnail)
             let file = try PreviewFile(taking: dup(STDIN_FILENO), format: format, byteLimit: cap, needed: { true })
             let (frame, read) = try PreviewDecoder.readPrimary(file: file, edge: edge, network: network,
                                                               thumbnail: thumbnail)
@@ -138,10 +147,10 @@ public enum ImageDecodeWorker {
             try stream.write(contentsOf: info)
             try stream.write(contentsOf: pixels as Data)
             _exit(0)
-        } catch MediaLimits.Limit.photo { _exit(65) }
-        catch MediaLimits.Limit.automatic { _exit(66) }
-        catch MediaLimits.Limit.readBudget { _exit(69) }
-        catch is POSIXError { _exit(68) }
+        } catch MediaLimits.Limit.photo { _exit(ExitStatus.photo.rawValue) }
+        catch MediaLimits.Limit.automatic { _exit(ExitStatus.automatic.rawValue) }
+        catch MediaLimits.Limit.readBudget { _exit(ExitStatus.readBudget.rawValue) }
+        catch is POSIXError { _exit(ExitStatus.io.rawValue) }
         catch { _exit(1) }
     }
 

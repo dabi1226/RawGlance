@@ -6,6 +6,10 @@ import ImageIO
 public enum MediaLimits {
     static let pngEnd: [UInt8] = [0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]
     public static let photoBytes: Int64 = 8 * 1024 * 1024 * 1024
+    static func readByteLimit(network: Bool, thumbnail: Bool) -> Int {
+        network ? (thumbnail ? 32 : 512) * 1024 * 1024 : Int(photoBytes)
+    }
+
     public static let photoSide = 131_072
     public static let photoPixels = 512_000_000
     public static let automaticPixels = 160_000_000

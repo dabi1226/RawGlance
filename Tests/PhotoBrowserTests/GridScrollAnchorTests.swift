@@ -296,6 +296,86 @@ final class GridScrollAnchorTests: XCTestCase {
     }
 
     /// 不只检查结束位置：点击之后的每一帧都应是新布局的正确位置。
+    @MainActor
+    func testSwitchingBrowsersIgnoresSelectionOutsideUsableViewport() throws {
+        let (browser, window) = try makeWall()
+        let grid = browser.gridController
+        let list = browser.listController
+        browser.session.select(index: 0)
+        scroll(grid, to: 2200)
+        let position = try XCTUnwrap(grid.browsingAnchor)
+        XCTAssertGreaterThan(position, 0)
+        browser.switchMode(.list)
+        window.layoutIfNeeded()
+        let viewport = BrowserTransitionSource.viewport(of: try XCTUnwrap(list.table.enclosingScrollView), in: list.table)
+        XCTAssertTrue(list.table.rect(ofRow: position).intersects(viewport))
+        XCTAssertEqual(browser.session.selection, [0])
+        browser.session.clearSelection()
+        list.scrollToOffsetForTesting(4800)
+        let next = try XCTUnwrap(list.browsingAnchor)
+        browser.switchMode(.grid)
+        window.layoutIfNeeded()
+        XCTAssertTrue(grid.visibleIndexes.contains(next))
+        XCTAssertTrue(browser.session.selection.isEmpty)
+    }
+
+    func testScrollHistoryKeepsRecentlyUpdatedDirectories() {
+        var history = ScrollHistory()
+        for i in 0..<64 { history[String(i)] = CGFloat(i) }
+        history["0"] = 128
+        history["new"] = 900
+        XCTAssertNil(history["1"])
+        XCTAssertEqual(history["0"], 128)
+        history["0"] = nil
+        XCTAssertNil(history["0"])
+    }
+
+    func testStyleRadiusFollowsTheDisplayedCropAndReversesInPlace() throws {
+        let (browser, _) = try makeWall()
+        let grid = browser.gridController, path = IndexPath(item: 0, section: 0)
+        XCTAssertTrue(wait { grid.thumbnail(at: 0) != nil })
+        let cell = try XCTUnwrap(grid.collection.item(at: path) as? MediaGridItem)
+        let layout = try XCTUnwrap(grid.collection.collectionViewLayout as? GridLayout)
+        let initial = cell.presentedRadiusForTesting
+        let end = GridStyle.square.cornerRadius(for: grid.zoom, photoArea: layout.photoArea)
+        grid.setStyle(.square)
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, abs(end - initial) > 0.1 {
+            XCTAssertTrue(wait(seconds: 1) {
+                let radius = cell.presentedRadiusForTesting
+                return radius > min(initial, end) + 0.02 && radius < max(initial, end) - 0.02
+            })
+        }
+        grid.setStyle(.fit)
+        XCTAssertTrue(wait { !cell.isCroppingForTesting && abs(cell.presentedRadiusForTesting - initial) < 0.1 })
+    }
+
+    func testReenteringRowAlignedUnderToolbarDoesNotLoseARow() throws {
+        let (browser, window) = try makeWall()
+        let grid = browser.gridController
+        let folder = try XCTUnwrap(browser.session.directory)
+        let sibling = folder.appendingPathComponent("Other", isDirectory: true)
+        try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: true)
+        browser.reloadFolder()
+        waitForScan(browser)
+        let clip = try XCTUnwrap(grid.collection.enclosingScrollView?.contentView)
+        let layout = try XCTUnwrap(grid.collection.collectionViewLayout as? GridLayout)
+        let path = IndexPath(item: 60, section: 0)
+        let top = try XCTUnwrap(layout.layoutAttributesForItem(at: path)).frame.minY
+        XCTAssertGreaterThan(clip.contentInsets.top, 0)
+        scroll(grid, to: top - clip.contentInsets.top)
+        let original = try XCTUnwrap(grid.browsingAnchor)
+        XCTAssertEqual(original, path.item)
+        for _ in 0..<2 {
+            browser.open(sibling)
+            waitForScan(browser)
+            browser.open(folder)
+            waitForScan(browser)
+            window.layoutIfNeeded()
+            XCTAssertEqual(grid.browsingAnchor, original)
+            XCTAssertNotNil(grid.collection.item(at: path))
+        }
+    }
+
     func testStyleAndZoomDoNotAnimateTheScrollPosition() throws {
         let (browser, _) = try makeWall()
         let grid = browser.gridController
@@ -630,9 +710,7 @@ final class GridScrollAnchorTests: XCTestCase {
 
     /// 闪一下的根源是"换完之后视口里出现了空白的格子"。
     ///
-    /// 换档位会重建一批可见格子，这是 AppKit 自己的取舍，改不掉；能保证的是新格子上来就有
-    /// 像素（缩略图在内存缓存里）、并且换的过程中视口顶部那几张始终留在视口里。只要这两条
-    /// 成立，用户看到的就是照片在原地长大／收小，而不是整屏白一下。
+    /// 直接检查换档返回当帧已缓存的图是否绑定到新格子，随后再核对落定位置。
     func testZoomNeverLeavesBlankCellsInTheViewport() throws {
         let (browser, window) = try makeWall()
         let grid = browser.gridController
@@ -642,8 +720,20 @@ final class GridScrollAnchorTests: XCTestCase {
         settle(grid)
         scroll(grid, to: 800)
         let before = try anchor(grid)
+        let original = Set(grid.visibleIndexesForTesting)
+        XCTAssertTrue(wait { original.allSatisfy { grid.thumbnail(at: $0) != nil } })
 
         grid.setZoom(.five)
+        // Do not run the event loop or trigger another layout before this check.
+        let common = original.intersection(grid.visibleIndexesForTesting)
+        XCTAssertTrue(common.contains(before.index))
+        for index in common {
+            let path = IndexPath(item: index, section: 0)
+            let item = try XCTUnwrap(browser.session.item(at: index))
+            let cell = try XCTUnwrap(grid.collection.item(at: path) as? MediaGridItem)
+            XCTAssertFalse(cell.view.isHiddenOrHasHiddenAncestor)
+            XCTAssertNotNil(cell.displayedContent(for: item)?.image, "换档首帧缺图或文件身份不符 \(index)")
+        }
         settle(grid)
 
         let clip = try XCTUnwrap(grid.collection.enclosingScrollView?.contentView)

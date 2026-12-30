@@ -179,7 +179,7 @@ final class PhotoCatalog {
             guard let self, note.object as? ThumbnailCache === self.cache else { return }
             if let root = note.userInfo?["directory"] as? URL, let path = self.directory?.browsingPath {
                 let prefix = root.browsingPath
-                guard prefix == "/" || path == prefix || path.hasPrefix(prefix + "/") else { return }
+                guard path == prefix || path.hasPrefix(prefix == "/" ? "/" : prefix + "/") else { return }
             }
             self.reset()
             self.onChange?()

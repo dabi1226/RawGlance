@@ -120,7 +120,8 @@ public enum ThumbnailDecoder {
                               knownFileSize: Int64? = nil,
                               network: Bool = false,
                               shouldContinue: @escaping () -> Bool = { true }) throws -> ThumbnailResult {
-        try autoreleasepool {
+        guard url.isFileURL else { throw CocoaError(.fileReadInvalidFileName) }
+        return try autoreleasepool {
             guard shouldContinue() else { throw CancellationError() }
             let edge = min(MediaLimits.previewSide, max(1, maxPixelSize))
             let floor = drawnEdge > 0 ? drawnEdge : edge
@@ -176,11 +177,26 @@ public enum ThumbnailDecoder {
                                       shouldContinue: shouldContinue)
             }
 
+            // Camera APP segments can hide the SOF beyond the 64 KiB SMB prefix.
+            // Reuse the first ordinary tail chunk before buffering the entire
+            // image. A metadata seek per segment would penalize normal photos.
+            let chunk = 256 * 1024
+            if network, ImageDecodeWorker.isAvailable, fileSize - data.count > chunk,
+               isJPEG(data), RawPreviewExtractor.baselineJPEGDimensions(in: data) == nil {
+                let start = data.count
+                try appendChunks(to: &data, fd: fd, offset: start, limit: chunk, chunkSize: chunk,
+                                 shouldContinue: shouldContinue)
+                if try needsIsolation(header: data) {
+                    return try fileBacked(url: url, edge: edge, network: true, inspectedBytes: data.count,
+                                          shouldContinue: shouldContinue)
+                }
+            }
+
             // Continue on the same descriptor without holding a second copy of the tail.
             let offset = data.count
             data.reserveCapacity(fileSize)
             try appendChunks(to: &data, fd: fd, offset: offset, limit: fileSize - offset,
-                             chunkSize: 256 * 1024, shouldContinue: shouldContinue)
+                             chunkSize: chunk, shouldContinue: shouldContinue)
             guard shouldContinue() else { throw CancellationError() }
             return try finished(data, url: url, edge: edge, network: network, needed: shouldContinue)
         }
@@ -294,6 +310,7 @@ public enum ThumbnailDecoder {
                                      network: Bool = false,
                                      maximumRawBytes: Int = 42 * 1024 * 1024,
                                      shouldContinue: () -> Bool = { true }) throws -> ThumbnailResult? {
+        guard url.isFileURL else { return nil }
         guard shouldContinue() else { throw CancellationError() }
         let edge = min(MediaLimits.previewSide, max(1, maxPixelSize))
         let ext = url.pathExtension.lowercased()
@@ -315,8 +332,12 @@ public enum ThumbnailDecoder {
         let head = try readChunked(fd: fd, offset: 0, limit: max(1, limit), shouldContinue: shouldContinue)
         guard !head.isEmpty else { return nil }
         if head.count >= knownSize { return downscaleComplete(head, edge: edge) }
-        guard let embedded = embeddedResult(in: head, edge: edge, usableAs: 0) else { return nil }
         let floor = minimumEdge > 0 ? minimumEdge : max(96, edge / max(1, covering))
+        return quickEmbedded(in: head, edge: edge, floor: floor)
+    }
+
+    static func quickEmbedded(in head: Data, edge: Int, floor: Int) -> ThumbnailResult? {
+        guard let embedded = embeddedResult(in: head, edge: edge, usableAs: 0) else { return nil }
         guard min(embedded.image.width, embedded.image.height) >= floor, isUsable(embedded.image) else { return nil }
         return embedded
     }
@@ -483,7 +504,7 @@ public enum ThumbnailDecoder {
                 let marker = bytes[offset]
                 offset += 1
                 if marker == 0xDA || marker == 0xD9 { break }
-                if marker == 0xD8 || (0xD0...0xD7).contains(marker) { continue }
+                if marker == 0x01 || marker == 0xD8 || (0xD0...0xD7).contains(marker) { continue }
                 guard offset + 2 <= count else { break }
                 let segLen = (Int(bytes[offset]) << 8) | Int(bytes[offset + 1])
                 guard segLen >= 2, offset + segLen <= count else { break }
@@ -627,6 +648,10 @@ public enum ThumbnailDecoder {
                 }
                 // Everything after the first SOS (or EOI) belongs to the main image.
                 if marker == 0xDA || marker == 0xD9 { break }
+                if marker == 0x01 || (0xD0...0xD7).contains(marker) {
+                    offset += 2
+                    continue
+                }
                 let length = Int(bytes[offset + 2]) << 8 | Int(bytes[offset + 3])
                 guard length >= 2, offset + 2 + length <= bytes.count else { break }
                 offset += 2 + length
@@ -744,7 +769,7 @@ public enum ThumbnailDecoder {
         return CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
     }
 
-    private static func dimensions(_ properties: [CFString: Any]) -> (width: Int, height: Int)? {
+    public static func dimensions(_ properties: [CFString: Any]) -> (width: Int, height: Int)? {
         guard let (width, height) = MediaLimits.dimensions(properties) else { return nil }
         // An EXIF orientation of 5–8 swaps the axes.
         let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
@@ -923,6 +948,7 @@ enum RawPreviewExtractor {
                         onTiledDNG: ((DNGDetail) -> Void)? = nil,
                         shouldContinue: () -> Bool) throws -> ThumbnailResult? {
         guard shouldContinue() else { throw CancellationError() }
+        guard url.isFileURL else { throw CocoaError(.fileReadInvalidFileName) }
         let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         defer { close(fd) }
@@ -935,25 +961,59 @@ enum RawPreviewExtractor {
         guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG else { throw CocoaError(.fileReadUnknown) }
         guard st.st_size <= MediaLimits.photoBytes else { throw MediaLimits.Limit.photo }
         guard st.st_size > 64 else { return nil }
-        let fileSize = Int(st.st_size)
-        var bytesRead = 0
+        return try extract(from: .file(fd), fileSize: Int(st.st_size), maxPixelSize: maxPixelSize,
+                           minimumEdge: minimumEdge, maximumBytes: maximumBytes, largeDetailOnly: largeDetailOnly,
+                           onTiledDNG: onTiledDNG, shouldContinue: shouldContinue)
+    }
 
+    /// RAF and CR3 and some TIFF/RAW variants have no compact SSH preview.
+    /// Feed the same bounded parser with version-checked ranges in that case.
+    static func extract(_ item: MediaItem, store: SSHLibraryStore, maxPixelSize: Int, minimumEdge: Int,
+                        largeDetailOnly: Bool = false, onTiledDNG: ((DNGDetail) -> Void)? = nil,
+                        shouldContinue: () -> Bool) throws -> ThumbnailResult? {
+        guard item.kind == .raw, item.url.isSSHLibrary, item.size > 64,
+              item.size <= MediaLimits.photoBytes else { return nil }
+        return try extract(from: .library(item, store), fileSize: Int(item.size), maxPixelSize: maxPixelSize,
+                           minimumEdge: minimumEdge, maximumBytes: 42 * 1024 * 1024, largeDetailOnly: largeDetailOnly,
+                           onTiledDNG: onTiledDNG, shouldContinue: shouldContinue)
+    }
+
+    private enum ByteSource {
+        case file(Int32)
+        case library(MediaItem, SSHLibraryStore)
+
+        func read(offset: Int, limit: Int, shouldContinue: () -> Bool) throws -> Data {
+            switch self {
+            case .file(let fd):
+                return try ThumbnailDecoder.readChunked(fd: fd, offset: offset, limit: limit, shouldContinue: shouldContinue)
+            case .library(let item, let store):
+                guard offset >= 0, limit >= 0, limit <= item.size, offset <= Int(item.size) - limit else {
+                    throw MediaLimits.Limit.readBudget
+                }
+                return try store.read(item, range: offset..<(offset + limit), needed: shouldContinue)
+            }
+        }
+    }
+
+    private static func extract(from source: ByteSource, fileSize: Int, maxPixelSize: Int, minimumEdge: Int,
+                                maximumBytes: Int, largeDetailOnly: Bool, onTiledDNG: ((DNGDetail) -> Void)?,
+                                shouldContinue: () -> Bool) throws -> ThumbnailResult? {
+        var bytesRead = 0
         let headLimit = min(fileSize, initialWindowSize, max(0, maximumBytes))
-        let head = try ThumbnailDecoder.readChunked(fd: fd, offset: 0, limit: headLimit,
-                                                    shouldContinue: shouldContinue)
+        let head = try source.read(offset: 0, limit: headLimit, shouldContinue: shouldContinue)
         bytesRead += head.count
         guard head.count >= 16 else { return nil }
 
         if head.starts(with: "FUJIFILMCCD-RAW ".utf8) {
             if largeDetailOnly { return nil }
-            return try extractRAF(fd: fd, head: head, fileSize: fileSize, maxPixelSize: maxPixelSize,
+            return try extractRAF(source: source, head: head, fileSize: fileSize, maxPixelSize: maxPixelSize,
                                   minimumEdge: minimumEdge, initialBytesRead: bytesRead,
                                   maximumBytes: maximumBytes, shouldContinue: shouldContinue)
         }
 
         if isCR3Header(head) {
             if largeDetailOnly { return nil }
-            return try extractCR3(fd: fd, head: head, fileSize: fileSize, maxPixelSize: maxPixelSize,
+            return try extractCR3(source: source, head: head, fileSize: fileSize, maxPixelSize: maxPixelSize,
                                   minimumEdge: minimumEdge, initialBytesRead: bytesRead,
                                   maximumBytes: maximumBytes, shouldContinue: shouldContinue)
         }
@@ -966,8 +1026,7 @@ enum RawPreviewExtractor {
         if ifd0Offset + 4096 > head.count {
             tailWindowOffset = ifd0Offset
             let len = min(ifdWindowSize, fileSize - tailWindowOffset, maximumBytes - bytesRead)
-            tailWindow = try ThumbnailDecoder.readChunked(fd: fd, offset: tailWindowOffset, limit: len,
-                                                          shouldContinue: shouldContinue)
+            tailWindow = try source.read(offset: tailWindowOffset, limit: len, shouldContinue: shouldContinue)
             bytesRead += tailWindow.count
         }
 
@@ -986,8 +1045,7 @@ enum RawPreviewExtractor {
             if offset < head.count {
                 var combined = head.subdata(in: offset..<head.count)
                 let remLen = (offset + length) - head.count
-                let rem = try ThumbnailDecoder.readChunked(fd: fd, offset: head.count, limit: remLen,
-                                                           shouldContinue: shouldContinue)
+                let rem = try source.read(offset: head.count, limit: remLen, shouldContinue: shouldContinue)
                 bytesRead += rem.count
                 guard rem.count == remLen else { return nil }
                 combined.append(rem)
@@ -998,8 +1056,7 @@ enum RawPreviewExtractor {
             let remaining = fileSize - offset
             let keepTail = tailWindow.isEmpty && length <= 16 && remaining <= 4096
                 && remaining <= maximumBytes - bytesRead
-            let chunk = try ThumbnailDecoder.readChunked(fd: fd, offset: offset, limit: keepTail ? remaining : length,
-                                                         shouldContinue: shouldContinue)
+            let chunk = try source.read(offset: offset, limit: keepTail ? remaining : length, shouldContinue: shouldContinue)
             bytesRead += chunk.count
             guard chunk.count >= length else { return nil }
             if keepTail {
@@ -1231,7 +1288,7 @@ enum RawPreviewExtractor {
     /// Extracts Canon `.CR3` embedded JPEG previews (`PRVW` in top-level `uuid(eaf42b5e…)` or
     /// `JpgFromRaw` in `trak` #1 `CRAW`/`JPEG`) rotated by the verified `moov` → `CMT1` IFD0 orientation,
     /// skipping the multi-tens-of-megabytes `mdat` CRX sensor box without reading it.
-    private static func extractCR3(fd: Int32, head: Data, fileSize: Int, maxPixelSize: Int,
+    private static func extractCR3(source: ByteSource, head: Data, fileSize: Int, maxPixelSize: Int,
                                    minimumEdge: Int, initialBytesRead: Int, maximumBytes: Int,
                                    shouldContinue: () -> Bool) throws -> ThumbnailResult? {
         var bytesRead = initialBytesRead
@@ -1245,15 +1302,13 @@ enum RawPreviewExtractor {
             if offset < head.count {
                 var combined = head.subdata(in: offset..<head.count)
                 let remLen = (offset + length) - head.count
-                let rem = try ThumbnailDecoder.readChunked(fd: fd, offset: head.count, limit: remLen,
-                                                           shouldContinue: shouldContinue)
+                let rem = try source.read(offset: head.count, limit: remLen, shouldContinue: shouldContinue)
                 bytesRead += rem.count
                 guard rem.count == remLen else { return nil }
                 combined.append(rem)
                 return combined
             }
-            let chunk = try ThumbnailDecoder.readChunked(fd: fd, offset: offset, limit: length,
-                                                         shouldContinue: shouldContinue)
+            let chunk = try source.read(offset: offset, limit: length, shouldContinue: shouldContinue)
             bytesRead += chunk.count
             return chunk.count == length ? chunk : nil
         }
@@ -1823,7 +1878,7 @@ enum RawPreviewExtractor {
         return nil
     }
 
-    private static func extractRAF(fd: Int32, head: Data, fileSize: Int, maxPixelSize: Int,
+    private static func extractRAF(source: ByteSource, head: Data, fileSize: Int, maxPixelSize: Int,
                                    minimumEdge: Int, initialBytesRead: Int, maximumBytes: Int,
                                    shouldContinue: () -> Bool) throws -> ThumbnailResult? {
         guard head.count >= 92 else { return nil }
@@ -1840,8 +1895,7 @@ enum RawPreviewExtractor {
             jpegData = head.subdata(in: offset..<(offset + length))
         } else {
             guard length <= maximumBytes - totalRead else { return nil }
-            jpegData = try ThumbnailDecoder.readChunked(fd: fd, offset: offset, limit: length,
-                                                        shouldContinue: shouldContinue)
+            jpegData = try source.read(offset: offset, limit: length, shouldContinue: shouldContinue)
             totalRead += jpegData.count
         }
         guard jpegData.count == length,
@@ -1849,7 +1903,8 @@ enum RawPreviewExtractor {
                                                        [kCGImageSourceShouldCache: false] as CFDictionary),
               CGImageSourceGetCount(source) > 0,
               CGImageSourceGetType(source) as String? == "public.jpeg",
-              let dimensions = MediaLimits.dimensions(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let dimensions = ThumbnailDecoder.dimensions(properties),
               MediaLimits.accepts(width: dimensions.width, height: dimensions.height, pixels: MediaLimits.automaticPixels),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                   kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -1857,11 +1912,12 @@ enum RawPreviewExtractor {
                   kCGImageSourceThumbnailMaxPixelSize: max(1, maxPixelSize),
                   kCGImageSourceShouldCacheImmediately: true
               ] as CFDictionary),
-              min(image.width, image.height) >= max(minimumEdge, 320) else { return nil }
-        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+              min(dimensions.width, dimensions.height) >= max(minimumEdge, 320) else { return nil }
+        // RAF's preview may itself be smaller than the sensor. Preserve its
+        // verified oriented size, never the requested thumbnail dimensions.
         return ThumbnailResult(image: image, source: .full, bytesRead: totalRead,
-                               sourceDimensions: (image.width, image.height),
-                               metadata: PhotoMetadata(properties: properties ?? [:]))
+                               sourceDimensions: dimensions,
+                               metadata: PhotoMetadata(properties: properties))
     }
 
     /// Scans an in-memory buffer for complete baseline/progressive JPEGs (`SOF0/SOF1/SOF2`),
@@ -1937,7 +1993,7 @@ enum RawPreviewExtractor {
                 let marker = bytes[cur]
                 cur += 1
                 if marker == 0xD9 || marker == 0xDA || marker == 0xC3 { return nil }
-                if marker == 0xD8 || (0xD0...0xD7).contains(marker) { continue }
+                if marker == 0x01 || marker == 0xD8 || (0xD0...0xD7).contains(marker) { continue }
                 if cur + 2 > count { return nil }
                 let segLen = (Int(bytes[cur]) << 8) | Int(bytes[cur + 1])
                 if segLen < 2 { return nil }
@@ -1993,5 +2049,75 @@ enum RawPreviewExtractor {
         context.interpolationQuality = .high
         context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
         return context.makeImage()
+    }
+}
+
+// MARK: - Network preview payloads
+
+extension ThumbnailDecoder {
+    /// The SSH helper supplies compressed bytes only. Keep JPEG validation,
+    /// orientation and the image/metadata representation identical to SMB.
+    static func sshPreview(_ packet: SSHLibraryReply, item: MediaItem, edge: Int,
+                           needed: () -> Bool) throws -> ThumbnailResult? {
+        guard needed() else { throw CancellationError() }
+        if item.kind == .raw {
+            return try RawPreviewExtractor.sshPreview(packet, fileSize: Int(item.size), edge: edge, needed: needed)
+        }
+        let data = packet.data
+        guard item.kind == .image, data.count == item.size, data.count <= maximumBufferedSourceBytes,
+              isJPEG(data), packet.header.offset == nil, packet.header.ranges == nil else { return nil }
+        if data.count > networkReadBudget,
+           let embedded = embeddedResult(in: data.prefix(networkReadBudget), edge: edge, usableAs: edge) {
+            return ThumbnailResult(image: embedded.image, source: embedded.source, bytesRead: data.count,
+                                   sourceDimensions: embedded.sourceDimensions, metadata: embedded.metadata)
+        }
+        guard needed() else { throw CancellationError() }
+        // Return nil for anything that needs the normal file-backed helper.
+        return downscaleComplete(data, edge: edge)
+    }
+}
+
+extension RawPreviewExtractor {
+    fileprivate static func sshPreview(_ packet: SSHLibraryReply, fileSize: Int, edge: Int,
+                                       needed: () -> Bool) throws -> ThumbnailResult? {
+        guard let offset = packet.header.offset, offset >= 8, offset < fileSize, let tagOffset = UInt32(exactly: offset),
+              let ranges = packet.header.ranges, (1...256).contains(ranges.count) else { return nil }
+        var sections = [Int: Data]()
+        var cursor = 0
+        for pair in ranges {
+            guard pair.count == 2 else { return nil }
+            let start = pair[0], count = pair[1]
+            guard start >= 0, start < fileSize, count > 0, count <= fileSize - start,
+                  count <= 128 * 1024 - cursor, count <= packet.data.count - cursor,
+                  sections[start] == nil else { return nil }
+            sections[start] = packet.data.subdata(in: cursor..<(cursor + count))
+            cursor += count
+        }
+        let length = packet.data.count - cursor
+        guard length > 2048, length <= ThumbnailDecoder.maximumBufferedSourceBytes, length <= fileSize - offset,
+              let head = sections[0], let (little, root) = tiffHeader(head, fileSize: fileSize) else { return nil }
+
+        let index = try directory(at: root, littleEndian: little, fileSize: fileSize) { start, count in
+            guard needed() else { throw CancellationError() }
+            guard let part = sections[start], count <= part.count else { throw SSHLibraryError.unavailable }
+            return part.prefix(count)
+        }
+        guard let index, index.width > 0, index.height > 0,
+              index.records.contains(where: { record in
+                  let tags = record.tags
+                  if tags[0x0201]?.first == tagOffset,
+                     tags[0x0202]?.first == UInt32(length) { return true }
+                  return tags[0x00FE]?.first != 0 && (tags[0x0103]?.first == 6 || tags[0x0103]?.first == 7) &&
+                      tags[0x0111]?.count == 1 && tags[0x0117]?.count == 1 &&
+                      tags[0x0111]?.first == tagOffset && tags[0x0117]?.first == UInt32(length)
+              }) else { return nil }
+
+        let jpeg = packet.data.subdata(in: cursor..<packet.data.count)
+        guard jpeg.suffix(2).elementsEqual([0xff, 0xd9]), let size = baselineJPEGDimensions(in: jpeg) else { return nil }
+        let slice = JPEGSlice(offset: offset, length: length, width: size.width, height: size.height)
+        return try decodeViablePreview(slices: [slice], maxPixelSize: edge, minimumEdge: 320,
+                                       orientation: index.orientation, sensorWidth: index.width, sensorHeight: index.height,
+                                       metadata: index.metadata, readBytes: { _, _ in jpeg },
+                                       currentBytesRead: { packet.data.count }, shouldContinue: needed)
     }
 }

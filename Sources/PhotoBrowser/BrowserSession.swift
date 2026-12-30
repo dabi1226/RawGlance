@@ -23,6 +23,24 @@ enum ViewMode: Int, CaseIterable {
     var isWall: Bool { self == .grid }
 }
 
+/// The two browsers keep independent positions. Bound the history even if
+/// scroll notifications arrive more often than directory transitions.
+struct ScrollHistory {
+    private var positions: [String: CGFloat] = [:]
+    private var order: [String] = []
+
+    subscript(_ key: String) -> CGFloat? {
+        get { positions[key] }
+        set {
+            positions[key] = newValue
+            if order.last == key && newValue != nil { return }
+            order.removeAll { $0 == key }
+            if newValue != nil { order.append(key) }
+            if order.count > 64 { positions[order.removeFirst()] = nil }
+        }
+    }
+}
+
 enum SortKey: Int, CaseIterable {
     case name, dateModified, dateCreated, size, kind
     var title: String {
@@ -179,7 +197,11 @@ final class BrowserSession {
     var onWillFilter: (() -> Void)?
     var onWillChangeFiles: ((FileChange) -> Void)?
     var onChange: (() -> Void)?
-    enum StatusKind { case opening, directory, directoryDone, busy, cancelling, metadata, notice, zoom, error }
+    enum StatusKind {
+        case opening, directory, directoryDone, directoryError, busy, cancelling, metadata, notice, zoom, error
+
+        var isError: Bool { self == .directoryError || self == .error }
+    }
     var onStatus: ((String, StatusKind) -> Void)?
 
     private let scanQueue = DispatchQueue(label: "PhotoBrowser.enumerate", qos: .userInitiated, attributes: .concurrent)
@@ -370,11 +392,39 @@ final class BrowserSession {
         return scanToken == token
     }
 
+    /// A disabled or removed library immediately loses its listing, including
+    /// stale snapshots, selection and pending publications from the old login.
+    func closeLibrary() {
+        guard directory?.isSSHLibrary == true else { return }
+        cancelAddressCheck()
+        _ = nextScanToken()
+        cancelArrangement()
+        resetRecovery()
+        pendingScan = nil
+        scanOrder = nil
+        rescanAfterLoading = false
+        rescanOnResume = false
+        networkMount = nil
+        directory = nil
+        volume = .unknown
+        pendingRename = nil
+        selection = []
+        isLoading = false
+        loadError = nil
+        apply([])
+        onStatus?("", .directoryDone)
+        onChange?()
+    }
+
     func load(_ url: URL) {
+        guard url.isFileURL || (url.sshRelativePath != nil && SSHLibraryStore.shared.library(for: url) != nil) else {
+            onStatus?(SSHLibraryError.removed.localizedDescription, .directoryError)
+            return
+        }
         cancelAddressCheck()
         resetRecovery()
         hasCompleteListing = false
-        networkMount = Self.mount(containing: url, in: mountedNetworkPaths())
+        networkMount = url.isFileURL ? Self.mount(containing: url, in: mountedNetworkPaths()) : nil
         let token = nextScanToken()
         directory = url
         pendingRename = nil
@@ -382,7 +432,8 @@ final class BrowserSession {
         // 网络目录缓存先行（SWR）：本机内存已有清单时直接毫秒级铺上屏并开始取本机缩略图，
         // 超过保鲜期的部分交给后台静默核实 mtime，不再先清空成白墙干等 SMB 往返。
         // 大目录的后缀统计和排序跟随下方的后台扫描队列，即使命中内存清单也不占用主线程。
-        if let snapshot = DirectoryIndexCache.shared.memorySnapshot(for: url), snapshot.items.count <= 2048 {
+        if !SSHLibraryStore.shared.needsLiveFolder(url),
+           let snapshot = DirectoryIndexCache.shared.memorySnapshot(for: url), snapshot.items.count <= 2048 {
             if snapshot.isFresh {
                 pendingScan = nil
                 isLoading = false
@@ -400,7 +451,7 @@ final class BrowserSession {
                 return
             }
         }
-        volume = .unknown
+        volume = url.isSSHLibrary ? .network : .unknown
         apply([])
         beginScan(url, token: token, trustingCache: true)
     }
@@ -417,7 +468,7 @@ final class BrowserSession {
         cancelAddressCheck()
         checkingAddress = true
         let token = addressToken
-        let previousPath = directory?.path
+        let previousPath = directory?.browsingPath
         let priorSelection = selection
         let priorOrder = listingOrder()
         let priorFilters = filters
@@ -427,7 +478,7 @@ final class BrowserSession {
             let result = Result {
                 guard let resolved = resolve() else { throw CocoaError(.fileReadInvalidFileName) }
                 let url = resolved.browsingDirectoryURL
-                let order = previousPath != url.path || openingFiles ? resetOrder : priorOrder
+                let order = previousPath != url.browsingPath || openingFiles ? resetOrder : priorOrder
                 let contents = try Self.readDirectory(url, order: order, trustingCache: false,
                                                       forceRescan: openingFiles, verifyCachedAccess: true,
                                                       shouldContinue: { check?.isCancelled == false })
@@ -437,7 +488,7 @@ final class BrowserSession {
                 guard let self, self.checkingAddress, self.addressToken == token else { return }
                 switch result {
                 case .success(let (url, contents)):
-                    let reset = previousPath != url.path || openingFiles
+                    let reset = previousPath != url.browsingPath || openingFiles
                     self.align(contents, resetSearch: reset,
                                current: { $0.checkingAddress && $0.addressToken == token }) { session, prepared in
                         session.checkingAddress = false
@@ -448,7 +499,7 @@ final class BrowserSession {
                         }
                         _ = session.nextScanToken()
                         session.resetRecovery()
-                        session.networkMount = Self.mount(containing: url, in: session.mountedNetworkPaths())
+                        session.networkMount = url.isFileURL ? Self.mount(containing: url, in: session.mountedNetworkPaths()) : nil
                         session.pendingScan = nil
                         session.isLoading = false
                         session.directory = url
@@ -508,11 +559,16 @@ final class BrowserSession {
 
     /// 收到这一层的实际写入事件时，目录时间和少量抽样都不足以排除原地改写。
     /// 不打断正在读取的慢目录。一批事件合并为一次后续重扫，切换目录自动作废。
-    func directoryDidChange() {
-        guard let directory, !rescanAfterLoading else { return }
+    func invalidateWatchedListing() {
+        guard let directory else { return }
         DirectoryIndexCache.shared.invalidateDirectory(directory)
         if isLoading { rescanAfterLoading = true }
-        else { refresh(forceRescan: true) }
+    }
+
+    func directoryDidChange() {
+        guard directory != nil, !rescanAfterLoading else { return }
+        invalidateWatchedListing()
+        if !isLoading { refresh(forceRescan: true) }
     }
 
     private func resetRecovery() {
@@ -528,11 +584,13 @@ final class BrowserSession {
     /// SMB can return EIO for stale handles even after the directory is readable
     /// again. Back off on transport errors, but never loop on a malformed image.
     func networkReadFailed(_ url: URL, error: Error) {
-        if error is MediaLimits.Limit || error is VideoPosterStore.UnsupportedContainer { return }
+        if let limit = error as? MediaLimits.Limit, limit != .timedOut { return }
+        if error is VideoPosterStore.UnsupportedContainer || error is CancellationError { return }
         guard !browsingSuspended, volume == .network,
               directory?.browsingPath == url.deletingLastPathComponent().browsingPath else { return }
         let attempts = readAttempts[url, default: 0]
-        let transient = Self.disconnected(error, network: true)
+        let transient = (error as? MediaLimits.Limit) == .timedOut ||
+            Self.disconnected(error, network: true)
         guard attempts < (transient ? 8 : 1) else { return }
         failedReads.insert(url)
         scheduleRecovery()
@@ -550,7 +608,7 @@ final class BrowserSession {
             apply([])
             let message = L("网络共享已断开，请在访达中重新连接。")
             loadError = message
-            onStatus?(message, .error)
+            onStatus?(message, .directoryError)
             onChange?()
         }
         scheduleRecovery()
@@ -588,6 +646,7 @@ final class BrowserSession {
     }
 
     private static func disconnected(_ error: Error, network: Bool) -> Bool {
+        if network, SSHLibraryError.isConnectionFailure(error) { return true }
         let ns = error as NSError
         guard ns.domain == NSPOSIXErrorDomain else { return false }
         switch Int32(clamping: ns.code) {
@@ -648,21 +707,22 @@ final class BrowserSession {
 
     private static func mount(containing directory: URL, in mounts: [String]) -> String? {
         let path = directory.browsingPath
-        return mounts.filter { path == $0 || path.hasPrefix($0 + "/") }.max { $0.count < $1.count }
+        return mounts.filter { $0 == "/" || path == $0 || path.hasPrefix($0 + "/") }.max { $0.count < $1.count }
     }
 
     /// A selected child of a local folder (e.g. /Volumes) can itself be a network mount.
     func containsNetworkFolder(_ folders: [URL]) -> Bool {
+        if folders.contains(where: \.isSSHLibrary) { return true }
         let mounts = mountedNetworkPaths()
         return !mounts.isEmpty && folders.contains { Self.mount(containing: $0, in: mounts) != nil }
     }
 
     static func canStartScan(_ url: URL, active: [URL], networkMounts: @autoclosure () -> [String]) -> Bool {
         if active.count < 2 { return true }
-        guard active.count == 2 else { return false }
+        guard active.count == 2, !url.isSSHLibrary else { return false }
         let mounts = networkMounts()
         return mount(containing: url, in: mounts) == nil &&
-            active.contains { mount(containing: $0, in: mounts) != nil }
+            active.contains { $0.isSSHLibrary || mount(containing: $0, in: mounts) != nil }
     }
 
     /// An enumeration can span many toolbar changes. Only this small immutable
@@ -698,6 +758,7 @@ final class BrowserSession {
         let needsInitialListing = listing.items.isEmpty && !hasCompleteListing
         scanQueue.async { [weak self] in
             var publishPartial = needsInitialListing
+            var cachedPreview: (source: [MediaItem], read: DirectoryRead)?
             var lastLocalPrefix: TimeInterval?
             // 冷启动首次进曾访问过的网络目录（内存还没装入，但本机 SSD 有 plist）：
             // 先在 <1ms 内从本机 SSD 读出快照送上屏，再去跑 SMB 目录 mtime 校验。
@@ -710,6 +771,8 @@ final class BrowserSession {
                 let order = demand.value
                 let preview = Listing(snapshot.items, order: order)
                 let previewVisible = order.visibleItems(from: preview)
+                cachedPreview = (snapshot.items, DirectoryRead(listing: preview, visible: previewVisible,
+                                                              order: order, volume: snapshot.volume, cacheEntry: nil))
                 DispatchQueue.main.async {
                     guard self.isScanCurrent(request.token), self.isLoading, self.items.isEmpty, order == self.listingOrder() else { return }
                     self.volume = snapshot.volume
@@ -725,6 +788,7 @@ final class BrowserSession {
                     order: order,
                     trustingCache: request.trustingCache,
                     forceRescan: request.forceRescan,
+                    cachedPreview: cachedPreview,
                     demand: demand,
                     shouldContinue: { [weak self] in self?.isScanCurrent(request.token) == true },
                     onPartial: { [weak self] partialItems, volume in
@@ -774,6 +838,12 @@ final class BrowserSession {
                 self.activeScans[request.token] = nil
                 defer { self.dispatchScan() }
                 guard self.isScanCurrent(request.token), !self.waitForMissingMount() else { return }
+                if self.rescanAfterLoading && self.hasCompleteListing {
+                    // An edit or watcher event overtook this scan. Keep the
+                    // last known listing rather than briefly resurrect deleted files.
+                    self.finishScan(request.token, successful: false)
+                    return
+                }
                 switch result {
                 case .success(let contents):
                     self.align(contents, current: { $0.isScanCurrent(request.token) }) { session, prepared in
@@ -804,7 +874,7 @@ final class BrowserSession {
                         self.volume = failedVolume
                         self.apply([])
                         self.loadError = error.localizedDescription
-                        self.onStatus?(L("目录不可用：") + error.localizedDescription, .error)
+                        self.onStatus?(L("目录不可用：") + error.localizedDescription, .directoryError)
                         if Self.disconnected(error, network: network) {
                             self.scheduleRecovery()
                             self.recoveryDelay = min(30, self.recoveryDelay * 2)
@@ -838,11 +908,16 @@ final class BrowserSession {
     private static func readDirectory(_ url: URL, order: ListingOrder, trustingCache: Bool,
                                       forceRescan: Bool = false,
                                       verifyCachedAccess: Bool = false,
+                                      cachedPreview: (source: [MediaItem], read: DirectoryRead)? = nil,
                                       demand: ScanOrder? = nil,
                                       shouldContinue: () -> Bool = { true },
                                       onPartial: (([MediaItem], VolumeKind) -> Void)? = nil) throws -> DirectoryRead {
         guard shouldContinue() else { throw CancellationError() }
-        let cached = forceRescan ? nil : DirectoryIndexCache.shared.listing(for: url, validate: trustingCache)
+        guard url.isFileURL || (url.sshRelativePath != nil && SSHLibraryStore.shared.library(for: url) != nil) else {
+            throw SSHLibraryError.removed
+        }
+        let cached = forceRescan || SSHLibraryStore.shared.needsLiveFolder(url)
+            ? nil : DirectoryIndexCache.shared.listing(for: url, validate: trustingCache)
         if cached != nil, verifyCachedAccess { try MediaEnumerator.verifyReadableDirectory(url) }
         let volume = (cached != nil ? DirectoryIndexCache.shared.memorySnapshot(for: url)?.volume : nil)
             ?? VolumeKind.of(url)
@@ -857,6 +932,12 @@ final class BrowserSession {
         guard shouldContinue() else { throw CancellationError() }
         let entry = cached == nil ? DirectoryIndexCache.prepareEntry(items, for: url, volume: volume) : nil
         let latest = demand?.value ?? order
+        // A validated hit can reuse the already sorted provisional listing and
+        // the same Array storage. Always complete the final catalog publication.
+        if let cached, let cachedPreview, cachedPreview.read.order == latest,
+           cachedPreview.read.volume == volume, cachedPreview.source == cached {
+            return cachedPreview.read
+        }
         let listing = Listing(items, order: latest)
         guard shouldContinue() else { throw CancellationError() }
         return DirectoryRead(listing: listing, visible: latest.visibleItems(from: listing, current: shouldContinue),
@@ -1386,10 +1467,11 @@ final class BrowserSession {
         removeFromListing(urls)
     }
 
-    /// 移到废纸篓。回收站位置和搬法都是本应用自己的（见 `FileOperations`）。
+    #if STANDALONE_UI_TEST
+    /// Used only by the standalone fixture with a private trash directory.
     func moveSelectionToTrash(completion: (() -> Void)? = nil) {
         let urls = selectedItems.map(\.url)
-        guard !urls.isEmpty else { completion?(); return }
+        guard directory?.isSSHLibrary != true, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { completion?(); return }
         fileOperations.run(.trash, urls: urls, expectedItems: selectedItems, progress: { [weak self] text in
             self?.onStatus?(text, .busy)
         }, completion: { [weak self] outcome in
@@ -1407,6 +1489,7 @@ final class BrowserSession {
     /// 独立检查脚本使用的同步路径。只移除确实移动成功的项目。
     @discardableResult
     func transfer(_ urls: [URL], to destination: URL, move: Bool) -> Int {
+        guard directory?.isSSHLibrary != true, destination.isFileURL, urls.allSatisfy(\.isFileURL) else { return 0 }
         var done: [URL] = []
         var lastError: String?
         let target = FileOperations.TransferTarget()
@@ -1430,6 +1513,8 @@ final class BrowserSession {
         }
         return done.count
     }
+
+    #endif
 
     private enum Edit {
         case rename(MediaItem, String)
@@ -1486,13 +1571,17 @@ final class BrowserSession {
 
     func followRename(_ inverse: FileOperations.Reversal) {
         guard let old = inverse.destination else { return }
+        followRename(from: old, to: inverse.source)
+    }
+
+    func followRename(from old: URL, to target: URL) {
         if let previous = pendingRename, previous.destination == old {
-            pendingRename = (previous.source, inverse.source)
+            pendingRename = (previous.source, target)
             return
         }
         guard let index = index(of: old),
               selection.contains(index), let item = item(at: index) else { return }
-        pendingRename = (item, inverse.source)
+        pendingRename = (item, target)
     }
 
     private func submitEdit(_ edit: Edit) {
@@ -1503,38 +1592,47 @@ final class BrowserSession {
     }
 
     func renameInBackground(_ item: MediaItem, to name: String) {
-        guard name.trimmingCharacters(in: .whitespacesAndNewlines) != item.name else { return }
+        guard directory?.isSSHLibrary != true, item.url.isFileURL,
+              name.trimmingCharacters(in: .whitespacesAndNewlines) != item.name else { return }
         submitEdit(.rename(item, name))
     }
 
     func createFolderInBackground(named name: String, in directory: URL) {
+        guard self.directory?.isSSHLibrary != true, directory.isFileURL else { return }
         submitEdit(.createFolder(directory, name))
     }
 
+    #if DEBUG || STANDALONE_UI_TEST
+    // Synchronous fixture entry points. The release application submits edits
+    // through FileOperations for cancellation, history and shutdown handling.
     @discardableResult
     func rename(_ item: MediaItem, to newName: String) -> Bool {
-        guard newName.trimmingCharacters(in: .whitespacesAndNewlines) != item.name else { return false }
+        guard directory?.isSSHLibrary != true, item.url.isFileURL,
+              newName.trimmingCharacters(in: .whitespacesAndNewlines) != item.name else { return false }
         let edit = Edit.rename(item, newName)
         return finishEdit(edit, result: Result { try edit.apply() })
     }
 
     func createFolder(named name: String = L("新建文件夹")) {
-        guard let directory else { return }
+        guard let directory, directory.isFileURL else { return }
         let edit = Edit.createFolder(directory, name)
         finishEdit(edit, result: Result { try edit.apply() })
     }
 
+    #endif
+
     private func removeFromListing(_ urls: [URL]) {
         // 只为可能命中的文件解析完整路径。后台任务完成时用户可能已换目录。
         let names = Set(urls.map(\.lastPathComponent))
-        let paths = Set(urls.map(\.path))
-        func removed(_ item: MediaItem) -> Bool { names.contains(item.name) && paths.contains(item.url.path) }
+        let paths = Set(urls.map(\.browsingPath))
+        func removed(_ item: MediaItem) -> Bool { names.contains(item.name) && paths.contains(item.url.browsingPath) }
         var rows = IndexSet()
         for (index, item) in listing.items.enumerated() where removed(item) {
             rows.insert(index)
             if rows.count == paths.count { break }
         }
         guard !rows.isEmpty else { return }
+        if isLoading { rescanAfterLoading = true }
         let visibleRows = items.count == listing.items.count ? rows : IndexSet(items.indices.filter { removed(items[$0]) })
         if !visibleRows.isEmpty {
             onWillChangeFiles?(FileChange(oldCount: items.count, removed: visibleRows))

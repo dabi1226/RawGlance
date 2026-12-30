@@ -10,13 +10,11 @@ import ImageIO
 /// **容器**里，内嵌的那张 JPEG 对自己报 `orientation = 1`：实测一只索尼机身的竖构图 DNG，
 /// 容器是 8（顺时针 90°），内嵌预览是 1。抠出来的预览因此没被旋转——30 张里错 12 张。
 ///
-/// 这些用例在真实目录上跑，挂载点不在时跳过。
+/// 这些用例在真实目录上跑，未指定样本路径时跳过。
 final class RawOrientationTests: XCTestCase {
-    private let folder = URL(fileURLWithPath: "/Volumes/RAW/2026/2026-08-15", isDirectory: true)
 
     private func sample(_ ext: String, limit: Int) throws -> [URL] {
-        try XCTSkipUnless(FileManager.default.fileExists(atPath: folder.path),
-                          "测试用的挂载点不在，跳过")
+        let folder = try cameraFixtureFolder()
         let names = (try FileManager.default.contentsOfDirectory(atPath: folder.path))
             .filter { $0.uppercased().hasSuffix(".\(ext.uppercased())") }.sorted()
         try XCTSkipUnless(!names.isEmpty, "目录里没有 .\(ext)")
@@ -74,9 +72,7 @@ final class RawOrientationTests: XCTestCase {
     /// 2026-08-01 的真实 DNG 把 IFD0 放在 40 MB 文件末尾，内嵌预览在头部 341 KB：
     /// 必须通过头部 + 尾部 64 KB IFD 窗口直接给出方向正确的缩略图，读取量不超过 1 MB。
     func testTailIFDDNGFolderDecodesOrientedPreviewWithinHeaderBudget() throws {
-        let tailFolder = URL(fileURLWithPath: "/Volumes/RAW/2026/2026-08-01", isDirectory: true)
-        try XCTSkipUnless(FileManager.default.fileExists(atPath: tailFolder.path),
-                          "测试用的挂载点不在，跳过")
+        let tailFolder = try cameraFixtureFolder("RAWGLANCE_TAIL_DNG_SAMPLES")
         let names = (try FileManager.default.contentsOfDirectory(atPath: tailFolder.path))
             .filter { $0.uppercased().hasSuffix(".DNG") }.sorted()
         try XCTSkipUnless(!names.isEmpty, "目录里没有 .DNG")

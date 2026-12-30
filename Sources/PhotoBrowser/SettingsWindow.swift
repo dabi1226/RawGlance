@@ -2,24 +2,48 @@ import AppKit
 import PhotoBrowserCore
 import SwiftUI
 
-/// 原生偏好设置工具栏负责切页。两页共用模型，切页不提交也不丢失缓存草稿。
+/// 切页保留缓存设置草稿。SSH 图库开关立即生效，连接通过验证后保存。
 @MainActor
 final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate {
     static let shared = SettingsWindowController()
     private static let onboardingShownKey = "HasShownOnboarding"
 
     enum Section: String, CaseIterable {
-        case general, cache
+        case general, cache, experiments
 
         var identifier: NSToolbarItem.Identifier { NSToolbarItem.Identifier(rawValue) }
-        var title: String { self == .general ? L("常规") : L("缓存") }
-        var symbol: String { self == .general ? "gearshape" : "internaldrive" }
+        var title: String {
+            switch self {
+            case .general: L("常规")
+            case .cache: L("缓存")
+            case .experiments: L("实验室")
+            }
+        }
+        var symbol: String {
+            switch self {
+            case .general: "gearshape"
+            case .cache: "internaldrive"
+            case .experiments: "flask"
+            }
+        }
     }
 
     private var settingsWindow: NSWindow?
     private var onboardingWindow: NSWindow?
     private weak var browser: BrowserController?
     private var currentSection: Section?
+    private(set) lazy var sshLibraries: SSHLibrarySettingsModel = {
+        let model = SSHLibrarySettingsModel()
+        model.resize = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.currentSection == .experiments, let window = self.settingsWindow,
+                      let view = window.contentView else { return }
+                view.layoutSubtreeIfNeeded()
+                self.fit(view.fittingSize, in: window)
+            }
+        }
+        return model
+    }()
     lazy var model: CacheSettingsModel = {
         let model = CacheSettingsModel()
         model.presentConfirmation = { [weak self] request in self?.confirm(request) }
@@ -32,6 +56,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
 
     func memoryPressureChanged(_ level: MemoryPressureLevel) {
         if settingsWindow != nil { model.memoryPressureChanged(level) }
+    }
+
+    func addSSHLibrary(browser: BrowserController) {
+        show(selecting: .experiments, browser: browser)
+        guard let window = settingsWindow, window.attachedSheet == nil else { return }
+        sshLibraries.edit()
     }
 
     func show(selecting section: Section = .general, browser: BrowserController? = nil) {
@@ -63,19 +93,29 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
 
     private func display(_ section: Section, in window: NSWindow) {
         if section == .cache { model.refreshUsage() }
+        if section == .experiments { sshLibraries.refresh() }
         guard currentSection != section else { return }
         currentSection = section
         window.toolbar?.selectedItemIdentifier = section.identifier
         window.title = section.title
-        let hosting = NSHostingView(rootView: SettingsView(model: model, section: section))
+        let hosting = NSHostingView(rootView: SettingsView(model: model, sshLibraries: sshLibraries, section: section))
         let size = hosting.fittingSize
-        hosting.sizingOptions = []
+        // The lab expands in place. It needs a live fitting size, without
+        // installing minimum/maximum constraints on the other sections.
+        hosting.sizingOptions = section == .experiments ? [.intrinsicContentSize] : []
+        window.contentView = hosting
+        fit(size, in: window)
+    }
+
+    private func fit(_ size: NSSize, in window: NSWindow) {
+        guard size.width > 0, size.height > 0 else { return }
         let top = window.frame.maxY
         var frame = window.frame
         frame.size = window.frameRect(forContentRect: NSRect(origin: .zero, size: size)).size
         frame.origin.y = top - frame.height
-        window.contentView = hosting
-        window.setFrame(window.constrainFrameRect(frame, to: window.screen), display: true)
+        if frame != window.frame {
+            window.setFrame(window.constrainFrameRect(frame, to: window.screen), display: true)
+        }
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -109,6 +149,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === settingsWindow else { return }
         model.cancelChanges()
+        sshLibraries.cancel()
     }
 
     private func confirm(_ request: CacheSettingsModel.Confirmation) {
@@ -141,8 +182,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
 
     func showOnboardingIfNeeded(browser: BrowserController, openingItems: Bool = false) {
         self.browser = browser
-        guard !openingItems, !UserDefaults.standard.bool(forKey: Self.onboardingShownKey) else { return }
-        UserDefaults.standard.set(true, forKey: Self.onboardingShownKey)
+        guard !openingItems, !BrowserStorage.defaults.bool(forKey: Self.onboardingShownKey) else { return }
+        BrowserStorage.defaults.set(true, forKey: Self.onboardingShownKey)
         showOnboarding()
     }
 

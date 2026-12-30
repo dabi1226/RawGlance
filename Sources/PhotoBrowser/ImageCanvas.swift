@@ -72,6 +72,8 @@ final class ImageCanvas: AppearanceAwareView, NSDraggingSource {
     var isMagnifying: Bool { pinch != nil }
     /// URL of the photo on screen, so a drag carries the file rather than a bitmap.
     var displayedURL: URL?
+    var exportPromise: ((URL) -> NSPasteboardWriting?)?
+    var draggableFileURL: URL? { displayedURL?.isFileURL == true ? displayedURL : nil }
     private var isDraggingFile = false
     var imageFrame: CGRect { imageLayer.frame }
 
@@ -357,9 +359,10 @@ final class ImageCanvas: AppearanceAwareView, NSDraggingSource {
         guard let start = mouseStart, let previous = lastMouse, !isDraggingFile else { return }
         let point = convert(event.locationInWindow, from: nil)
         let travelled = hypot(point.x - start.x, point.y - start.y)
-        if travelled > 12, zoom == 1, let url = displayedURL {
+        if travelled > 12, zoom == 1, let url = displayedURL,
+           let writer: NSPasteboardWriting = url.isFileURL ? url as NSURL : exportPromise?(url) {
             isDraggingFile = true
-            let item = NSDraggingItem(pasteboardWriter: url as NSURL)
+            let item = NSDraggingItem(pasteboardWriter: writer)
             let side: CGFloat = 72
             item.setDraggingFrame(NSRect(x: point.x - side / 2, y: point.y - side / 2, width: side, height: side),
                 contents: displayedImage.map { NSImage(cgImage: $0, size: NSSize(width: side, height: side)) })
@@ -613,7 +616,9 @@ final class ImageCanvas: AppearanceAwareView, NSDraggingSource {
 
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
         // Outside the app a drag copies (or imports into 「照片」); inside it may also move.
-        context == .withinApplication ? [.copy, .move] : .copy
+        if displayedURL?.isSSHLibrary == true { return .copy }
+        guard draggableFileURL != nil else { return [] }
+        return context == .withinApplication ? [.copy, .move] : .copy
     }
 
     func ignoreModifierKeys(for session: NSDraggingSession) -> Bool { false }

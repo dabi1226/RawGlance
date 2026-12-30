@@ -5,7 +5,7 @@ import PhotoBrowserCore
 ///
 /// Rows are plain table rows (no disclosure triangles) because a photo browser only needs
 /// destinations, not a full filesystem tree; directories still appear in the content list so
-/// the tree remains walkable. Files can be dropped onto a row to move or copy them.
+/// the tree remains walkable. File drops are handled by the grid and list.
 final class SidebarView: AppearanceAwareView {
     static let preferredWidth: CGFloat = 200
 
@@ -29,7 +29,7 @@ final class SidebarView: AppearanceAwareView {
     private var volumeEntries: [Entry] = []
     private var isUpdatingTable = false
     var onSelect: ((URL) -> Void)?
-    var onTransfer: (([URL], URL, Bool) -> Void)?
+    var onAddLibrary: (() -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -52,6 +52,8 @@ final class SidebarView: AppearanceAwareView {
         table.headerView = nil
         table.dataSource = self
         table.delegate = self
+        table.target = self
+        table.action = #selector(activateCurrentLibrary)
         table.rowHeight = 34
         table.backgroundColor = .clear
         table.selectionHighlightStyle = .regular
@@ -80,6 +82,23 @@ final class SidebarView: AppearanceAwareView {
     func selectDirectory(_ url: URL) {
         selectedPath = url.browsingPath
         updateTable()
+    }
+
+    // Keep the source highlighted below its root. A click on the already
+    // selected source still navigates back to the top of that library.
+    @objc private func activateCurrentLibrary() {
+        let row = table.clickedRow
+        guard entries.indices.contains(row), let url = entries[row].url, url.isSSHLibrary,
+              selectedPath?.hasPrefix(url.browsingPath + "/") == true else { return }
+        onSelect?(url)
+    }
+
+    func reloadLibraries() {
+        if let selectedPath, selectedPath.hasPrefix("rawglance-ssh://"),
+           SSHLibraryStore.shared.library(for: .directoryForCacheKey(selectedPath)) == nil {
+            self.selectedPath = nil
+        }
+        displaySources()
     }
 
     /// Test hook: 重建过几次。挂载/卸载通知必须让它动起来，否则新插的盘不会出现。
@@ -111,7 +130,16 @@ final class SidebarView: AppearanceAwareView {
     private func displaySources() {
         let favorites = Entry(title: L("个人收藏"), url: nil, symbol: "", isSection: true)
         let locations = Entry(title: L("位置"), url: nil, symbol: "", isSection: true)
-        updateTable(entries: [favorites] + placeEntries + [locations] + volumeEntries)
+        var sources = [favorites] + placeEntries + [locations] + volumeEntries
+        let store = SSHLibraryStore.shared
+        if store.enabled {
+            sources.append(Entry(title: L("远程图库"), url: nil, symbol: "", isSection: true))
+            for library in store.libraries {
+                sources.append(Entry(title: library.name, url: library.url, symbol: "server.rack", isSection: false))
+            }
+            sources.append(Entry(title: L("添加远程图库…"), url: nil, symbol: "plus", isSection: false))
+        }
+        updateTable(entries: sources)
     }
 
     nonisolated private static func existingPlaces() -> [Entry] {
@@ -165,7 +193,12 @@ final class SidebarView: AppearanceAwareView {
             entries = newEntries
             table.reloadData()
         }
-        let row = selectedPath.flatMap { path in entries.firstIndex { $0.url?.browsingPath == path } }
+        let row = selectedPath.flatMap { path in
+            entries.firstIndex { entry in
+                guard let url = entry.url else { return false }
+                return url.browsingPath == path || (url.isSSHLibrary && path.hasPrefix(url.browsingPath + "/"))
+            }
+        }
         let selection = row.map { IndexSet(integer: $0) } ?? []
         if selection != table.selectedRowIndexes {
             table.selectRowIndexes(selection, byExtendingSelection: false)
@@ -239,7 +272,14 @@ extension SidebarView: NSTableViewDataSource, NSTableViewDelegate {
         return cell
     }
 
-    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { !entries[row].isSection }
+    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
+        let entry = entries[row]
+        if !entry.isSection, entry.url == nil {
+            onAddLibrary?()
+            return false
+        }
+        return !entry.isSection
+    }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
         guard !isUpdatingTable else { return }
@@ -248,22 +288,6 @@ extension SidebarView: NSTableViewDataSource, NSTableViewDelegate {
         onSelect?(url)
     }
 
-    func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo,
-                   proposedRow row: Int, proposedDropOperation operation: NSTableView.DropOperation) -> NSDragOperation {
-        let target = entries.indices.contains(row) ? entries[row] : nil
-        guard let target, !target.isSection, target.url != nil else { return [] }
-        return info.draggingSourceOperationMask.contains(.move) ? .move : .copy
-    }
-
-    func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo,
-                   row: Int, dropOperation: NSTableView.DropOperation) -> Bool {
-        guard entries.indices.contains(row), let destination = entries[row].url else { return false }
-        let urls = (info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL]) ?? []
-        guard !urls.isEmpty else { return false }
-        let move = info.draggingSourceOperationMask.contains(.move)
-        onTransfer?(urls, destination, move)
-        return true
-    }
 }
 
 private final class SidebarCell: NSTableCellView {

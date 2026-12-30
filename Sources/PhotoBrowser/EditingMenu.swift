@@ -25,7 +25,7 @@ enum EditingMenu {
         add(L("拷贝"), #selector(NSText.copy(_:)), editor, enabled: selected)
         if editor.isEditable {
             add(L("粘贴"), #selector(NSText.paste(_:)), editor,
-                enabled: NSPasteboard.general.availableType(from: [.string]) != nil)
+                enabled: AppPreferences.pasteboard.availableType(from: [.string]) != nil)
         }
         menu.addItem(.separator())
         add(L("全选"), #selector(NSResponder.selectAll(_:)), editor, enabled: !editor.string.isEmpty)

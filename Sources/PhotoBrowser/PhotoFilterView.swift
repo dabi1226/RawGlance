@@ -90,8 +90,14 @@ final class PhotoFilterChoices: ObservableObject {
 struct PhotoFilterView: View {
     typealias Field = PhotoFilterChoices.Field
     @ObservedObject var choices: PhotoFilterChoices
-    @State private var expanded: Set<Field> = [.suffix]
+    @State private var expanded: Set<Field>
     @State private var showingHelp = false
+
+    init(choices: PhotoFilterChoices) {
+        self.choices = choices
+        let active = Field.allCases.filter { !choices.state.selected[keyPath: $0.selection].isEmpty }
+        _expanded = State(initialValue: Set(active).union([.suffix]))
+    }
 
     private var state: PhotoFilterChoices.State { choices.state }
     private let help = L("只读取当前文件夹中拍摄信息不全的照片。切换文件夹会停止补读。无记录表示原文件未提供该项。")
@@ -147,7 +153,7 @@ struct PhotoFilterView: View {
                     Spacer(minLength: 0)
                     if !open && !selected.isEmpty {
                         let summary = selected.count == 1
-                            ? field.title(selected.first ?? "") : L("%@ 项", selected.count.formatted())
+                            ? field.title(selected.first ?? "") : L("已选 %@", selected.count.formatted())
                         Text(summary)
                             .foregroundStyle(Color.accentColor)
                             .lineLimit(1).truncationMode(.middle)

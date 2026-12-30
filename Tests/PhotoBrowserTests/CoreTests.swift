@@ -136,6 +136,30 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(calls, 3)
     }
 
+    func testInvalidUTF8NameDoesNotHideOtherFilesOrCreateALossyPath() throws {
+        for name in ["bad.jpg", "safe.jpg", "�ad.jpg"] {
+            try Data([1]).write(to: root.appendingPathComponent(name))
+        }
+        var altered = 0
+        let items = try MediaEnumerator.read(root, volume: .network) { fd, attrs, buffer, capacity in
+            let count = getattrlistbulk(fd, &attrs, buffer, capacity, 0)
+            var pos = 0
+            for _ in 0..<max(0, count) {
+                let ref = pos + 4 + MemoryLayout<attribute_set_t>.size
+                let offset = buffer.loadUnaligned(fromByteOffset: ref, as: Int32.self)
+                let address = buffer.advanced(by: ref + Int(offset))
+                if String(cString: address.assumingMemoryBound(to: CChar.self)) == "bad.jpg" {
+                    address.storeBytes(of: UInt8(0xff), as: UInt8.self)
+                    altered += 1
+                }
+                pos += Int(buffer.loadUnaligned(fromByteOffset: pos, as: UInt32.self))
+            }
+            return count
+        }
+        XCTAssertEqual(altered, 1)
+        XCTAssertEqual(items.map(\.name).sorted(), ["safe.jpg", "�ad.jpg"])
+    }
+
     func testBrokenBatchLengthsAndNameReferencesStopTheScan() throws {
         try writeJPEG("1.jpg")
         for corruptName in [false, true] {
@@ -185,6 +209,8 @@ final class CoreTests: XCTestCase {
 
     func testMediaKindClassification() {
         XCTAssertEqual(MediaKind(extension: "JPG"), .image)
+        XCTAssertEqual(MediaKind(extension: "JpE"), .image)
+        XCTAssertEqual(MediaKind(extension: "AVIFS"), .image)
         XCTAssertEqual(MediaKind(extension: "heic"), .image)
         XCTAssertEqual(MediaKind(extension: "CR3"), .raw)
         XCTAssertTrue(MediaKind(extension: "CR3").isDisplayable, "RAW 应当可进入大图并参与方向键翻页")

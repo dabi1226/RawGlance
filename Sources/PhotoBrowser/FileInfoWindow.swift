@@ -613,6 +613,9 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         generation &+= 1
         cancelLookups()
+        targetFileURLs = []
+        revealURLs = []
+        previewImageView.image = nil
     }
 
     private func addFolderSize(roots: [URL], initial: FolderSize, label: String,
@@ -900,7 +903,7 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
     }
 
     private func probeVolumeDetailsAsync(for url: URL, fallbackVolume: VolumeKind, token: Int) {
-        let fallbackIsLocal = (fallbackVolume == .local)
+        let fallbackIsLocal = fallbackVolume == .local || fallbackVolume == .removable
         let operation = BlockOperation()
         volumeLookup = operation
         operation.addExecutionBlock { [weak self, weak operation] in
@@ -993,50 +996,8 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
     }
 
     private func renderExifSpecs(_ meta: ExifMetadata) {
-        func tag(_ names: [String]) -> String? {
-            for name in names {
-                if let hit = meta.tags.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }),
-                   !hit.raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    return hit.raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                }
-            }
-            return nil
-        }
-
-        if let size = tag(["ImageSize"]) {
-            let normalized = size.replacingOccurrences(of: "x", with: " × ")
-            addKeyValueRow(to: mediaSpecsRowsStack, label: L("尺寸"), value: normalized, record: false)
-        } else if let w = tag(["ExifImageWidth", "ImageWidth"]),
-                  let h = tag(["ExifImageHeight", "ImageHeight"]) {
-            addKeyValueRow(to: mediaSpecsRowsStack, label: L("尺寸"), value: "\(w) × \(h)", record: false)
-        }
-
-        let camera = [tag(["Make"]), tag(["Model"])].compactMap { $0 }.joined(separator: " ")
-        if !camera.isEmpty {
-            addKeyValueRow(to: mediaSpecsRowsStack, label: L("相机"), value: camera, record: false)
-        }
-        if let lens = tag(["LensModel", "LensID", "Lens"]) {
-            addKeyValueRow(to: mediaSpecsRowsStack, label: L("镜头"), value: lens, record: false)
-        }
-
-        var exposure: [String] = []
-        if let focal = tag(["FocalLength"]) { exposure.append(focal) }
-        if let fNumber = tag(["FNumber", "Aperture"]) {
-            exposure.append(fNumber.hasPrefix("f/") ? fNumber : "f/\(fNumber)")
-        }
-        if let shutter = tag(["ExposureTime", "ShutterSpeed"]) {
-            exposure.append(shutter.hasSuffix("s") ? shutter : "\(shutter)s")
-        }
-        if let iso = tag(["ISO"]) { exposure.append("ISO \(iso)") }
-        if !exposure.isEmpty {
-            addKeyValueRow(to: mediaSpecsRowsStack, label: L("曝光"), value: exposure.joined(separator: " · "), record: false)
-        }
-
-        if let profile = tag(["ProfileDescription", "ColorSpace"]) {
-            addKeyValueRow(to: mediaSpecsRowsStack, label: L("色彩空间"), value: profile, record: false)
-        }
-        if let taken = tag(["DateTimeOriginal", "CreateDate"]) {
-            addKeyValueRow(to: mediaSpecsRowsStack, label: L("拍摄时间"), value: taken, record: false)
+        for row in MetadataPresenter.fileSpecifications(for: meta) {
+            addKeyValueRow(to: mediaSpecsRowsStack, label: row.label, value: row.value, record: false)
         }
         if mediaSpecsRowsStack.arrangedSubviews.isEmpty {
             mediaSpecsCard.isHidden = true
@@ -1057,15 +1018,14 @@ final class FileInfoWindowController: NSObject, NSWindowDelegate {
                 }
                 return
             }
-            let width = props[kCGImagePropertyPixelWidth] as? Int
-            let height = props[kCGImagePropertyPixelHeight] as? Int
+            let size = ThumbnailDecoder.dimensions(props)
             let profile = props[kCGImagePropertyProfileName] as? String
             DispatchQueue.main.async {
                 guard let self, self.generation == token else { return }
                 self.clearStack(self.mediaSpecsRowsStack)
-                if let width, let height, width > 0, height > 0 {
+                if let size {
                     self.addKeyValueRow(to: self.mediaSpecsRowsStack, label: L("尺寸"),
-                                        value: "\(width) × \(height)", record: false)
+                                        value: "\(size.width) × \(size.height)", record: false)
                 }
                 if let profile, !profile.isEmpty {
                     self.addKeyValueRow(to: self.mediaSpecsRowsStack, label: L("色彩空间"),

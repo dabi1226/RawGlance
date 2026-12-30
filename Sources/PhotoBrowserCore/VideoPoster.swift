@@ -68,7 +68,7 @@ public struct VideoPosterInfo: Equatable, Sendable {
 /// * `info(for:completion:)` is the asynchronous path a cell uses for the duration badge; asks for
 ///   the same file share one read.
 public final class VideoPosterStore {
-    public static let shared = VideoPosterStore()
+    public static let shared = VideoPosterStore(memoryBudget: 128 * 1024 * 1024, disk: .shared, loadInfo: nil)
 
     public struct Poster {
         public let image: CGImage
@@ -122,29 +122,65 @@ public final class VideoPosterStore {
         }
     }
 
-    private var waiting: [String: [Subscriber]] = [:]
-    private let loadInfo: (URL, () -> Bool) throws -> VideoPosterInfo
-    /// Files whose header could not be read at all, so a folder of broken videos does not retry
-    /// every time a cell is reused.
-    private var unreadable = Set<String>()
+    // A hard refresh can replace a movie without changing its size or mtime.
+    // Existing readers may finish for their original subscribers only.
+    private struct ReadKey: Hashable {
+        let file: String
+        let generation: UInt64
+    }
+    private var waiting: [ReadKey: [Subscriber]] = [:]
+    typealias InfoReader = (URL, () -> Bool) throws -> VideoPosterInfo
+    private let loadInfo: InfoReader?
+    private let disk: ThumbnailCache?
+    private var generation: UInt64 = 0
 
-    /// Tests and the settings page replace the shared store; the default keeps a poster-sized
-    /// window of decoded frames in memory, since the disk cache holds the tiles anyway.
-    public convenience init(memoryBudget: Int = 128 * 1024 * 1024) {
-        self.init(memoryBudget: memoryBudget, loadInfo: Self.readInfo)
+    // Owned only while actively reading. Overlapping requests for the same
+    // version share one asset; cancelling the badge must not cancel the poster.
+    private final class Movie {
+        let source: VideoAssetSource
+        var readers = 0
+        init(_ url: URL, stamp: MediaVersion) throws {
+            source = try VideoAssetSource(url: url, version: stamp, purpose: .poster)
+        }
+    }
+    private let movieLock = NSLock()
+    private var movies: [ReadKey: Movie] = [:]
+
+    private func acquire(_ url: URL, stamp: MediaVersion, key: ReadKey) throws -> Movie {
+        try movieLock.withLock {
+            let movie = try movies[key] ?? Movie(url, stamp: stamp)
+            movie.readers += 1
+            movies[key] = movie
+            return movie
+        }
     }
 
-    init(memoryBudget: Int, loadInfo: @escaping (URL, () -> Bool) throws -> VideoPosterInfo) {
+    private func release(_ movie: Movie, key: ReadKey) {
+        let finished = movieLock.withLock {
+            movie.readers -= 1
+            guard movie.readers == 0 else { return false }
+            movies[key] = nil
+            return true
+        }
+        if finished { movie.source.cancelLoading() }
+    }
+
+    public convenience init(memoryBudget: Int = 128 * 1024 * 1024) {
+        self.init(memoryBudget: memoryBudget, loadInfo: nil)
+    }
+
+    init(memoryBudget: Int, disk: ThumbnailCache? = nil, loadInfo: InfoReader?) {
         self.loadInfo = loadInfo
+        self.disk = disk
         cache.totalCostLimit = memoryBudget
-        cache.countLimit = 4096 // Entries with just a duration have no bitmap cost.
+        cache.countLimit = 4096
     }
 
     public func removeAll() {
         lock.lock()
         defer { lock.unlock() }
         latestKeyByPath.removeAll()
-        unreadable.removeAll()
+        generation &+= 1
         cache.removeAllObjects()
     }
 
@@ -176,34 +212,39 @@ public final class VideoPosterStore {
         }
         let path = url.browsingPath
         if let stamp {
-            enqueueInfo(url: url, path: path, key: Self.makeKey(path: path, stamp: stamp), subscriber: subscriber)
-        } else if let info = cachedInfo(for: url) {
+            enqueueInfo(url: url, path: path, stamp: stamp, subscriber: subscriber)
+        } else if let info = cachedInfo(for: url), info.hasDuration {
             subscriber.deliver(info)
         } else {
             queue.async { [weak self] in
                 guard let self, subscriber.active else { return }
-                let key = Self.makeKey(path: path, stamp: ThumbnailCache.stamp(of: url))
-                self.enqueueInfo(url: url, path: path, key: key, subscriber: subscriber)
+                self.enqueueInfo(url: url, path: path, stamp: ThumbnailCache.stamp(of: url), subscriber: subscriber)
             }
         }
     }
 
-    private func enqueueInfo(url: URL, path: String, key: String, subscriber: Subscriber) {
-        if let hit = cache.object(forKey: key as NSString) { subscriber.deliver(hit.info); return }
+    private func enqueueInfo(url: URL, path: String, stamp: MediaVersion, subscriber: Subscriber) {
+        let key = Self.makeKey(path: path, stamp: stamp)
         lock.lock()
-        if unreadable.contains(key) { lock.unlock(); subscriber.deliver(nil); return }
-        let start = waiting[key] == nil
-        waiting[key, default: []].append(subscriber)
+        if let hit = cache.object(forKey: key as NSString), hit.info.hasDuration {
+            lock.unlock()
+            subscriber.deliver(hit.info)
+            return
+        }
+        let read = ReadKey(file: key, generation: generation)
+        let start = waiting[read] == nil
+        waiting[read, default: []].append(subscriber)
         lock.unlock()
-        if start { startInfo(url: url, path: path, key: key) }
+        if start { startInfo(url: url, path: path, read: read, stamp: stamp) }
     }
 
-    private func startInfo(url: URL, path: String, key: String) {
+    private func startInfo(url: URL, path: String, read: ReadKey, stamp: MediaVersion) {
+        let key = read.file, revision = read.generation
         queue.async { [weak self] in
             guard let self else { return }
             var interrupted = false
             func needed() -> Bool {
-                if !self.lock.withLock({ self.waiting[key]?.contains(where: \.active) == true }) {
+                if !self.lock.withLock({ self.waiting[read]?.contains(where: \.active) == true }) {
                     interrupted = true
                 }
                 return !interrupted
@@ -213,33 +254,43 @@ public final class VideoPosterStore {
                 guard needed() else { throw CancellationError() }
                 // A poster job may already have fetched the duration while this
                 // request was waiting behind a different movie.
-                info = try self.cache.object(forKey: key as NSString)?.info ?? self.loadInfo(url, needed)
+                if let cached = self.cache.object(forKey: key as NSString)?.info, cached.hasDuration {
+                    info = cached
+                } else if let cached = self.disk?.videoInfo(path: path, stamp: stamp) {
+                    info = cached
+                } else if let read = self.loadInfo {
+                    info = try read(url, needed)
+                } else {
+                    guard needed(), url.isSSHLibrary || MediaEnumerator.isRegularFile(url) else { throw CancellationError() }
+                    let movie = try self.acquire(url, stamp: stamp, key: read)
+                    defer { self.release(movie, key: read) }
+                    let loaded = try Self.readInfo(asset: movie.source.asset, shouldContinue: needed)
+                    if let error = movie.source.readError { throw error }
+                    if url.isFileURL, !stamp.matchesEntry(at: url) { throw CocoaError(.fileReadUnknown) }
+                    info = loaded
+                    self.lock.withLock {
+                        if self.generation == revision {
+                            self.disk?.updateVideoInfo(loaded, path: path, stamp: stamp)
+                        }
+                    }
+                }
             } catch is CancellationError where interrupted {
                 // A cell may have returned while AVFoundation was cancelling.
                 let retry = self.lock.withLock {
-                    if self.waiting[key]?.contains(where: \.active) == true { return true }
-                    self.waiting[key] = nil
+                    if self.waiting[read]?.contains(where: \.active) == true { return true }
+                    self.waiting[read] = nil
                     return false
                 }
-                if retry { self.startInfo(url: url, path: path, key: key) }
+                if retry { self.startInfo(url: url, path: path, read: read, stamp: stamp) }
                 return
             } catch { info = nil }
-            self.publish(info, for: key, path: path)
-        }
-    }
-
-    private func publish(_ info: VideoPosterInfo?, for key: String, path: String) {
-        DispatchQueue.main.async {
-            let subscribers = self.lock.withLock { self.waiting.removeValue(forKey: key) ?? [] }
-            guard subscribers.contains(where: \.active) else { return }
-            if let info {
-                self.store(info: info, image: nil, edge: 0, for: key, path: path)
-            } else {
-                self.lock.withLock {
-                    if self.unreadable.count >= 1024 { self.unreadable.removeAll(keepingCapacity: true) }
-                    self.unreadable.insert(key)
-                }
+            // A result belongs to the file, not the particular cell which
+            // requested it. Publish before dispatching callbacks to the main loop.
+            // Transient failures and missing durations must remain retryable.
+            if let info, info.hasDuration, self.loadInfo != nil || MediaLimits.acceptsVideo(info.pixelSize) {
+                self.store(info: info, image: nil, edge: 0, for: key, path: path, generation: revision)
             }
+            let subscribers = self.lock.withLock { self.waiting.removeValue(forKey: read) ?? [] }
             for subscriber in subscribers { subscriber.deliver(info) }
         }
     }
@@ -268,9 +319,23 @@ public final class VideoPosterStore {
         guard MediaKind.isNativelyPlayable(videoExtension: fileExtension) else {
             throw UnsupportedContainer(fileExtension: fileExtension)
         }
-        guard MediaEnumerator.isRegularFile(url) else { throw CocoaError(.fileReadUnknown) }
-        let asset = AVURLAsset(url: url)
-        defer { asset.cancelLoading() }
+        guard url.isSSHLibrary || MediaEnumerator.isRegularFile(url) else { throw CocoaError(.fileReadUnknown) }
+        let read = ReadKey(file: key, generation: lock.withLock { generation })
+        let movie = try acquire(url, stamp: expected, key: read)
+        defer { release(movie, key: read) }
+        let poster: Poster
+        do {
+            poster = try Self.frame(in: movie.source.asset, edge: edge, shouldContinue: shouldContinue)
+        } catch {
+            throw movie.source.readError ?? error
+        }
+        if let error = movie.source.readError { throw error }
+        if url.isFileURL, !expected.matches(ThumbnailCache.stamp(of: url)) { throw CocoaError(.fileReadUnknown) }
+        store(info: poster.info, image: poster.image, edge: edge, for: key, path: path, generation: read.generation)
+        return poster
+    }
+
+    private static func frame(in asset: AVURLAsset, edge: Int, shouldContinue: () -> Bool) throws -> Poster {
         let (_, size) = try Self.loadFirstVideoTrack(asset, shouldContinue: shouldContinue)
         let duration = try VideoPosterStore.loadDuration(asset, shouldContinue: shouldContinue)
         guard shouldContinue() else { throw CancellationError() }
@@ -292,21 +357,19 @@ public final class VideoPosterStore {
             ])
         }
         guard shouldContinue() else { throw CancellationError() }
-        guard expected.matches(ThumbnailCache.stamp(of: url)) else { throw CocoaError(.fileReadUnknown) }
-        let poster = Poster(image: image, info: VideoPosterInfo(duration: duration, pixelSize: size), edge: edge)
-        store(info: poster.info, image: image, edge: edge, for: key, path: path)
-        return poster
+        return Poster(image: image, info: VideoPosterInfo(duration: duration, pixelSize: size), edge: edge)
     }
 
     private static func makeKey(path: String, stamp: MediaVersion) -> String {
         "\(path)|\(stamp.cacheKey)"
     }
 
-    private func store(info: VideoPosterInfo, image: CGImage?, edge: Int, for key: String, path: String) {
+    private func store(info: VideoPosterInfo, image: CGImage?, edge: Int, for key: String, path: String,
+                       generation revision: UInt64) {
         lock.lock(); defer { lock.unlock() }
+        guard generation == revision else { return }
         if latestKeyByPath.count >= 4096 { latestKeyByPath.removeAll(keepingCapacity: true) }
         latestKeyByPath[path] = key
-        unreadable.remove(key)
         guard let existing = cache.object(forKey: key as NSString) else {
             cache.setObject(Entry(info: info, image: image, edge: edge), forKey: key as NSString,
                             cost: image.map { $0.bytesPerRow * $0.height } ?? 0)
@@ -314,8 +377,10 @@ public final class VideoPosterStore {
         }
         // Keep whichever entry carries the better picture; the information is the same file's.
         let keepsImage = existing.image != nil && existing.edge >= edge
-        let merged = keepsImage ? existing : Entry(info: info, image: image ?? existing.image,
-                                                   edge: image != nil ? edge : existing.edge)
+        let mergedInfo = VideoPosterInfo(duration: info.hasDuration ? info.duration : existing.info.duration,
+                                         pixelSize: info.pixelSize.width > 0 ? info.pixelSize : existing.info.pixelSize)
+        let merged = Entry(info: mergedInfo, image: keepsImage ? existing.image : image ?? existing.image,
+                           edge: max(edge, existing.edge))
         cache.setObject(merged, forKey: key as NSString, cost: merged.cost)
     }
 
@@ -362,11 +427,7 @@ public final class VideoPosterStore {
     }
 
     /// Used by the asynchronous path, which has no frame to decode.
-    private static func readInfo(url: URL, shouldContinue: () -> Bool) throws -> VideoPosterInfo {
-        guard shouldContinue() else { throw CancellationError() }
-        guard MediaEnumerator.isRegularFile(url) else { throw CocoaError(.fileReadUnknown) }
-        let asset = AVURLAsset(url: url)
-        defer { asset.cancelLoading() }
+    private static func readInfo(asset: AVURLAsset, shouldContinue: () -> Bool) throws -> VideoPosterInfo {
         let duration = try VideoPosterStore.loadDuration(asset, shouldContinue: shouldContinue)
         guard shouldContinue() else { throw CancellationError() }
         let track = try? VideoPosterStore.loadFirstVideoTrack(asset, shouldContinue: shouldContinue)

@@ -6,8 +6,7 @@ import AppKit
 /// us. There are deliberately no literal RGB values: a hard-coded colour cannot follow the
 /// system appearance, and this app must follow it.
 enum Theme {
-    /// Behind photo grids and the waterfall: neutral and slightly recessed so the photos, not
-    /// the chrome, carry the colour.
+    /// Neutral backdrop for the photo grid and viewer.
     static var canvas: NSColor { .underPageBackgroundColor }
     /// General chrome. The system sidebar material draws sidebars and the inspector, so this is
     /// only used where a plain fill is genuinely needed.

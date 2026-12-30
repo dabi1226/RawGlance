@@ -101,7 +101,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     }
 
     /// 右键菜单有明确的文件目标；键盘命令还要求焦点就在当前内容视图。
-    private var canUseFileMenu: Bool {
+    var canUseFileMenu: Bool {
         guard let window, commandWindow() === window, window.attachedSheet == nil, detailGesture == nil,
               !filterPopover.isShown, !compactSearch.isShown else { return false }
         switch viewMode {
@@ -132,7 +132,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     private let filterChoices = PhotoFilterChoices()
     private var liveBadgeRevision = 0
     private let pathControl = FolderAddressBar()
-    var pathPasteboard = NSPasteboard.general
+    var pathPasteboard = AppPreferences.pasteboard
     var openTerminalDirectory: (URL, URL, @escaping (Error?) -> Void) -> Void = { directory, terminal, done in
         NSWorkspace.shared.open([directory], withApplicationAt: terminal,
                                 configuration: NSWorkspace.OpenConfiguration()) { _, error in done(error) }
@@ -143,8 +143,9 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     private var browseMode: ViewMode = .grid
     private var selectionBeforePreview: (directory: URL?, selection: BrowserSession.SelectionSnapshot)?
     private var metadataActionID = 0
-    private let fileOperations: FileOperations
-    private let fileClipboard: FileClipboard
+    let fileOperations: FileOperations
+    let fileClipboard: FileClipboard
+    let sshActions = SSHFileActions()
     private let emptyTitle = Theme.label("", size: 17, weight: .medium, color: Theme.primaryText)
     private let emptyAction = NSButton(title: L("打开文件夹…"), target: nil, action: nil)
     private let emptyState = NSStackView()
@@ -257,6 +258,14 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         gridController.setLoadingAllowed(false)
         listController.setLoadingAllowed(false)
         singleController.stopMediaPlayback()
+        // An explicit export may still be using the read-only channel.
+        if fileOperations.hasPendingWrites {
+            fileOperations.notifyWhenIdle { [weak self] in
+                if self?.session.browsingSuspended != false { SSHLibraryStore.shared.disconnect() }
+            }
+        } else {
+            SSHLibraryStore.shared.disconnect()
+        }
         inspector.cancelPendingReads()
     }
 
@@ -276,7 +285,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
 
     /// 1280 × 800 仅是首次打开的默认值。重开时只受当前可用屏幕范围限制。
     private func restoreWindowFrame(_ window: NSWindow) {
-        let saved = UserDefaults.standard.string(forKey: Self.frameDefaultsKey).map(NSRectFromString)
+        let saved = BrowserStorage.defaults.string(forKey: Self.frameDefaultsKey).map(NSRectFromString)
         let screen = (window.screen ?? NSScreen.main)?.visibleFrame
         let frame = Self.restoredFrame(saved: saved, initial: window.frame,
                                        screens: NSScreen.screens.map(\.visibleFrame), fallback: screen)
@@ -324,12 +333,13 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         transition?.finish()
         guard window.isVisible, !window.isMiniaturized, !transitioningMode,
               !inFullScreenSession, !window.styleMask.contains(.fullScreen) else { return }
-        UserDefaults.standard.set(NSStringFromRect(window.frame), forKey: Self.frameDefaultsKey)
+        BrowserStorage.defaults.set(NSStringFromRect(window.frame), forKey: Self.frameDefaultsKey)
     }
 
     deinit {
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 
     // MARK: - Layout
@@ -414,10 +424,12 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             searchField.stringValue = ""
             session.searchText = ""
             focusContent()
-        } else if session.filters.hasMetadata && session.photoCatalog.pendingCount > 0 {
-            showFilters()
+        } else if session.filters.hasMetadata &&
+                    (session.photoCatalog.progress != nil || session.photoCatalog.pendingCount > 0) {
+            if !filterPopover.isShown { showFilters() }
         } else if !session.filters.isEmpty {
             session.filters = PhotoFilters()
+            focusContent()
         }
     }
 
@@ -483,8 +495,8 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             switch result {
             case .success(let folder):
                 self.recordNavigation(from: previous, to: folder)
-                if previous?.path != folder.path || !files.isEmpty { self.searchField.stringValue = "" }
-                if !AppDelegate.isRunningTests { AppPreferences.lastOpenedDirectoryPath = folder.path }
+                if previous?.browsingPath != folder.browsingPath || !files.isEmpty { self.searchField.stringValue = "" }
+                if !AppDelegate.isRunningTests { AppPreferences.lastOpenedDirectoryPath = folder.browsingPath }
                 self.sidebar.selectDirectory(folder)
                 self.directoryWatcher.watch(folder)
                 self.pathControl.finishEditing()
@@ -625,8 +637,8 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
 
     /// The selection and the effective allocation are separate. A pressure event
     /// never writes defaults, changes the draft, or clears the disk cache.
-    func applyMemoryBudget() {
-        let budget = ThumbnailMemoryStore.memoryBudget(defaults: .standard, pressure: memoryPressureLevel)
+    func applyMemoryBudget(defaults: UserDefaults = BrowserStorage.defaults) {
+        let budget = ThumbnailMemoryStore.memoryBudget(defaults: defaults, pressure: memoryPressureLevel)
         ThumbnailMemoryStore.shared.setBudget(budget.sharedBytes)
         gridController.thumbnails.setMemoryBudget(budget.gridBytes)
         listController.thumbnails.setMemoryBudget(budget.listBytes)
@@ -642,9 +654,12 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             cancelGestures()
             ThumbnailMemoryStore.shared.removeAll()
             VideoPosterStore.shared.removeAll()
+            MetadataStore.shared.releaseCachedValues()
+            if !inspectorVisible { inspector.releasePreview() }
             DirectoryIndexCache.shared.releaseHistory(keeping: session.directory)
         }
         pipeline.setMemoryPressure(level)
+        singleController.setVideoMemoryPressure(level)
         singleController.updateDetail()
         gridController.setMemoryPressure(level)
         listController.thumbnails.setMemoryPressure(level)
@@ -655,6 +670,11 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
 
     func windowDidResignKey(_ notification: Notification) { cancelGestures() }
     func windowWillClose(_ notification: Notification) { cancelGestures() }
+
+    func windowWillMiniaturize(_ notification: Notification) {
+        cancelGestures()
+        singleController.pauseForMiniaturization()
+    }
     func windowWillBeginSheet(_ notification: Notification) { cancelGestures() }
 
     private func cancelGestures(keepingGridMotion: Bool = false) {
@@ -807,6 +827,10 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             if self.session.filters.hasMetadata { self.updateEmptyState() }
             self.updateFilterButton()
         }
+        canvas.exportPromise = { [weak self] url in
+            guard let self, let current = self.session.current, current.url == url else { return nil }
+            return SSHExportPromise.provider(current, operations: self.fileOperations)
+        }
         gridController.browser = self
         listController.browser = self
         singleController.browser = self
@@ -848,12 +872,17 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         pathControl.onDirectoryAction = { [weak self] action, folder in
             self?.performDirectoryAction(action, folder: folder)
         }
+        NotificationCenter.default.addObserver(self, selector: #selector(librariesChanged),
+            name: SSHLibraryStore.changed, object: nil)
+        sidebar.onAddLibrary = { [weak self] in
+            guard let self else { return }
+            SettingsWindowController.shared.addSSHLibrary(browser: self)
+        }
         sidebar.onSelect = { [weak self] url in
             guard let self else { return }
             self.switchMode(self.browseMode)
             self.open(url)
         }
-        sidebar.onTransfer = nil
         directoryWatcher.onChange = { [weak self] in self?.watchedDirectoryChanged() }
         NotificationCenter.default.addObserver(self, selector: #selector(applicationActivated),
             name: NSApplication.didBecomeActiveNotification, object: nil)
@@ -888,7 +917,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             guard let self else { return }
             if !self.canvas.isMagnifying { self.syncZoomSelection() }
             if self.canvas.zoom > 1, self.viewMode == .single {
-                guard ![.busy, .cancelling, .metadata, .error].contains(self.statusKind) else { return }
+                guard !self.statusKind.isError, ![.busy, .cancelling, .metadata].contains(self.statusKind) else { return }
                 if self.canvas.isMagnifying, self.statusKind == .zoom, self.statusLabel.stringValue == text { return }
                 self.setStatus(text, .zoom)
             } else if self.statusKind == .zoom {
@@ -939,6 +968,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             self.gridController.retryNetworkFailures(urls)
             self.listController.thumbnails.retryNetworkFailures(urls)
             self.pipeline.retryNetworkFailures(urls)
+            self.singleController.retryPlayback(afterRecoveryOf: urls)
         }
         gridController.thumbnails.onReady = { [weak self] index in
             guard let self, self.viewMode == .grid else { return }
@@ -1004,6 +1034,9 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     private func watchedDirectoryChanged() {
         guard let folder = session.directory, folder == directoryWatcher.watched else { return }
         guard fileOperations.hasPendingWrites else { session.directoryDidChange(); return }
+        // Delay the scan, not the invalidation. Navigating away can legitimately
+        // cancel the idle callback, but returning must not reuse the old snapshot.
+        session.invalidateWatchedListing()
         guard pendingWatchRefresh != folder else { return }
         pendingWatchRefresh = folder
         fileOperations.notifyWhenIdle { [weak self] in
@@ -1018,16 +1051,39 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     ///
     /// 以前侧栏只在“打开某个目录”时重建，所以新挂载的盘要等你随手点开一个文件夹才出现，
     /// 拔掉的盘还留在那儿。挂载通知是系统推的，没有任何目录扫描。
+    @objc private func librariesChanged() {
+        let store = SSHLibraryStore.shared
+        func obsolete(_ url: URL) -> Bool { url.isSSHLibrary && store.library(for: url) == nil }
+        backHistory.removeAll(where: obsolete)
+        forwardHistory.removeAll(where: obsolete)
+        sshActions.revalidate()
+        refreshSSHCommands()
+        sidebar.reloadLibraries()
+        guard let folder = session.directory, folder.isSSHLibrary else { return }
+        if obsolete(folder) {
+            if viewMode == .single { dismissDetail(animated: false) }
+            transition?.finish()
+            session.closeLibrary()
+            gridController.cancelPendingWorkForNavigation()
+            inspector.cancelPendingReads()
+            pathControl.showDirectory(nil)
+        } else {
+            pathControl.showDirectory(folder)
+            if viewMode != .single { window?.title = folder.browserFolderName }
+            if store.needsLiveFolder(folder) { session.refresh(trustingCache: false, forceRescan: true) }
+        }
+    }
+
     @objc private func volumesChanged(_ notification: Notification) {
         sidebar.reload()
-        guard let folder = session.directory else { return }
+        guard let folder = session.directory, folder.isFileURL else { return }
         let volume = notification.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL
         // `realpath` 与挂载路径存活检查放到后台队列，绝不在主线程碰可能正处于掉线边缘的挂载点。
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             if let volume {
                 let volumePath = volume.canonicalFilePath
                 let folderPath = folder.canonicalFilePath
-                guard folderPath == volumePath || folderPath.hasPrefix(volumePath + "/") else { return }
+                guard volumePath == "/" || folderPath == volumePath || folderPath.hasPrefix(volumePath + "/") else { return }
             }
             let exists = FileManager.default.fileExists(atPath: folder.path)
             DispatchQueue.main.async {
@@ -1084,8 +1140,8 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     }
 
     private func updateActivity() {
-        listController.setLoadingAllowed(installed === listController)
-        gridController.setLoadingAllowed(installed === gridController)
+        listController.setLoadingAllowed(installed === listController && cachePurges == 0)
+        gridController.setLoadingAllowed(installed === gridController && cachePurges == 0)
         singleController.setThumbnailsAllowed(installed === singleController)
     }
 
@@ -1182,6 +1238,10 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
 
     func open(_ folder: URL) {
         let folder = folder.browsingDirectoryURL
+        guard folder.isFileURL || (folder.sshRelativePath != nil && SSHLibraryStore.shared.library(for: folder) != nil) else {
+            setStatus(SSHLibraryError.removed.localizedDescription, .error)
+            return
+        }
         if viewMode == .single, session.directory != nil {
             dismissDetail(animated: false)
         }
@@ -1191,7 +1251,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     }
 
     private func recordNavigation(from previous: URL?, to folder: URL) {
-        if let previous, previous.path != folder.path {
+        if let previous, previous.browsingPath != folder.browsingPath {
             backHistory.append(previous)
             forwardHistory.removeAll()
         }
@@ -1201,13 +1261,13 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         AppDelegate.cancelPendingOpen()
         pendingWatchRefresh = nil
         selectionBeforePreview = nil
-        if session.directory?.path != folder.path {
+        if session.directory?.browsingPath != folder.browsingPath {
             gridController.cancelPendingWorkForNavigation()
             searchField.stringValue = ""
             session.searchText = ""
         }
         if !AppDelegate.isRunningTests {
-            AppPreferences.lastOpenedDirectoryPath = folder.path
+            AppPreferences.lastOpenedDirectoryPath = folder.browsingPath
         }
         sidebar.selectDirectory(folder)
         // 只盯这一个目录；换目录时旧的监听随之停掉。
@@ -1215,7 +1275,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         statusKind = .opening
         session.load(folder)
         if session.isLoading {
-            setStatus(L("正在打开 %@…", folder.lastPathComponent), .opening)
+            setStatus(L("正在打开 %@…", folder.browserFolderName), .opening)
         }
         focusContent()
     }
@@ -1273,6 +1333,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
 
     @objc func reloadFolder() {
         pendingWatchRefresh = nil
+        singleController.preparePlaybackRetry()
         session.reloadFromDisk()
     }
 
@@ -1288,7 +1349,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
                 self.isRefreshingCache = false
                 guard let window, self.session.directory == directory, window.attachedSheet == nil else { return }
                 let alert = NSAlert()
-                alert.messageText = L("重建「%@」的缓存？", directory.lastPathComponent)
+                alert.messageText = L("重建「%@」的缓存？", directory.browserFolderName)
                 let size = stats.bytes > 0 ? " (\(Self.byteText(stats.bytes)))" : ""
                 alert.informativeText = L("将清除此文件夹及其子文件夹的缩略图与拍摄信息缓存%@和目录清单，再重新读取。原文件不受影响。", size)
                 alert.beginConfirmation(for: window, action: L("清除并重建"), destructive: true) { [weak self] confirmed in
@@ -1298,7 +1359,30 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         }
     }
 
-    func clearCachedPreviews() {
+    // A settings clear and a menu rebuild can overlap. Do not wake either
+    // scheduler until the last asynchronous disk transaction has finished.
+    private var cachePurges = 0
+
+    func beginPreviewPurge() {
+        cachePurges += 1
+        gridController.setLoadingAllowed(false)
+        listController.setLoadingAllowed(false)
+        clearCachedPreviews()
+    }
+
+    func endPreviewPurge(rebuild: Bool = false) {
+        precondition(cachePurges > 0)
+        cachePurges -= 1
+        guard cachePurges == 0 else { return }
+        // Discard any new cache references acquired while SQLite was busy.
+        clearCachedPreviews()
+        guard !session.browsingSuspended else { return }
+        if gridController.isViewLoaded { gridController.forgetRenderedThumbnails() }
+        if !rebuild { gridController.deferBackgroundWarmup() }
+        refreshUI()
+    }
+
+    private func clearCachedPreviews() {
         recentDetail = nil
         session.photoCatalog.cancelInspection()
         ThumbnailMemoryStore.shared.removeAll()
@@ -1307,15 +1391,13 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         gridController.clearCachedPreviews()
         listController.clearCachedPreviews()
         singleController.clearCachedPreviews()
-        if !inspectorVisible { inspector.invalidateCachedContent() }
+        inspector.invalidateCachedContent()
     }
 
-    private func performHardRefresh(_ directory: URL) {
+    func performHardRefresh(_ directory: URL) {
         isRefreshingCache = true
-        if session.directory == directory {
-            clearCachedPreviews()
-            if inspectorVisible { inspector.invalidateCachedContent() }
-        }
+        let active = session.directory == directory
+        if active { beginPreviewPurge() }
         setStatus(L("正在清理缓存…"), .busy)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let removed = ThumbnailCache.shared.purgeSubtree(of: directory)
@@ -1323,20 +1405,21 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isRefreshingCache = false
+                if active { self.endPreviewPurge(rebuild: true) }
                 if self.session.directory == directory {
                     self.reloadFolder()
                 }
                 if let error = (removed.failures + indexes.failures).first {
                     self.setStatus(L("部分缓存清理失败：%@", error), .error)
                 } else if self.session.directory != directory {
-                    self.setStatus(L("已清理「%@」的缓存", directory.lastPathComponent))
+                    self.setStatus(L("已清理「%@」的缓存", directory.browserFolderName))
                 }
             }
         }
     }
 
     private static func byteText(_ bytes: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .binary)
     }
 
     @objc func openSettings() {
@@ -1349,6 +1432,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
 
     @objc func goUp() {
         guard let current = session.directory else { return }
+        guard !current.isSSHLibrary || current.sshRelativePath?.isEmpty == false else { return }
         let parent = current.deletingLastPathComponent()
         guard parent.path != current.path, parent.path != "/" || current.path != "/" else { return }
         switchMode(browseMode)
@@ -1356,7 +1440,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     }
 
     private func canPreview(_ item: MediaItem) -> Bool {
-        item.isPhoto || item.isNativelyPlayableVideo || (!item.isDirectory && item.kind == .audio)
+        item.isPhoto || item.isNativelyPlayableVideo || (item.url.isFileURL && !item.isDirectory && item.kind == .audio)
     }
 
     /// Double-click and Open use the same entry. Only explicit Open With or a
@@ -1367,8 +1451,11 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             open(item.url)
         } else if canPreview(item) {
             presentDetail(at: index, restoring: group)
-        } else {
+        } else if item.url.isFileURL {
             NSWorkspace.shared.open(item.url)
+        } else {
+            let message = item.kind == .video ? L("无法播放 .%@ 视频", item.url.pathExtension) : L("不支持预览此文件")
+            setStatus(message, .notice)
         }
     }
 
@@ -1393,6 +1480,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
 
     /// 打开方式 →「其他…」：用系统的选择面板挑一个应用（app 包本身就是目录，交给 `NSOpenPanel`）。
     @objc func openWithOtherApplication() {
+        guard !isSSHLocation else { return }
         let urls = session.selectedItems.map(\.url)
         guard !urls.isEmpty else { return }
         let panel = NSOpenPanel()
@@ -1409,7 +1497,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     }
 
     private func open(urls: [URL], with application: URL) {
-        guard !urls.isEmpty else { return }
+        guard !isSSHLocation, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return }
         NSWorkspace.shared.open(urls, withApplicationAt: application,
                                 configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, error in
             guard let error else { return }
@@ -1458,11 +1546,17 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     }
 
     @objc func putBackLastTrash() {
+        if isSSHLocation {
+            guard canUseFileMenu, activeTextEditor == nil, sshHistory(false)?.isTrash == true else { return }
+            sshReplay(redo: false)
+            return
+        }
         guard canUseFileMenu, activeTextEditor == nil, undoBatches.last?.kind == .trash else { return }
         replayFileOperation(redo: false)
     }
 
     private func replayFileOperation(redo: Bool) {
+        if isSSHLocation { sshReplay(redo: redo); return }
         guard canStartFileWrite, let batch = redo ? redoBatches.last : undoBatches.last else { return }
         let verb = redo ? L("重做%@", batch.verb) : (batch.kind == .trash ? L("放回") : L("撤销%@", batch.verb))
         let progress = redo ? L("正在重做") : L("正在撤销")
@@ -1511,17 +1605,20 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         })
     }
 
+    var isSSHLocation: Bool { session.directory?.isSSHLibrary == true }
+    var isReadOnlyLibrary: Bool { isSSHLocation && !allowsSSHOrganization }
+
     private var canStartFileWrite: Bool {
-        !session.waitingForNetworkMount && !fileOperations.hasPendingWrites
+        !isSSHLocation && !session.waitingForNetworkMount && !fileOperations.hasPendingWrites
     }
 
     var canAcceptFileDrop: Bool {
-        canStartFileWrite && window?.attachedSheet == nil && viewMode != .single &&
+        (canStartFileWrite || canOrganizeSSH) && window?.attachedSheet == nil && viewMode != .single &&
             !transitioningMode && !session.browsingSuspended && !session.isLoading
     }
 
     @objc func moveFocusedSelectionToTrash() {
-        guard hasFileFocus, canStartFileWrite else { return }
+        guard hasFileFocus, canStartFileWrite || canOrganizeSSH else { return }
         if let event = NSApp.currentEvent, event.type == .keyDown,
            !Self.isTrashShortcut(event) { return }
         moveToTrash()
@@ -1541,7 +1638,8 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
 
     /// 剪切：进自己的文件剪贴板（同时在系统剪贴板里放一份文件 URL，别的 App 也能粘）。
     @objc func cutSelection() {
-        guard canUseFileMenu else { return }
+        if isSSHLocation { sshCopySelection(cut: true); return }
+        guard canUseFileMenu, !isReadOnlyLibrary else { return }
         let items = session.selectedItems
         guard !items.isEmpty else { return }
         guard fileClipboard.cut(items: items) else {
@@ -1572,14 +1670,15 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     }
 
     func pasteContext(for folder: MediaItem?) -> PasteContext? {
-        guard let parent = session.directory, !fileClipboard.isEmpty else { return nil }
+        guard let parent = session.directory,
+              parent.isSSHLibrary ? sshClipboard != nil : !fileClipboard.isEmpty else { return nil }
         return PasteContext(parent: parent, folder: folder, changeCount: fileClipboard.changeCount)
     }
 
     private func validPasteContext(_ sender: NSMenuItem) -> PasteContext? {
         guard let context = sender.representedObject as? PasteContext,
               context.parent == session.directory, fileClipboard.changeCount == context.changeCount,
-              canUseFileMenu, canStartFileWrite else { return nil }
+              canUseFileMenu, canStartFileWrite || (canOrganizeSSH && sshClipboard != nil) else { return nil }
         if let folder = context.folder {
             guard canAcceptFileDrop, folder.isDirectory, session.selection.count == 1,
                   session.current == folder,
@@ -1592,9 +1691,11 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     @objc func movePastedItems(_ sender: NSMenuItem) { paste(move: true, sender: sender) }
 
     private func paste(move: Bool, sender: NSMenuItem? = nil) {
-        guard let parent = session.directory, canUseFileMenu, canStartFileWrite else { return }
+        guard let parent = session.directory, canUseFileMenu else { return }
         let context = sender.flatMap(validPasteContext)
         guard sender == nil || context != nil else { return }
+        if parent.isSSHLibrary { sshPaste(move: move, context: context); return }
+        guard canStartFileWrite else { return }
         let pending = fileClipboard.pending
         if let context, context.changeCount != pending.changeCount { return }
         let directory = context?.folder?.url ?? parent
@@ -1613,7 +1714,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
 
     /// One publication point for successful deletion, Put Back and redo.
     /// The user may have advanced or changed views while the disk was busy.
-    private func applyDeletion(_ removed: [URL]) {
+    func applyDeletion(_ removed: [URL]) {
         guard !removed.isEmpty else { return }
         let replacing = viewMode == .single && session.currentURL.map(removed.contains) == true
         session.forget(removed)
@@ -1691,6 +1792,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
 
     /// 右键「显示简介」与菜单「文件 → 显示简介」：支持单文件、文件夹、多选汇总及修改该文件类型的默认打开应用。
     @objc func showFileInfo() {
+        guard !isSSHLocation else { return }
         let selected = session.selectedItems
         if !selected.isEmpty {
             FileInfoWindowController.shared.show(items: selected, directory: session.directory, browser: self)
@@ -1702,7 +1804,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
 
     /// 空白处右键「显示简介」：查看当前打开文件夹本身的简介。
     @objc func showCurrentFolderInfo() {
-        guard let directory = session.directory else { return }
+        guard let directory = session.directory, directory.isFileURL else { return }
         FileInfoWindowController.shared.showCurrentDirectory(
             directory, items: session.unfilteredItems, volume: session.volume, browser: self)
     }
@@ -1711,9 +1813,10 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         switch action {
         case .copyPath:
             pathPasteboard.clearContents()
-            let copied = pathPasteboard.setString(folder.path, forType: .string)
+            let copied = pathPasteboard.setString(folder.libraryPath, forType: .string)
             setStatus(copied ? L("已拷贝 %@ 条路径", "1") : L("无法写入剪贴板"))
         case .info:
+            guard folder.isFileURL else { return }
             if session.directory == folder { showCurrentFolderInfo() }
             else {
                 // An ancestor may be on a different mount. Use the cached mount table, not a stat.
@@ -1731,6 +1834,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         case .finder:
             FinderReveal.show { [folder] }
         case .terminal:
+            guard folder.isFileURL else { return }
             // Hand Terminal a directory URL. Never turn the user's path into a shell command.
             let original = session.directory
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -1764,6 +1868,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     }
 
     @objc func revealInFinder() {
+        guard !isSSHLocation else { return }
         let items = session.items, rows = session.selection
         guard !rows.isEmpty else { return }
         FinderReveal.show { rows.compactMap { items.indices.contains($0) ? items[$0].url : nil } }
@@ -1771,6 +1876,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
 
     /// 先尝试移入同卷废纸篓。仅明确无可用废纸篓的项目可以另行请求确认。
     @objc func moveToTrash() {
+        if isSSHLocation { sshTrashSelection(); return }
         guard canUseFileMenu, canStartFileWrite else { return }
         let targets = deletionItems
         runFileJob(.trash, urls: targets.map(\.url), expectedItems: targets, verb: L("移到废纸篓"))
@@ -1779,6 +1885,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     var deletionTargets: [URL] { deletionItems.map(\.url) }
 
     private var deletionItems: [MediaItem] {
+        guard !isReadOnlyLibrary else { return [] }
         if viewMode == .single {
             guard let item = session.current, !item.isDirectory else { return [] }
             return [item]
@@ -1831,6 +1938,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     }
 
     @objc func renameSelection() {
+        if isSSHLocation { sshRename(); return }
         guard canUseFileMenu, canStartFileWrite, session.selection.count == 1,
               let item = session.current, let window else { return }
         requestName(in: window, renaming: item) { [weak self] name in
@@ -1839,13 +1947,14 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     }
 
     @objc func newFolder() {
+        if isSSHLocation { sshCreateFolder(); return }
         guard canUseFileMenu, canStartFileWrite, let directory = session.directory, let window else { return }
         requestName(in: window, renaming: nil) { [weak self] name in
             self?.session.createFolderInBackground(named: name, in: directory)
         }
     }
 
-    private func requestName(in window: NSWindow, renaming item: MediaItem?, commit: @escaping (String) -> Void) {
+    func requestName(in window: NSWindow, renaming item: MediaItem?, commit: @escaping (String) -> Void) {
         let alert = NSAlert()
         let name = item?.name ?? L("未命名文件夹")
         let stem = item?.isDirectory == false ? (name as NSString).deletingPathExtension : name
@@ -1863,6 +1972,10 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             let proposed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let window else { return }
             let warning: String?
+            if self.isSSHLocation, proposed.hasPrefix(".") {
+                self.setStatus(SSHOrganizeError.invalid.localizedDescription, .error)
+                return
+            }
             if proposed.hasPrefix("."), proposed != ".", proposed != ".." {
                 warning = L("名称以点开头，文件或文件夹将不再显示在浏览列表中。")
             } else if let item, !item.isDirectory, !item.url.pathExtension.isEmpty, !proposed.isEmpty,
@@ -1906,9 +2019,9 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             }
             self.setStatus(fromInfo ? L("已复制路径") : L("已拷贝 %@ 条路径", String(count)))
         }
-        if count <= 1024 { finish(urls.map(\.path).joined(separator: "\n")); return }
+        if count <= 1024 { finish(urls.map(\.libraryPath).joined(separator: "\n")); return }
         DispatchQueue.global(qos: .userInitiated).async {
-            let text = urls.map(\.path).joined(separator: "\n")
+            let text = urls.map(\.libraryPath).joined(separator: "\n")
             DispatchQueue.main.async { finish(text) }
         }
     }
@@ -1917,7 +2030,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     @discardableResult
     func transferFiles(_ urls: [URL], to destination: URL, move: Bool, originals: [MediaItem]? = nil,
                        target: MediaItem? = nil) -> Bool {
-        guard !urls.isEmpty, canAcceptFileDrop else { return false }
+        guard !isSSHLocation, !urls.isEmpty, urls.allSatisfy(\.isFileURL), destination.isFileURL, canAcceptFileDrop else { return false }
         let folder = target ?? (destination == session.directory ? nil :
             session.items.prefix(while: \.isDirectory).first { $0.url == destination })
         runFileJob(.transfer(destination: destination, move: move), urls: urls,
@@ -1927,7 +2040,8 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     }
 
     @objc func copySelection() {
-        guard canUseFileMenu else { return }
+        if isSSHLocation { sshCopySelection(cut: false); return }
+        guard canUseFileMenu, !isReadOnlyLibrary else { return }
         let items = session.selectedItems
         guard !items.isEmpty else { return }
         guard fileClipboard.copy(items: items) else {
@@ -1991,12 +2105,13 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     @objc func nextPhoto() { step(1) }
 
     private var metadataTarget: MediaItem? {
-        guard session.selection.count == 1, let item = session.current, !item.isDirectory else { return nil }
+        guard session.selection.count == 1, let item = session.current, !item.isDirectory,
+              item.url.isFileURL || item.isPhoto else { return nil }
         return item
     }
 
     @objc func copyExif() {
-        copySelectedMetadata(to: .general)
+        copySelectedMetadata(to: AppPreferences.pasteboard)
     }
 
     /// 即使信息栏收起，菜单命令也只读取当前选中的文件。等待期间不覆盖新剪贴板。
@@ -2042,7 +2157,12 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             completion(text)
         }
         if raw {
-            MetadataStore.shared.requestRaw(for: item.url, stamp: stamp) { receive($0, nil) }
+            MetadataStore.shared.requestRawResult(for: item.url, stamp: stamp) { result in
+                switch result {
+                case .success(let text): receive(text, nil)
+                case .failure(let error): receive(nil, ExifTool.describe(error))
+                }
+            }
         } else {
             MetadataStore.shared.request(for: item.url, stamp: stamp) { [weak self] result in
                 guard let self else { return }
@@ -2105,9 +2225,13 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             if mode == browseMode { return }
         }
         transition?.finish()
+        // Match the place the user is actually browsing. An offscreen selection
+        // is still a selection, but must not pull the new viewport back to it.
+        let anchor = browseMode == .grid ? gridController.browsingAnchor : listController.browsingAnchor
         viewMode = mode
         browseMode = mode
-        refreshUI(force: true)
+        refreshUI()
+        revealBrowserItem(at: anchor)
         syncModeSelection()
     }
 
@@ -2220,7 +2344,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         window?.titleVisibility = showing ? .hidden : .visible
         window?.toolbar = showing ? detailToolbar : browsingToolbar
         if !showing {
-            window?.title = session.directory?.lastPathComponent ?? "RawGlance"
+            window?.title = session.directory?.browserFolderName ?? "RawGlance"
         }
         updateStatusVisibility()
     }
@@ -2267,7 +2391,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     private func updateDetailTitle() {
         guard viewMode == .single else { return }
         let item = session.current
-        let name = item?.name ?? session.directory?.lastPathComponent ?? "RawGlance"
+        let name = item?.name ?? session.directory?.browserFolderName ?? "RawGlance"
         let stamp = item.flatMap { session.metadata(for: $0)?.captureTimestamp }
         let position = session.selection.first.map { "\($0 + 1) / \(session.items.count)" } ?? ""
         detailTitle.update(name: name, timestamp: stamp, position: position)
@@ -2349,6 +2473,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
 
     func refreshUI(force: Bool = false) {
         guard !session.browsingSuspended else { return }
+        refreshSSHCommands()
         if gestureListing != session.listingRevision || lastDisplayedDirectory != session.directory {
             gestureListing = session.listingRevision
             cancelGestures()
@@ -2369,7 +2494,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             lastDisplayedDirectory = session.directory
             pathControl.showDirectory(session.directory)
             // 只设置标题文字。绑定 representedURL 会让 AppKit 在悬停前就同步读取目录图标。
-            window?.title = session.directory?.lastPathComponent ?? "RawGlance"
+            window?.title = session.directory?.browserFolderName ?? "RawGlance"
         }
         // Navigation enablement is AppKit's: `validateToolbarItem` answers for these items.
         window?.toolbar?.validateVisibleItems()
@@ -2389,6 +2514,10 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             gridController.reload()
             if force { revealBrowserItem(at: session.selection.first) }
         case .single:
+            // A pull-down gesture reveals the mounted browser *before* dismissal.
+            // Keep AppKit’s counts and item identities current without resuming I/O.
+            if browseMode == .grid { gridController.synchronizeBackgroundListing() }
+            else { listController.synchronizeBackgroundListing() }
             if transitioningMode { window?.layoutIfNeeded() }
             singleController.showSelection()
             updateDetailTitle()
@@ -2444,7 +2573,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
             return
         }
         selectionLabel.stringValue = "\(item.name) · \(index + 1) / \(session.items.count)"
-        selectionLabel.toolTip = item.url.path
+        selectionLabel.toolTip = item.url.libraryPath
         selectionLabel.isHidden = viewMode == .single
     }
 
@@ -2455,7 +2584,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         let detail = viewMode == .single
         statusBar.overlaysMedia = detail
         detailStatusBackground.isHidden = !detail || statusLabel.isHidden
-        statusLabel.textColor = statusKind == .error ? .systemRed : (detail ? .labelColor : .secondaryLabelColor)
+        statusLabel.textColor = statusKind.isError ? .systemRed : (detail ? .labelColor : .secondaryLabelColor)
         pathControl.isHidden = detail
         statusSeparator.isHidden = detail
         statusBar.isHidden = detail && statusLabel.isHidden
@@ -2463,11 +2592,13 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
 
     private var statusKind: BrowserSession.StatusKind = .notice
 
-    private func setStatus(_ text: String, _ kind: BrowserSession.StatusKind = .notice) {
+    func setStatus(_ text: String, _ kind: BrowserSession.StatusKind = .notice) {
         // A folder refresh must not erase the result of a user-initiated file operation.
         let wasDirectory = statusKind == .opening || statusKind == .directory
         if kind == .directoryDone {
-            if wasDirectory { setStatus("") }
+            // Leave the warning in place while retrying. Only an accepted
+            // listing can dismiss it, and only if it is still the active message.
+            if wasDirectory || statusKind == .directoryError { setStatus("") }
             return
         }
         if kind == .directory && !wasDirectory && !statusLabel.isHidden { return }
@@ -2475,7 +2606,7 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
         statusClearToken &+= 1
         let token = statusClearToken
         let isBusy = kind == .opening || kind == .directory || kind == .busy || kind == .cancelling || kind == .metadata
-        let isError = kind == .error
+        let isError = kind.isError
         statusLabel.stringValue = text
         statusLabel.toolTip = text.isEmpty ? nil : text
         statusLabel.isHidden = text.isEmpty
@@ -2536,11 +2667,52 @@ final class BrowserController: NSWindowController, NSWindowDelegate, NSMenuItemV
     @objc private func searchChanged(_ sender: NSSearchField) {
         if sender !== searchField { searchField.stringValue = sender.stringValue }
         session.searchText = sender.stringValue
+        if let event = NSApp.currentEvent, event.type == .keyDown,
+           event.keyCode == 36 || event.keyCode == 76,
+           (sender.currentEditor() as? NSTextView)?.hasMarkedText() != true {
+            compactSearch.close()
+            focusContent()
+        }
     }
 
     // MARK: - Menu validation
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(exportSSHOriginals) { return canUseFileMenu && canExportSSH }
+        if menuItem.action == #selector(showSSHTrash) { return canUseFileMenu && canOrganizeSSH }
+        if isSSHLocation {
+            switch menuItem.action {
+            case #selector(showQuickLook), #selector(showFileInfo), #selector(showCurrentFolderInfo),
+                 #selector(openWithApplication(_:)), #selector(openWithOtherApplication), #selector(revealInFinder),
+                 #selector(deletePermanently): return false
+            case #selector(copySelection), #selector(cutSelection):
+                return canUseFileMenu && canOrganizeSSH && !session.selection.isEmpty
+            case #selector(copyFocusedSelection), #selector(cutFocusedSelection):
+                if activeTextEditor == nil { return hasFileFocus && canOrganizeSSH && !session.selection.isEmpty }
+            case #selector(pasteSelection), #selector(moveFocusedPastedItems):
+                if activeTextEditor == nil { return hasFileFocus && canOrganizeSSH && sshClipboard != nil }
+            case #selector(renameSelection):
+                return canUseFileMenu && canOrganizeSSH && session.selection.count == 1
+            case #selector(newFolder): return canUseFileMenu && canOrganizeSSH
+            case #selector(moveFocusedSelectionToTrash), #selector(moveToTrash):
+                menuItem.title = L("移到图库废纸篓")
+                let focus = menuItem.action == #selector(moveFocusedSelectionToTrash) ? hasFileFocus : canUseFileMenu
+                return focus && canOrganizeSSH && !session.selection.isEmpty
+            case #selector(putBackLastTrash):
+                return canUseFileMenu && activeTextEditor == nil && canOrganizeSSH && sshHistory(false)?.isTrash == true
+            case #selector(undoFileOperation), #selector(redoFileOperation):
+                if activeTextEditor == nil {
+                    let redo = menuItem.action == #selector(redoFileOperation)
+                    menuItem.title = redo ? L("重做") : L("撤销")
+                    guard hasFileFocus, canOrganizeSSH, let batch = sshHistory(redo) else { return false }
+                    menuItem.title = redo ? L("重做%@", batch.verb) : L("撤销%@", batch.verb)
+                    return true
+                }
+            case #selector(openItem):
+                return viewMode != .single && (session.current?.isDirectory == true || session.selectedItems.contains(where: canPreview))
+            default: break
+            }
+        }
         switch menuItem.action {
         case #selector(undoFileOperation), #selector(redoFileOperation):
             let redo = menuItem.action == #selector(redoFileOperation)

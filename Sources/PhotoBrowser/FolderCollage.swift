@@ -423,7 +423,10 @@ final class FolderPreviewProvider {
         }
     }
 
-    private static func quickCover(_ item: MediaItem, edge: Int, needed: () -> Bool) throws -> ThumbnailResult? {
+    private static func quickCover(_ item: MediaItem, edge: Int, needed: @escaping () -> Bool) throws -> ThumbnailResult? {
+        if item.url.isSSHLibrary {
+            return try SSHLibraryStore.shared.thumbnail(item, edge: edge, preferEmbedded: true, needed: needed)
+        }
         guard let quick = try ThumbnailDecoder.decodeQuickly(url: item.url, maxPixelSize: edge,
             readBudget: ThumbnailDecoder.networkReadBudget, minimumEdge: 96,
             knownFileSize: item.size, network: true, maximumRawBytes: coverBytes, shouldContinue: needed),
@@ -549,7 +552,10 @@ final class FolderPreviewProvider {
                 if self.requests[key]?.id == request.id,
                    let current = self.requests.removeValue(forKey: key), current.generation == self.generation {
                     let cacheKey = "\(current.path)|\(current.size)"
-                    self.storeEntry(preview, isQuick: producedIsQuick, forKey: cacheKey, generation: self.generation)
+                    // A transient failure is not proof that this folder is empty.
+                    if readError == nil {
+                        self.storeEntry(preview, isQuick: producedIsQuick, forKey: cacheKey, generation: self.generation)
+                    }
                     if preview == nil, current.isNetwork, let readError, !(readError is CancellationError) {
                         self.onNetworkReadFailure?(current.folder, readError)
                     }
@@ -590,15 +596,19 @@ final class FolderPreviewProvider {
                                                           url: item.url, version: stamp, edge: edge)
                         continue
                     }
-                    guard let res = try? ThumbnailDecoder.decode(
-                        url: item.url, maxPixelSize: edge,
-                        readBudget: ThumbnailDecoder.networkReadBudget,
-                        satisfies: task.size, knownFileSize: item.size, network: true,
-                        shouldContinue: { [weak self] in
-                            self?.backgroundNeeded(key, expectedGen: task.generation) == true
-                        }
-                    ), self.backgroundNeeded(key, expectedGen: task.generation),
-                       stamp.matches(ThumbnailCache.stamp(of: item.url)) else { return nil }
+                    let needed = { [weak self] in self?.backgroundNeeded(key, expectedGen: task.generation) == true }
+                    let res: ThumbnailResult
+                    if item.url.isSSHLibrary {
+                        guard let full = try? SSHLibraryStore.shared.thumbnail(item, edge: edge, needed: needed),
+                              needed() else { return nil }
+                        res = full
+                    } else {
+                        guard let full = try? ThumbnailDecoder.decode(
+                            url: item.url, maxPixelSize: edge, readBudget: ThumbnailDecoder.networkReadBudget,
+                            satisfies: task.size, knownFileSize: item.size, network: true, shouldContinue: needed
+                        ), needed(), stamp.matches(ThumbnailCache.stamp(of: item.url)) else { return nil }
+                        res = full
+                    }
                     if let metadata = res.metadata { self.disk.storePhotoMetadata(metadata, for: item) }
                     let sharp = DecodedPreview(image: res.image)
                     images.append(res.image)
@@ -681,8 +691,8 @@ final class FolderPreviewProvider {
                         continue
                     }
                     if self.usesDefaultDecoder, isNetwork {
-                        guard let quick = try? Self.quickCover(item, edge: edge, needed: shouldContinue),
-                              shouldContinue() else { return nil }
+                        guard let quick = try? Self.quickCover(item, edge: edge, needed: shouldContinue) else { continue }
+                        guard shouldContinue() else { return nil }
                         self.rememberCover(quick, item: item, edge: edge)
                         images.append(quick.image)
                         if quick.source == .embedded { producedIsQuick = true }
@@ -704,10 +714,10 @@ final class FolderPreviewProvider {
                     }
                 }
                 guard shouldContinue() else { return nil }
-                completed = true
                 guard !images.isEmpty, let composed = Self.compose(images: images, pixelSize: size) else {
                     return nil
                 }
+                completed = true
                 return Preview(image: composed, imageCount: images.count)
             }
 

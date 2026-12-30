@@ -91,7 +91,7 @@ final class CacheSettingsModel: ObservableObject {
     private(set) var pendingWrite: Task<Void, Never>?
 
     init(cache: ThumbnailCache = .shared, index: DirectoryIndexCache = .shared,
-         defaults: UserDefaults = .standard, memory: ThumbnailMemoryStore = .shared) {
+         defaults: UserDefaults = BrowserStorage.defaults, memory: ThumbnailMemoryStore = .shared) {
         self.cache = cache
         self.index = index
         self.defaults = defaults
@@ -169,7 +169,7 @@ final class CacheSettingsModel: ObservableObject {
 
     func requestClearSubtree(_ path: String) {
         ask(Confirmation(operation: .clearSubtree(path), title: L("清除此文件夹及子文件夹的缓存？"),
-                         detail: path + "\n\n" + L("将清除此范围内的缩略图、拍摄信息缓存和目录清单。原图不受影响。"),
+                         detail: URL.directoryForCacheKey(path).libraryPath + "\n\n" + L("将清除此范围内的缩略图、拍摄信息缓存和目录清单。原图不受影响。"),
                          action: L("清除缓存")))
     }
 
@@ -195,15 +195,25 @@ final class CacheSettingsModel: ObservableObject {
         readTask?.cancel()
         dismissTask?.cancel()
         // 先停止可能回填磁盘的视图预热，再让后台写队列清空已提交的内容。
-        if case .clearSubtree(let path) = operation, let current = browser?.session.directory?.browsingPath,
-           path == "/" || current == path || current.hasPrefix(path + "/") {
-            browser?.session.photoCatalog.cancelInspection()
+        let affected: BrowserController?
+        switch operation {
+        case .clearAll:
+            affected = browser
+            if affected == nil { memory.removeAll() }
+        case .clearSubtree(let path):
+            if let current = browser?.session.directory?.browsingPath,
+               current == path || current.hasPrefix(path == "/" ? "/" : path + "/") {
+                affected = browser
+            } else { affected = nil }
+        case .apply:
+            affected = nil
         }
-        if operation == .clearAll {
-            if let browser { browser.clearCachedPreviews() } else { memory.removeAll() }
-        }
-        pendingWrite = Task { [cache, index, applied] in
-            defer { pendingWrite = nil }
+        affected?.beginPreviewPurge()
+        pendingWrite = Task { [cache, index, applied, weak affected] in
+            defer {
+                pendingWrite = nil
+                affected?.endPreviewPurge()
+            }
             let (thumbnails, indexes, snapshot) = await Task.detached(priority: .userInitiated) {
                 var thumbnails = CacheMutationResult()
                 var indexes = CacheMutationResult()
@@ -228,7 +238,7 @@ final class CacheSettingsModel: ObservableObject {
                     thumbnails = cache.purgeAll()
                     indexes = index.removeAll()
                 case .clearSubtree(let path):
-                    let url = URL(fileURLWithPath: path, isDirectory: true)
+                    let url = URL.directoryForCacheKey(path)
                     thumbnails = cache.purgeSubtree(of: url)
                     indexes = index.purgeSubtree(of: url)
                 }
@@ -283,7 +293,7 @@ final class CacheSettingsModel: ObservableObject {
                 defaults.removeObject(forKey: ThumbnailMemoryStore.memoryBudgetKey)
             }
             if let browser {
-                browser.applyMemoryBudget()
+                browser.applyMemoryBudget(defaults: defaults)
             } else {
                 let budget = ThumbnailMemoryStore.memoryBudget(defaults: defaults, pressure: memoryPressureLevel)
                 memory.setBudget(budget.sharedBytes)
@@ -366,10 +376,11 @@ private struct PreferencePicker<Value: Equatable>: NSViewRepresentable {
 
 struct SettingsView: View {
     @ObservedObject var model: CacheSettingsModel
+    let sshLibraries: SSHLibrarySettingsModel
     let section: SettingsWindowController.Section
     @State private var managing = false
 
-    // 让两页共用按译文测得的宽度，长标签与等宽分段都能完整显示。
+    // 各页共用按译文测得的宽度，长标签与等宽分段都能完整显示。
     static let contentWidth: CGFloat = {
         let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
         func widest(_ titles: [String]) -> CGFloat {
@@ -387,6 +398,7 @@ struct SettingsView: View {
             switch section {
             case .general: general
             case .cache: cache
+            case .experiments: SSHLibrarySettings(model: sshLibraries)
             }
         }
         .padding(.horizontal, 26)
@@ -570,10 +582,11 @@ private struct CacheManagerView: View {
                 }
                 List(usage.directories, id: \.path) { entry in
                     HStack(spacing: 12) {
-                        Text(entry.path)
+                        let path = URL.directoryForCacheKey(entry.path).libraryPath
+                        Text(path)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
-                            .help(entry.path)
+                            .help(path)
                         Spacer(minLength: 0)
                         Text(CacheSettingsModel.bytes(entry.bytes))
                             .monospacedDigit()

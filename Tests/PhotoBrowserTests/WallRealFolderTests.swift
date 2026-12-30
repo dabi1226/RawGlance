@@ -13,13 +13,11 @@ import AppKit
 /// 2. 升级解出来还是同一张内嵌预览时（单反 RAW 就是这样），它被当成"还没升级"的占位符，
 ///    于是每个文件都白读一次源文件。
 ///
-/// 挂载点不在时跳过，所以它不会拖累别的机器。
+/// 未指定真实素材时跳过，所以它不会拖累别的机器。
 final class WallRealFolderTests: XCTestCase {
 
     func testGridFillsItsViewportWithoutDecodingInALoop() throws {
-        let folder = URL(fileURLWithPath: "/Volumes/RAW/2026/2026-08-15", isDirectory: true)
-        try XCTSkipUnless(FileManager.default.fileExists(atPath: folder.path),
-                          "测试用的挂载点不在，跳过")
+        let folder = try cameraFixtureFolder()
 
         let browser = BrowserController()
         browser.showWindow(nil)
@@ -74,8 +72,7 @@ final class WallRealFolderTests: XCTestCase {
 
 extension WallRealFolderTests {
     func testRealJPEGColdDiskAndMemoryReopenTimings() throws {
-        let folder = URL(fileURLWithPath: "/Volumes/RAW/2026/2026-08-15", isDirectory: true)
-        try XCTSkipUnless(FileManager.default.fileExists(atPath: folder.path), "真实照片挂载点不在")
+        let folder = try cameraFixtureFolder()
         let scanStart = CACurrentMediaTime()
         let sample = Array(try MediaEnumerator.scan(folder).filter {
             !$0.isDirectory && ["jpg", "jpeg"].contains($0.url.pathExtension.lowercased())

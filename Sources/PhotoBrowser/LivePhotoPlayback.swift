@@ -14,7 +14,7 @@ struct LivePhotoCatalog {
     private let byName: [String: [MediaItem]]
 
     init(_ items: [MediaItem]) {
-        movies = items.filter { !$0.isDirectory && $0.kind == .video && $0.url.pathExtension.lowercased() == "mov" }
+        movies = items.filter { !$0.isDirectory && $0.kind == .video && $0.url.isFileURL && $0.url.pathExtension.lowercased() == "mov" }
         byName = Dictionary(grouping: movies, by: Self.stem)
     }
 
@@ -23,7 +23,7 @@ struct LivePhotoCatalog {
     }
 
     static func supports(_ item: MediaItem) -> Bool {
-        !item.isDirectory && item.kind == .image &&
+        item.url.isFileURL && !item.isDirectory && item.kind == .image &&
             ["heic", "heif", "jpg", "jpeg"].contains(item.url.pathExtension.lowercased())
     }
 
@@ -141,22 +141,23 @@ struct LivePhotoPair {
     }
 
     @concurrent static func inspectStill(_ still: MediaItem) async throws -> PhotoMetadata {
-        try Task.checkCancellation()
-        guard unchanged(still) else { throw VerificationError.changedFile }
-        let readings = try PhotoMetadataInspector.read(items: [still], cancelled: { Task.isCancelled })
-        guard let info = readings.first(where: { $0.0 == still })?.1 else { throw VerificationError.missingPhoto }
-        return info
+        try await MediaFileWork.read(metadataRead: true) { cancelled in
+            guard unchanged(still) else { throw VerificationError.changedFile }
+            let readings = try PhotoMetadataInspector.read(items: [still], cancelled: cancelled)
+            guard let info = readings.first(where: { $0.0 == still })?.1 else { throw VerificationError.missingPhoto }
+            return info
+        }
     }
 
     @concurrent static func inspectMovie(_ item: MediaItem) async throws -> PhotoMetadata {
         try Task.checkCancellation()
-        guard unchanged(item) else { throw VerificationError.changedFile }
+        guard try await MediaFileWork.read({ _ in unchanged(item) }) else { throw VerificationError.changedFile }
         let asset = AVURLAsset(url: item.url)
         let id = try await withTaskCancellationHandler {
             try await movieIdentifier(asset)
         } onCancel: { asset.cancelLoading() }
         try Task.checkCancellation()
-        guard unchanged(item) else { throw VerificationError.changedFile }
+        guard try await MediaFileWork.read({ _ in unchanged(item) }) else { throw VerificationError.changedFile }
         return PhotoMetadata(liveID: id, inspected: true)
     }
 
@@ -164,10 +165,12 @@ struct LivePhotoPair {
     @concurrent static func verify(still: MediaItem, movie: MediaItem, known: PhotoMetadata?) async throws -> LivePhotoPair {
         guard LivePhotoCatalog.supports(still), !movie.isDirectory, movie.kind == .video,
               movie.url.pathExtension.lowercased() == "mov", still.url.isFileURL, movie.url.isFileURL,
-              still.url.deletingLastPathComponent().standardizedFileURL == movie.url.deletingLastPathComponent().standardizedFileURL
+              still.url.deletingLastPathComponent().browsingPath == movie.url.deletingLastPathComponent().browsingPath
         else { throw VerificationError.invalidSource }
         try Task.checkCancellation()
-        guard unchanged(still), unchanged(movie) else { throw VerificationError.changedFile }
+        guard try await MediaFileWork.read({ _ in unchanged(still) && unchanged(movie) }) else {
+            throw VerificationError.changedFile
+        }
         let info: PhotoMetadata
         if let known, LivePhotoCatalog.identifier(known.liveID) != nil {
             info = known
@@ -188,7 +191,9 @@ struct LivePhotoPair {
             return candidate
         } onCancel: { asset.cancelLoading() }
         try Task.checkCancellation()
-        guard unchanged(still), unchanged(movie) else { throw VerificationError.changedFile }
+        guard try await MediaFileWork.read({ _ in unchanged(still) && unchanged(movie) }) else {
+            throw VerificationError.changedFile
+        }
         return LivePhotoPair(still: still, movie: movie, stillInfo: info, movieID: identifier, asset: asset)
     }
 
@@ -196,7 +201,7 @@ struct LivePhotoPair {
         guard matches, try await asset.load(.isPlayable),
               try await !asset.loadTracks(withMediaType: .video).isEmpty else { return false }
         try Task.checkCancellation()
-        return Self.unchanged(still) && Self.unchanged(movie)
+        return try await MediaFileWork.read { _ in Self.unchanged(still) && Self.unchanged(movie) }
     }
 }
 
@@ -231,6 +236,12 @@ final class LivePhotoPlayback: NSObject, PHLivePhotoViewDelegate {
     private var messageReset: DispatchWorkItem?
     private var deadline: DispatchWorkItem?
     var isBusy: Bool { activity != nil }
+    var hasPlaybackSurface: Bool { native != nil || player != nil }
+
+    deinit {
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        if let failureObserver { NotificationCenter.default.removeObserver(failureObserver) }
+    }
 
     init(session: BrowserSession) {
         self.session = session

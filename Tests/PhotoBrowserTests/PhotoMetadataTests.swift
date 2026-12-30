@@ -24,6 +24,28 @@ final class PhotoMetadataTests: XCTestCase {
                          size: size, modified: time, created: time, fileID: 1)
     }
 
+    func testFileSpecsFormatMachineValuesAndBatchUsesTheSameLens() throws {
+        let tags = [("Make", "Canon"), ("Model", "Canon EOS R5"), ("FocalLength", "50"),
+                    ("FNumber", "2.8"), ("ExposureTime", "0.00206611570247934"), ("ISO", "640"),
+                    ("ColorSpace", "1"), ("ImageSize", "4032 3024")].map {
+            ExifTag(group: "EXIF", name: $0.0, raw: $0.1)
+        } + [ExifTag(group: "Composite", name: "LensID", raw: "125")]
+        let meta = ExifMetadata(executable: "exiftool", version: nil, tags: tags, invocation: "")
+        let fields = MetadataPresenter.fileSpecifications(for: meta).map(\.value)
+        XCTAssertTrue(fields.contains("Canon EOS R5"))
+        XCTAssertTrue(fields.contains("4032×3024"))
+        XCTAssertTrue(fields.contains("sRGB"))
+        let exposure = try XCTUnwrap(fields.first(where: { $0.contains("ISO 640") }))
+        for v in ["50 mm", "f/2.8", "1/484 s"] { XCTAssertTrue(exposure.contains(v), exposure) }
+        let batch = try JSONSerialization.data(withJSONObject: [
+            ["SourceFile": "/tmp/camera", "Composite:LensID": 125, "XMP:ContentIdentifier": "wrong"],
+            ["SourceFile": "/tmp/ignored", "ExifTool:Error": "bad file"]])
+        let rows = try ExifTool.inspectionMetadata(from: batch, cancelled: { false })
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(rows["/tmp/camera"]?.lens, PhotoMetadata(exif: meta).lens)
+        XCTAssertNil(rows["/tmp/camera"]?.liveID)
+    }
+
     func testOnlyMakerNoteCanSupplyStillContentIdentifier() {
         let xmp = ExifTag(group: "XMP", name: "ContentIdentifier", raw: "unrelated")
         let apple = ExifTag(group: "MakerNotes", name: "ContentIdentifier", raw: "paired")

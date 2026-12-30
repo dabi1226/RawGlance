@@ -216,10 +216,10 @@ final class AddressBarTests: WallTestCase {
     func testCachedDirectoryHasNoProxyIconOnAnyVolume() throws {
         let cache = DirectoryIndexCache.shared
         let key = DirectoryIndexCache.freshnessKey
-        let saved = UserDefaults.standard.object(forKey: key)
-        UserDefaults.standard.set(60, forKey: key)
+        let saved = BrowserStorage.defaults.object(forKey: key)
+        BrowserStorage.defaults.set(60, forKey: key)
         defer {
-            UserDefaults.standard.set(saved, forKey: key)
+            BrowserStorage.defaults.set(saved, forKey: key)
             cache.invalidateDirectory(library)
         }
         let browser = BrowserController()

@@ -99,6 +99,25 @@ final class FinderListTableView: NSTableView, MediaDragOrigin {
     private var blankDrag: BlankDrag?
     private var trackingRow = false
     private var forceClickGroup: IndexSet?
+    private var firstClick: (row: Int, group: IndexSet)?
+    private var doubleClickGroup: (row: Int, group: IndexSet)?
+
+    func trackClick(row: Int, count: Int, modifiers: NSEvent.ModifierFlags) {
+        defer {
+            firstClick = nil
+            if count == 1, row >= 0, modifiers.intersection([.command, .shift]).isEmpty,
+               selectedRowIndexes.count > 1, selectedRowIndexes.contains(row) {
+                firstClick = (row, selectedRowIndexes)
+            }
+        }
+        doubleClickGroup = count == 2 && firstClick?.row == row &&
+            modifiers.intersection([.command, .shift]).isEmpty ? firstClick : nil
+    }
+
+    func groupForDoubleClick(at row: Int) -> IndexSet? {
+        defer { doubleClickGroup = nil }
+        return doubleClickGroup?.row == row ? doubleClickGroup?.group : nil
+    }
     private let edgeScroll = SelectionAutoscroll()
     private var cancelled = false
     var isSelectingFromBlank: Bool { blankDrag != nil }
@@ -116,6 +135,7 @@ final class FinderListTableView: NSTableView, MediaDragOrigin {
         cancelBlankSelection()
         cancelled = false
         let local = convert(event.locationInWindow, from: nil)
+        trackClick(row: row(at: local), count: event.clickCount, modifiers: event.modifierFlags)
         if !isBelowLastRow(local) {
             trackingRow = true
             super.mouseDown(with: event)
@@ -190,7 +210,11 @@ final class FinderListTableView: NSTableView, MediaDragOrigin {
         return true
     }
 
-    func cancelRowPress() { forceClickGroup = nil }
+    func cancelRowPress() {
+        forceClickGroup = nil
+        firstClick = nil
+        doubleClickGroup = nil
+    }
 
     override func cancelOperation(_ sender: Any?) {
         if !cancelBlankSelection() { super.cancelOperation(sender) }
@@ -228,7 +252,7 @@ final class MediaListViewController: NSViewController {
     private var renderedRevision = -1
     private var pendingFileChange: BrowserSession.FileChange?
     private var filterAnchor: BrowserSession.FilterAnchor?
-    private var scrollOffsets: [String: CGFloat] = [:]
+    private var scrollOffsets = ScrollHistory()
     private var scrollOffsetKey: String?
     /// 只在真正进入某目录时恢复一次历史偏移；同一目录内排序或筛选绝不乱跳视口。
     private var restoredDirectoryKey: String?
@@ -295,7 +319,7 @@ final class MediaListViewController: NSViewController {
         table.onCommitSelection = { [weak self] in self?.session.setSelection($0) }
         table.setDraggingSourceOperationMask([.copy, .move], forLocal: true)
         table.setDraggingSourceOperationMask([.copy], forLocal: false)
-        table.registerForDraggedTypes(MediaDrag.pasteboardTypes)
+        table.registerForDraggedTypes(MediaDrag.dropTypes)
         menuProvider = { [weak self] item in
             guard let self, let browser = self.browser else { return nil }
             return MediaContextMenu.make(browser: browser, clickedItem: item)
@@ -392,7 +416,7 @@ final class MediaListViewController: NSViewController {
             if currentOffset > minimumOffset + 1 {
                 scrollOffsets[key] = currentOffset
             } else {
-                scrollOffsets.removeValue(forKey: key)
+                scrollOffsets[key] = nil
             }
         }
         thumbnails.notifyUserInteraction()
@@ -408,12 +432,12 @@ final class MediaListViewController: NSViewController {
     @objc private func doubleClicked() {
         let row = table.clickedRow
         guard row >= 0 else { return }
-        openItem(at: row)
+        openItem(at: row, restoring: table.groupForDoubleClick(at: row))
     }
 
-    func openItem(at row: Int) {
+    func openItem(at row: Int, restoring group: IndexSet? = nil) {
         guard let item = session.item(at: row) else { return }
-        browser?.activateItem(item)
+        browser?.activateItem(item, restoring: group)
     }
 
     // MARK: - Thumbnail scheduling
@@ -426,7 +450,15 @@ final class MediaListViewController: NSViewController {
         }
         let becameVisible = allowed && !isActive
         isActive = allowed
-        if becameVisible { refreshLiveBadges() }
+        if becameVisible {
+            refreshLiveBadges()
+            let rows = thumbnailRows
+            if rows.location != NSNotFound {
+                for index in rows.location..<NSMaxRange(rows) where session.item(at: index)?.kind == .video {
+                    refreshVisibleRow(index)
+                }
+            }
+        }
         // Install the current viewport before waking reads left over from a
         // previous visit to the list.
         if allowed { requestVisibleThumbnails() }
@@ -480,11 +512,8 @@ final class MediaListViewController: NSViewController {
         guard let key = scrollOffsetKey, !key.isEmpty else { return }
         if currentOffset > minimumOffset + 1 {
             scrollOffsets[key] = currentOffset
-            if scrollOffsets.count > 64, let oldest = scrollOffsets.keys.first {
-                scrollOffsets.removeValue(forKey: oldest)
-            }
         } else {
-            scrollOffsets.removeValue(forKey: key)
+            scrollOffsets[key] = nil
         }
     }
 
@@ -532,6 +561,20 @@ final class MediaListViewController: NSViewController {
             : (range.first(where: session.selection.contains) ?? rows.location)
         guard session.items.indices.contains(index) else { return }
         filterAnchor = .init(items: session.items, index: index, top: table.rect(ofRow: index).minY - viewport.minY)
+    }
+
+    var browsingAnchor: Int? {
+        guard isViewLoaded, renderedRevision == session.listingRevision else { return nil }
+        let rows = thumbnailRows
+        guard rows.location != NSNotFound, rows.length > 0 else { return nil }
+        let visible = rows.location..<NSMaxRange(rows)
+        return visible.first(where: session.selection.contains) ?? visible.first
+    }
+
+    func synchronizeBackgroundListing() {
+        guard isViewLoaded, view.superview != nil, !isActive,
+              renderedRevision != session.listingRevision || loadedVolume != session.volume else { return }
+        reload()
     }
 
     func updateFiles() {
@@ -746,17 +789,17 @@ final class MediaListViewController: NSViewController {
         guard column >= 0,
               let cell = table.view(atColumn: column, row: index, makeIfNecessary: false) as? MediaNameCell else { return }
         cell.configure(item: item, thumbnail: cachedRowThumbnail(for: item, index: index),
-                       isLive: session.photoCatalog.isLiveComponent(item))
+                       isLive: session.photoCatalog.isLiveComponent(item), loadDuration: isActive)
         cell.updateTransitionVisibility(detailTransitionURL)
     }
 
     // MARK: - Data source
 
-    private static func formatSize(_ bytes: Int64) -> String {
+    private static let sizeFormatter: ByteCountFormatter = {
         let formatter = ByteCountFormatter()
         formatter.countStyle = .file
-        return formatter.string(fromByteCount: bytes)
-    }
+        return formatter
+    }()
 
     private static let dateFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -791,7 +834,7 @@ extension MediaListViewController: NSTableViewDataSource, NSTableViewDelegate {
                 cell.textField?.stringValue = "\(ext) \(item.kind.localizedName)"
             }
         case .size:
-            cell.textField?.stringValue = item.isDirectory ? "--" : Self.formatSize(item.size)
+            cell.textField?.stringValue = item.isDirectory ? "--" : Self.sizeFormatter.string(fromByteCount: item.size)
         case .dateModified:
             cell.textField?.stringValue = Self.dateFormatter.string(from: item.modified)
         case .dateCreated:
@@ -807,7 +850,7 @@ extension MediaListViewController: NSTableViewDataSource, NSTableViewDelegate {
         let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? MediaNameCell
             ?? MediaNameCell(identifier: identifier)
         cell.configure(item: item, thumbnail: cachedRowThumbnail(for: item, index: row),
-                       isLive: session.photoCatalog.isLiveComponent(item))
+                       isLive: session.photoCatalog.isLiveComponent(item), loadDuration: isActive)
         cell.updateTransitionVisibility(detailTransitionURL)
         return cell
     }
@@ -837,7 +880,7 @@ extension MediaListViewController: NSTableViewDataSource, NSTableViewDelegate {
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
-        guard !suppressSelectionCallback, !table.isSelectingFromBlank else { return }
+        guard isActive, !suppressSelectionCallback, !table.isSelectingFromBlank else { return }
         session.setSelection(table.selectedRowIndexes)
     }
 
@@ -846,12 +889,17 @@ extension MediaListViewController: NSTableViewDataSource, NSTableViewDelegate {
     }
 
     func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
-        session.item(at: row).map { MediaDrag.pasteboardItem(for: $0.url) }
+        guard let item = session.item(at: row) else { return nil }
+        let folderSelected = item.url.isSSHLibrary &&
+            tableView.selectedRowIndexes.first.flatMap(session.item(at:))?.isDirectory == true
+        return MediaDrag.writer(item, internalOnly: folderSelected, browser: browser)
     }
 
     func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession,
                    willBeginAt screenPoint: NSPoint, forRowIndexes rowIndexes: IndexSet) {
         table.draggedMedia = rowIndexes.compactMap { self.session.item(at: $0) }
+        let containsRemoteFolder = table.draggedMedia.contains { $0.url.isSSHLibrary && $0.isDirectory }
+        table.setDraggingSourceOperationMask(containsRemoteFolder ? [] : .copy, forLocal: false)
     }
 
     func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession,
@@ -1056,7 +1104,7 @@ private final class MediaNameCell: NSTableCellView {
         symbolTint = nil
     }
 
-    func configure(item: MediaItem, thumbnail: CGImage?, isLive: Bool) {
+    func configure(item: MediaItem, thumbnail: CGImage?, isLive: Bool, loadDuration: Bool = true) {
         cancelDurationRequest()
         representedURL = item.url
         representedVersion = item.version
@@ -1085,6 +1133,7 @@ private final class MediaNameCell: NSTableCellView {
             return
         }
         durationLabel.stringValue = ""
+        guard loadDuration else { return }
         let token = VideoPosterStore.InfoToken()
         durationToken = token
         VideoPosterStore.shared.info(for: item.url, stamp: stamp, token: token) { [weak self] info in

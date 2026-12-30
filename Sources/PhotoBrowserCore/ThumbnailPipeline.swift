@@ -74,7 +74,7 @@ public final class ThumbnailMemoryStore {
         if let manual = manualMemoryGiB(defaults: defaults) { return ThumbnailMemoryBudget(totalGiB: manual) }
         return .dynamic(physicalMemory: physicalMemory, pressure: pressure)
     }
-    public static var preferredMemoryBudget: ThumbnailMemoryBudget { memoryBudget(defaults: .standard) }
+    public static var preferredMemoryBudget: ThumbnailMemoryBudget { memoryBudget(defaults: BrowserStorage.defaults) }
     public static var preferredTotalGiB: Double { preferredMemoryBudget.totalGiB }
     public static var preferredBudget: Int { preferredMemoryBudget.sharedBytes }
 
@@ -175,7 +175,7 @@ public final class ThumbnailPipeline {
     private var delivered = Set<Job>()
     private var isNetworkList: Bool { network && mediaTier == .small }
     private var activeRequests: ArraySlice<Int> {
-        let includeMargin = pressure.allowsPrefetch && !(isNetworkList && isUserInteracting)
+        let includeMargin = pressure.allowsPrefetch && !(network && isUserInteracting)
         return wanted.prefix(includeMargin ? wanted.count : visibleCount)
     }
     public var memoryBudget: Int { cache.totalCostLimit }
@@ -195,8 +195,8 @@ public final class ThumbnailPipeline {
     private var inFlight = Set<Job>()
     // Disk hits must be able to reach the screen even when every source read
     // is waiting for SMB. Misses live only as long as their viewport demand.
-    private var rowLookups = Set<Job>()
-    private var rowMisses = Set<Job>()
+    private var diskLookups = Set<Job>()
+    private var diskMisses = Set<Job>()
     private var networkJobs = [Job: TimeInterval]()
     private var waitForLanding: DispatchWorkItem?
     private var slowRowCheck: DispatchWorkItem?
@@ -289,7 +289,7 @@ public final class ThumbnailPipeline {
 
     public func notifyUserInteraction() {
         precondition(Thread.isMainThread)
-        let dropMargin = isNetworkList && !isUserInteracting
+        let dropMargin = network && !isUserInteracting
         isUserInteracting = true
         if prefetchJob != nil || dropMargin {
             prefetchJob = nil
@@ -299,7 +299,7 @@ public final class ThumbnailPipeline {
         let resume = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.isUserInteracting = false
-            if self.isNetworkList { self.synchronizeDemand() }
+            if self.network { self.synchronizeDemand() }
             self.pump()
         }
         interactionResumeWork = resume
@@ -388,7 +388,7 @@ public final class ThumbnailPipeline {
         }
         if !paused, requested == wanted, visible == self.visibleCount,
            prefetchFrom == prefetchStart, requestedPixelSize == nil {
-            if inFlight.isEmpty && rowLookups.isEmpty {
+            if inFlight.isEmpty && diskLookups.isEmpty {
                 delivered.removeAll(keepingCapacity: true)
                 pump()
             }
@@ -397,7 +397,7 @@ public final class ThumbnailPipeline {
         // Never wait for scrolling to finish to show cached rows. Only defer
         // *new source opens* when dragging across disjoint viewports. Ordinary
         // line-by-line scrolling can keep filling the overlapping rows.
-        if isNetworkList && isUserInteracting && visible > 0 &&
+        if network && isUserInteracting && visible > 0 &&
             (waitForLanding != nil || seen.isDisjoint(with: wanted.prefix(self.visibleCount))) {
             waitForLanding?.cancel()
             let work = DispatchWorkItem { [weak self] in
@@ -424,7 +424,7 @@ public final class ThumbnailPipeline {
             }
             if let prefetchJob { demand.insert(prefetchJob) }
         }
-        if !rowMisses.isEmpty { rowMisses.formIntersection(demand) }
+        if !diskMisses.isEmpty { diskMisses.formIntersection(demand) }
         demandLock.lock()
         liveDemand = demand
         demandLock.unlock()
@@ -488,19 +488,19 @@ public final class ThumbnailPipeline {
         let limit = base + (stale && pressure.allowsPrefetch ? 1 : 0) + slow
         // Stale SMB calls can remain in the kernel for minutes. Keep local slots usable.
         let remote = network ? 0 : networkJobs.count
-        let rowCache = mediaTier == .small && !listedItems.isEmpty && (diskCache?.currentByteLimit ?? 0) > 0
+        let lookupCache = (mediaTier == .small || network) && !listedItems.isEmpty && (diskCache?.currentByteLimit ?? 0) > 0
             ? diskCache : nil
         let lookupLimit = pressure.concurrentJobs(2)
         func canReadSource() -> Bool { inFlight.count - remote < limit }
-        guard canReadSource() || (rowCache != nil && rowLookups.count < lookupLimit) else { return }
+        guard canReadSource() || (lookupCache != nil && diskLookups.count < lookupLimit) else { return }
         var foregroundPending = false
         var deferredRow: Job?
         for (position, index) in activeRequests.enumerated() {
             // A margin JPEG must not take the last slot from a visible RAW.
-            if isNetworkList && position == visibleCount && foregroundPending { break }
+            if network && position == visibleCount && foregroundPending { break }
             let fgJob = job(for: index, quickOnly: false)
             if delivered.contains(fgJob) { continue }
-            if inFlight.contains(fgJob) || rowLookups.contains(fgJob) {
+            if inFlight.contains(fgJob) || diskLookups.contains(fgJob) {
                 foregroundPending = true
                 continue
             }
@@ -508,9 +508,9 @@ public final class ThumbnailPipeline {
             // The list already filled visible memory hits when it submitted
             // this range. Recheck a row just before dispatch, not every time
             // an unrelated disk lookup finishes while its lane is occupied.
-            let lookup = rowCache != nil && !rowMisses.contains(fgJob) ? rowCache : nil
-            if rowCache != nil {
-                let available = lookup != nil ? rowLookups.count < lookupLimit
+            let lookup = !diskMisses.contains(fgJob) && !pendingUpgrade.contains(index) ? lookupCache : nil
+            if lookupCache != nil {
+                let available = lookup != nil ? diskLookups.count < lookupLimit
                                               : waitForLanding == nil && canReadSource()
                 if !available {
                     foregroundPending = true
@@ -539,8 +539,8 @@ public final class ThumbnailPipeline {
                 continue
             }
             guard canReadSource() else { continue }
+            if network && waitForLanding != nil { continue }
             if isNetworkList {
-                if waitForLanding != nil { continue }
                 // The two reserves are for visible work only.
                 if position >= visibleCount && inFlight.count >= base { continue }
             }
@@ -551,10 +551,10 @@ public final class ThumbnailPipeline {
                 continue
             }
             start(fgJob)
-            if !canReadSource(), rowCache == nil || rowLookups.count >= lookupLimit { return }
+            if !canReadSource(), lookupCache == nil || diskLookups.count >= lookupLimit { return }
         }
         // No ordinary visible rows left, including pending disk misses.
-        if let deferredRow, rowLookups.isEmpty, canReadSource() { start(deferredRow) }
+        if let deferredRow, diskLookups.isEmpty, canReadSource() { start(deferredRow) }
         // Only warm the background when the user is idle and the current screen has no pending work.
         guard pressure.allowsPrefetch, !foregroundPending, !isUserInteracting, prefetchJob == nil,
               inFlight.count < 2, let prefetchStart else { return }
@@ -590,7 +590,7 @@ public final class ThumbnailPipeline {
 
     private func start(_ job: Job, lookup: ThumbnailCache? = nil) {
         if lookup != nil {
-            rowLookups.insert(job)
+            diskLookups.insert(job)
         } else {
             inFlight.insert(job)
             if network { networkJobs[job] = ProcessInfo.processInfo.systemUptime + 0.25 }
@@ -603,9 +603,11 @@ public final class ThumbnailPipeline {
         let liveVersion = listed?.version
         let upgrading = !job.quickOnly && pendingUpgrade.contains(job.index)
         let visible = !job.quickOnly && wanted.prefix(visibleCount).contains(job.index)
-        let disk = mediaTier == .small ? nil : diskCache
+        let small = mediaTier == .small
+        let disk = small ? nil : diskCache
+        let alreadyLookedUp = diskMisses.contains(job)
         let summaries = metadataCache ?? diskCache
-        let needsGeometry = mediaTier != .small
+        let needsGeometry = !small
         let drawn = targetPixelSize > 0 ? targetPixelSize : job.edge
         let cancellableBounded = cancellableBoundedDecode
         let cancellableQuick = cancellableQuickDecode
@@ -624,8 +626,9 @@ public final class ThumbnailPipeline {
                     decodedVersion = before
                     let hit: ThumbnailCache.Hit?
                     if let lookup, let listed {
-                        hit = lookup.rowImage(for: listed, edge: job.edge)
-                    } else if let disk, !upgrading {
+                        hit = small ? lookup.rowImage(for: listed, edge: job.edge)
+                                    : lookup.localWallImage(for: listed, edge: job.edge)
+                    } else if let disk, !upgrading, !alreadyLookedUp {
                         hit = disk.image(for: .init(url: url, pixelSize: job.edge, stamp: before))
                     } else {
                         hit = nil
@@ -646,6 +649,7 @@ public final class ThumbnailPipeline {
                     decodedSource = true
 
                     if job.quickOnly {
+                        guard !url.isSSHLibrary else { return nil }
                         let fast: ThumbnailResult?
                         if let cancellableQuick {
                             fast = try cancellableQuick(url, job.edge, liveVersion, keepGoing)
@@ -666,7 +670,13 @@ public final class ThumbnailPipeline {
                     }
 
                     let preview: DecodedPreview
-                    if !upgrading && !combined {
+                    // Movies share the versioned poster store for both file and SSH URLs.
+                    if url.isSSHLibrary, listed?.kind != .video {
+                        guard let listed else { throw SSHLibraryError.removed }
+                        let remote = try SSHLibraryStore.shared.thumbnail(listed, edge: job.edge, preferEmbedded: small, needed: keepGoing)
+                        thumbnail = remote
+                        preview = DecodedPreview(image: remote.image)
+                    } else if !upgrading && !combined {
                         let fast: ThumbnailResult?
                         if let cancellableQuick {
                             fast = try cancellableQuick(url, job.edge, liveVersion, keepGoing)
@@ -705,7 +715,7 @@ public final class ThumbnailPipeline {
                     // A list row has a fixed icon box. If the JPEG's SOF is beyond
                     // its EXIF preview, reopening the original for dimensions
                     // needlessly delays the row. Keep metadata from the first read.
-                    if needsGeometry && geometry == nil {
+                    if needsGeometry && geometry == nil && url.isFileURL {
                         let info = ThumbnailDecoder.imageInfo(for: url, shouldContinue: keepGoing)
                         guard keepGoing() else { throw CancellationError() }
                         geometry = info.dimensions
@@ -719,16 +729,17 @@ public final class ThumbnailPipeline {
                         source: thumbnail?.source ?? .full, bytesRead: thumbnail?.bytesRead ?? 0,
                         sourceDimensions: geometry, metadata: metadata)
                     if !preview.isQuick {
+                        let info = listed?.kind == .video ? VideoPosterStore.shared.cachedInfo(for: url, stamp: before) : nil
                         entry = ThumbnailCache.Entry(url: url, pixelSize: job.edge, image: preview.image,
-                            source: .full, stamp: before,
-                            sourceDimensions: geometry)
+                            source: .full, stamp: before, sourceDimensions: geometry,
+                            videoDuration: info?.hasDuration == true ? info?.duration : nil)
                     }
                     return preview
                 }
             }
             DispatchQueue.main.async {
                 let needed = self.isNeeded(job)
-                self.rowLookups.remove(job)
+                self.diskLookups.remove(job)
                 self.inFlight.remove(job)
                 self.expensiveNetworkJobs.remove(job)
                 let wasNetwork = self.networkJobs.removeValue(forKey: job) != nil
@@ -741,7 +752,7 @@ public final class ThumbnailPipeline {
                     if decodedSource { self.sourceDecodes += 1 }
                     switch result {
                     case .success(let maybePreview):
-                        if lookup != nil && maybePreview == nil { self.rowMisses.insert(job) }
+                        if lookup != nil && maybePreview == nil { self.diskMisses.insert(job) }
                         self.remainingQuickPrefetch.remove(job.index)
                         if let preview = maybePreview {
                             if let decodedVersion {

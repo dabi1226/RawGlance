@@ -103,6 +103,31 @@ public enum MetadataPresenter {
         return Overview(exposure: exposureText(index), rows: rows)
     }
 
+    /// The file information window gets the same units, exposure fractions and
+    /// enumerations as the inspector, even when ExifTool returns numeric tags.
+    public static func fileSpecifications(for metadata: ExifMetadata) -> [(label: String, value: String)] {
+        let index = TagIndex(tags: metadata.tags)
+        let photo = PhotoMetadata(exif: metadata)
+        var rows = [(String, String)]()
+        func append(_ label: String, _ text: String?) {
+            if let text, !text.isEmpty { rows.append((label, text)) }
+        }
+        append(L("尺寸"), summaryImageSize(index))
+        let make = index.text("Make"), model = photo.camera
+        if let make, let model, !model.lowercased().hasPrefix(make.lowercased()) {
+            append(L("相机"), make + " " + model)
+        } else {
+            append(L("相机"), model ?? make)
+        }
+        append(L("镜头"), photo.lens)
+        append(L("曝光"), exposureText(index))
+        if let tag = index.tag("ProfileDescription") ?? index.tag("ColorSpace") {
+            append(L("色彩空间"), displayValue(for: tag, entry: lookup(tag)?.entry, index: index))
+        }
+        append(L("拍摄时间"), index.text("DateTimeOriginal") ?? index.text("CreateDate"))
+        return rows
+    }
+
     private static func exposureText(_ index: TagIndex) -> String {
         var parts: [String] = []
         if let focal = index.number("FocalLength"), focal > 0 {

@@ -15,6 +15,16 @@ private final class TrackedFileURL: NSURL, @unchecked Sendable {
 }
 
 final class BrowsingPathTests: XCTestCase {
+    func testHostedTestsKeepAppCachePreferencesAndPasteboardPrivate() {
+        XCTAssertTrue(BrowserStorage.isTesting)
+        XCTAssertFalse(BrowserStorage.defaults === UserDefaults.standard)
+        XCTAssertNotEqual(AppPreferences.pasteboard.name, NSPasteboard.Name.general)
+        for root in [DirectoryIndexCache.defaultRoot(), ThumbnailCache.defaultRoot()] {
+            XCTAssertEqual(root.deletingLastPathComponent().deletingLastPathComponent().browsingPath,
+                           FileManager.default.temporaryDirectory.browsingPath)
+        }
+    }
+
     func testDirectoryKeysPreserveSpellingAndDirectoryTypeWithoutExistenceChecks() {
         let folder = TrackedFileURL(fileURLWithPath: "/Volumes/RAW//./2024/相册 #1%2F", isDirectory: true)
         let expected = "/Volumes/RAW/2024/相册 #1%2F"

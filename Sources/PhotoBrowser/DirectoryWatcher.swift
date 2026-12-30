@@ -15,6 +15,7 @@ extension URL {
     /// 把剩下的部分接回去——否则掉线后的路径会退回未解析的形状，正好在"判断这块盘是不是我在看的
     /// 那块"时比不中。
     var canonicalFilePath: String {
+        guard isFileURL else { return browsingPath }
         if let resolved = realpath(path, nil) {
             defer { free(resolved) }
             return String(cString: resolved)
@@ -107,7 +108,7 @@ final class DirectoryWatcher {
 
     /// 换目录：主线程只更新目标并抓取当前事件游标，`realpath` 与流启停全部放到后台队列。
     func watch(_ url: URL?) {
-        let target = url?.browsingDirectoryURL
+        let target = url?.isFileURL == true ? url?.browsingDirectoryURL : nil
         stateLock.lock()
         if target == watchedURL, target != nil {
             stateLock.unlock()

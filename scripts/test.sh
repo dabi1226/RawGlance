@@ -24,6 +24,8 @@ APP_SOURCES=("$PROJECT_DIR"/Sources/PhotoBrowser/*.swift)
 TEST_CONTENTS="$RUN_DIR/PhotoBrowserUITests.app/Contents"
 mkdir -p "$TEST_CONTENTS/MacOS" "$TEST_CONTENTS/Resources"
 cp -R "$PROJECT_DIR"/Sources/PhotoBrowserCore/Resources/*.lproj "$TEST_CONTENTS/Resources/"
+cp "$PROJECT_DIR/Sources/PhotoBrowserCore/Resources/SSHLibraryHelper.py" "$TEST_CONTENTS/Resources/"
+cp "$PROJECT_DIR/Sources/PhotoBrowserCore/Resources/SSHOrganizer.py" "$TEST_CONTENTS/Resources/"
 cp "$PROJECT_DIR/Resources/Info.plist" "$TEST_CONTENTS/Info.plist"
 plutil -replace CFBundleIdentifier -string io.github.dabi1226.RawGlance.UITests "$TEST_CONTENTS/Info.plist"
 plutil -replace CFBundleExecutable -string PhotoBrowserUITests "$TEST_CONTENTS/Info.plist"

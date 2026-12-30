@@ -199,6 +199,13 @@ public final class DNGDetail {
 
     public func read(_ item: MediaItem, around visible: CGRect, shouldContinue: () -> Bool) throws -> Patch? {
         guard let region = region(around: visible), shouldContinue() else { return nil }
+        if item.url.isSSHLibrary {
+            guard item.size == sourceLength else { return nil }
+            return try readPatch(region, matches: shouldContinue) { start, end in
+                try SSHLibraryStore.shared.read(item, range: start..<end, needed: shouldContinue)
+            }
+        }
+        guard item.url.isFileURL else { return nil }
         let fd = open(item.url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
         defer { close(fd) }
@@ -211,6 +218,16 @@ public final class DNGDetail {
                 modified: Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec)/1e9, fileID: st.st_ino))
         }
         guard matches() else { return nil }
+        let patch = try readPatch(region, matches: matches) { start, end in
+            try ThumbnailDecoder.readChunked(fd: fd, offset: start, limit: end - start,
+                                             chunkSize: 128 * 1024, shouldContinue: shouldContinue)
+        }
+        guard patch != nil, item.version.matches(ThumbnailCache.stamp(of: item.url)) else { return nil }
+        return patch
+    }
+
+    private func readPatch(_ region: CGRect, matches: () -> Bool,
+                           rowBytes: (Int, Int) throws -> Data) throws -> Patch? {
         let p = primary, x = Int(region.minX)/p.tw, y = Int(region.minY)/p.th
         let cols = (Int(region.width) + p.tw - 1) / p.tw
         let rows = (Int(region.height) + p.th - 1) / p.th
@@ -233,9 +250,8 @@ public final class DNGDetail {
             guard first >= 0, first+cols <= p.tiles.count else { return nil }
             let start = p.tiles[first].lowerBound, end = p.tiles[first+cols-1].upperBound
             guard end - start <= 16 * 1024 * 1024 - bytesRead else { return nil }
-            let row = try ThumbnailDecoder.readChunked(fd: fd, offset: start, limit: end - start,
-                                                       chunkSize: 128 * 1024, shouldContinue: shouldContinue)
-            guard row.count == end - start, shouldContinue() else { return nil }
+            let row = try rowBytes(start, end)
+            guard row.count == end - start, matches() else { return nil }
             for i in 0..<cols {
                 let source = p.tiles[first+i], index = j*cols + i
                 if output.count % 2 != 0 { output.append(0) }
@@ -247,8 +263,7 @@ public final class DNGDetail {
         }
         guard matches(), let image = render(output, width: Int(region.width), height: Int(region.height),
                                           edge: Int(max(region.width, region.height))),
-              image.width == Int(region.width), image.height == Int(region.height), matches(),
-              item.version.matches(ThumbnailCache.stamp(of: item.url)) else { return nil }
+              image.width == Int(region.width), image.height == Int(region.height), matches() else { return nil }
         return Patch(image: image, pixels: region, bytesRead: bytesRead)
     }
 }

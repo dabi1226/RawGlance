@@ -2,19 +2,31 @@
 
 **在 Mac 上直接浏览 NAS 和移动硬盘里的照片与 RAW。** 打开原来的文件夹就能选片，无需先导入图库，也不用把整批照片拷到 Mac 上。
 
-[**下载 RawGlance 1.3.2**](https://github.com/dabi1226/RawGlance/releases/download/v1.3.2/RawGlance-v1.3.2-macOS.zip) · [更新说明](https://github.com/dabi1226/RawGlance/releases/tag/v1.3.2) · [1.3.2 使用指南](https://github.com/dabi1226/RawGlance/blob/v1.3.2/docs/guide.md)
+[**下载 RawGlance 1.4.0**](https://github.com/dabi1226/RawGlance/releases/download/v1.4.0/RawGlance-v1.4.0-macOS.zip) · [更新说明](https://github.com/dabi1226/RawGlance/releases/tag/v1.4.0) · [1.4.0 使用指南](https://github.com/dabi1226/RawGlance/blob/v1.4.0/docs/guide.md)
 
 适用于搭载 Apple 芯片的 Mac，需 macOS 15 或更高版本。
 
-**1.3.2 修复索尼 ARW 预览。** 如果缩略图可见，打开大图却提示格式不正确，建议升级后重新打开。部分 ARW 可直接利用相机写入的全尺寸预览。[检查清晰度](docs/guide.md#检查清晰度) · [一分钟上手](docs/trackpad-check.md)
+**1.4.0 新增 [SSH 远程图库](docs/guide.md#ssh-远程图库)。** 无需挂载 SMB，就能直接在 NAS 上翻看照片、播放视频、挑选并导出原件。功能默认关闭，每个图库默认只读。继续使用访达挂载的共享也无需改动现有设置。
 
-[主分支使用指南](docs/guide.md) · [常见问题](docs/guide.md#常见问题) · [支持范围](docs/guide.md#容量与预览上限) · [性能实测](docs/performance.md)
+[使用指南](docs/guide.md) · [常见问题](docs/guide.md#常见问题) · [支持范围](docs/guide.md#容量与预览上限) · [性能实测](docs/performance.md) · [一分钟上手](docs/trackpad-check.md)
 
 ## 翻到哪儿，先看哪儿
 
 用访达打开 NAS 上的几千张照片，有时网络很快，拖到目录中间却还得对着一排空白图标等。
 
 RawGlance 优先加载眼前这一屏。你往下翻，加载顺序就跟着变。在 NAS 上停下来选片时，照片墙只在附近预读，不会一直读到文件夹末尾。遇到带可用预览的 RAW，它会先读相机存好的预览图，尽量省去从 NAS 传回几十 MB 原片的等待。下次再打开同一个文件夹，还能复用本机缓存的缩略图。
+
+## 用 SSH 直接浏览 NAS
+
+在「设置 → 实验室」开启「SSH 远程图库」，填写 Mac 已信任的 SSH 主机和远程文件夹。NAS 需要支持通过 SSH 运行 Python 3.8 或更新版本。应用在每次连接时临时运行随包提供的助手，无需安装常驻服务。
+
+从侧栏「远程图库」进入，照片墙和列表会显示视频封面和时长。双击视频即可播放，拖动进度条或在上面双指横滑即可定位。视频按需分段读取，可以直接跳到后半段。
+
+只读模式允许把原件导出到 Mac。需要在 NAS 上改名、移动、拷贝或把废片移到可恢复的图库废纸篓时，可以为这个图库[允许文件整理](docs/guide.md#整理-ssh-图库)。只操作选中的项目，同名 RAW、JPG 和 XMP 不会自动联动。
+
+从「位置」进入已挂载的 SMB 共享时，应用沿用 macOS 的文件访问方式，不需要 SSH 或 Python。
+
+## 大文件夹和大图预览
 
 **大目录实测**　在一台 M5 Pro Mac 上打开含 10 万个小 JPEG 的本地文件夹，约 58 毫秒列出首批 2,048 项，约 1.98 秒列完文件名和基本属性。缩略图按浏览位置陆续出现。[测试条件与更多数据](docs/performance.md#大文件夹要等多久)
 
@@ -46,8 +58,8 @@ RawGlance 优先加载眼前这一屏。你往下翻，加载顺序就跟着变�
 
 ## 第一次使用
 
-1. [下载安装包](https://github.com/dabi1226/RawGlance/releases/download/v1.3.2/RawGlance-v1.3.2-macOS.zip)，解压后把 `RawGlance.app` 拖到「应用程序」。升级前请先完成文件操作并退出旧版。当前版本使用临时签名，未经 Apple 公证。若系统拦截，请先核对来源并参阅 [Apple 的说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。
-2. 照片放在 NAS 上时，先用访达连接共享。打开 RawGlance，选择存放照片的文件夹。也可以在访达右键指定照片，选择「打开方式 → RawGlance」直接看大图。
+1. [下载安装包](https://github.com/dabi1226/RawGlance/releases/download/v1.4.0/RawGlance-v1.4.0-macOS.zip)，解压后把 `RawGlance.app` 拖到「应用程序」。升级前请先完成文件操作并退出旧版。当前版本使用临时签名，未经 Apple 公证。若系统拦截，请先核对来源并参阅 [Apple 的说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。
+2. 打开 RawGlance，选择本机或移动硬盘上的照片文件夹。照片放在 NAS 上时，可以通过访达挂载共享，也可以[添加 SSH 图库](docs/guide.md#ssh-远程图库)。
 3. RAW 和 JPG 混在一起时，按文件后缀勾选需要的格式。若相机或镜头筛选中有「待补读」，点击「补读」即可读取剩下的拍摄信息。
 
 浏览和生成预览不会改写原片。移动、重命名和删除会直接操作磁盘上的文件。
@@ -67,7 +79,7 @@ RawGlance 优先加载眼前这一屏。你往下翻，加载顺序就跟着变�
 
 ## 待开发功能
 
-- 同一网络共享更换挂载路径后仍可识别原卷并复用缓存。
+- 同一 SMB 共享更换挂载路径后复用原路径下的缓存。目前 SMB 缓存按实际挂载路径区分。独立 SSH 图库按图库标识区分缓存。
 - 统一不同预览和缩略图任务的源文件读取并发限制。
 - 改进其他设备写入 NAS 后的目录更新。
 - 扩展局部原始像素读取的格式范围。目前支持部分无需旋转、无裁切的分块 DNG 1.7。

@@ -30,14 +30,16 @@ final class SinglePhotoViewController: NSViewController {
     private(set) var seekCountForTesting = 0
     private let prevNavGlass = controlMaterial()
     private let nextNavGlass = controlMaterial()
-    private let prevHotspot = NSButton()
-    private let nextHotspot = NSButton()
+    private let prevHotspot = NavigationHotspot()
+    private let nextHotspot = NavigationHotspot()
     private var hoverHideWork: DispatchWorkItem?
     private var hoverLocationInCanvas: NSPoint?
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
     private var videoTask: Task<Void, Never>?
-    private var videoAsset: AVURLAsset?
+    private var videoMemoryPressure = MemoryPressureLevel.normal
+    private var videoSource: VideoAssetSource?
+    private var videoAsset: AVURLAsset? { videoSource?.asset }
     private var loadDeadline: DispatchWorkItem?
     private var observedTime: Double = 0
     private var previewTolerance: CMTime?
@@ -45,8 +47,10 @@ final class SinglePhotoViewController: NSViewController {
     private static let retiringPlayers = DispatchQueue(label: "RawGlance.retirePlayers", qos: .utility)
     private var movieIdentifierTask: Task<Void, Never>?
     private let livePhoto: LivePhotoPlayback
-    var isPlayingLivePhoto: Bool { livePhoto.isBusy }
+    var isPlayingLivePhoto: Bool { livePhoto.hasPlaybackSurface }
     private var videoItem: MediaItem?
+    private var failedPlayback: MediaItem?
+    private var retryOnReload = false
     private var videoPoster: CGImage?
     private var player: AVPlayer?
     private var playerStatus: NSKeyValueObservation?
@@ -121,7 +125,7 @@ final class SinglePhotoViewController: NSViewController {
         detailWork?.cancel()
         loadDeadline?.cancel()
         videoTask?.cancel()
-        videoAsset?.cancelLoading()
+        videoSource?.cancelLoading()
         movieIdentifierTask?.cancel()
         if let timeObserver { player?.removeTimeObserver(timeObserver) }
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
@@ -217,6 +221,7 @@ final class SinglePhotoViewController: NSViewController {
         canvas.onZoomChanged = { [weak self] in
             guard let self, self.isActive else { return }
             self.refreshLivePhotoAvailability()
+            self.refreshNavigationOverlays()
             self.scheduleResize()
             if self.canvas.detailSource != nil { self.updateDetail() }
             if !self.canvas.isMagnifying { self.reportStatus() }
@@ -256,12 +261,21 @@ final class SinglePhotoViewController: NSViewController {
         return .init(item: item, image: image)
     }
 
+    func pauseForMiniaturization() {
+        livePhoto.stop()
+        videoScrub?.resumeRate = 0
+        player?.pause()
+        updatePlaybackButton()
+    }
+
     func stopMediaPlayback() {
         // The window can be reopened. Keep its visible frame and paused playback
         // position, but discard speculative reads and unfinished media loads.
         canvas.cancelScrolling()
         videoScrub?.resumeRate = 0
         cancelTimeline()
+        videoScrub?.invalidate()
+        videoScrub = nil
         isActive = false
         discardDetail()
         pendingArrival = nil
@@ -274,7 +288,8 @@ final class SinglePhotoViewController: NSViewController {
         pipeline.suspend()
         movieIdentifierTask?.cancel()
         movieIdentifierTask = nil
-        if player == nil { teardownPlayer() }
+        // A retained remote player can continue buffering after the window closes.
+        if player == nil || videoItem?.url.isSSHLibrary == true { teardownPlayer() }
         pendingSeek = nil
         player?.pause()
         updatePlaybackButton()
@@ -703,9 +718,12 @@ final class SinglePhotoViewController: NSViewController {
     private func refreshNavigationOverlays() {
         let hasPrev = session.canStep(-1)
         let hasNext = session.canStep(1)
-        prevHotspot.isHidden = !hasPrev
-        nextHotspot.isHidden = !hasNext
-        guard let point = hoverLocationInCanvas, canvas.bounds.width > 0 else {
+        let magnified = canvas.zoom > 1
+        prevHotspot.isHidden = !hasPrev || magnified
+        nextHotspot.isHidden = !hasNext || magnified
+        prevHotspot.acceptsClick = hoverLocationInCanvas != nil
+        nextHotspot.acceptsClick = hoverLocationInCanvas != nil
+        guard !magnified, let point = hoverLocationInCanvas, canvas.bounds.width > 0 else {
             prevNavGlass.isHidden = true
             nextNavGlass.isHidden = true
             return
@@ -719,6 +737,8 @@ final class SinglePhotoViewController: NSViewController {
     }
 
     private func fadeNavigationOverlays(visible: Bool) {
+        prevHotspot.acceptsClick = visible
+        nextHotspot.acceptsClick = visible
         if visible {
             prevNavGlass.isHidden = !session.canStep(-1)
             nextNavGlass.isHidden = !session.canStep(1)
@@ -885,12 +905,32 @@ final class SinglePhotoViewController: NSViewController {
         progress.setAccessibilityValueDescription(elapsedTime.stringValue + " / " + totalTime.stringValue)
     }
 
+    func setVideoMemoryPressure(_ level: MemoryPressureLevel) {
+        videoMemoryPressure = level
+        videoSource?.setMemoryPressure(level)
+    }
+
+    func preparePlaybackRetry() {
+        retryOnReload = failedPlayback != nil && failedPlayback == session.current
+    }
+
+    @discardableResult
+    func retryPlayback(afterRecoveryOf urls: Set<URL>? = nil) -> Bool {
+        guard isActive, let failed = failedPlayback, failed == session.current,
+              urls?.contains(failed.url) != false, let index = session.selection.first else { return false }
+        videoItem = nil
+        showMedia(item: failed, index: index)
+        return true
+    }
+
     /// 播放当前文件。仍在加载时可用已缓存的海报衔接打开动画。
     private func showMedia(item: MediaItem, index: Int) {
         canvas.isHidden = false
-        guard videoItem != item else { return }
+        guard videoItem != item || (retryOnReload && !session.isLoading && session.loadError == nil) else { return }
         pipeline.suspend(keepingVersionedFrames: true)
         teardownPlayer()
+        failedPlayback = nil
+        retryOnReload = false
         videoItem = item
         displayedURL = nil; displayedIndex = nil; displayedPhoto = nil
         videoPoster = item.isNativelyPlayableVideo ? backdrop(at: index, for: item) : nil
@@ -909,17 +949,26 @@ final class SinglePhotoViewController: NSViewController {
         // The file selection and its cached poster have already changed above.
         let deadline = DispatchWorkItem { [weak self] in
             guard let self, self.videoItem == item else { return }
-            self.showPlaybackFailure(MediaLimits.Limit.timedOut.localizedDescription, for: item)
+            self.showPlaybackFailure(MediaLimits.Limit.timedOut.localizedDescription, for: item,
+                                     error: MediaLimits.Limit.timedOut)
         }
         loadDeadline = deadline
         DispatchQueue.main.asyncAfter(deadline: .now() + (session.volume == .network ? 40 : 20), execute: deadline)
         videoTask = Task { [weak self] in
             do {
                 try await Task.sleep(nanoseconds: 90_000_000)
-                let asset = try await Self.openAsset(item)
+                let source = try await Self.openSource(item)
                 guard !Task.isCancelled, self?.isActive == true,
                       self?.videoItem == item, self?.session.current == item else { return }
-                self?.videoAsset = asset
+                self?.videoSource = source
+                source.setMemoryPressure(self?.videoMemoryPressure ?? .normal)
+                source.onReadFailure { [weak self, weak source] error in
+                    DispatchQueue.main.async {
+                        guard let self, let source, self.videoSource === source, self.isActive else { return }
+                        self.showPlaybackFailure(L("无法播放：") + error.localizedDescription, for: item, error: error)
+                    }
+                }
+                let asset = source.asset
                 let videoTracks = try await asset.loadTracks(withMediaType: .video)
                 var videoTrack: AVAssetTrack?
                 for track in videoTracks {
@@ -932,8 +981,9 @@ final class SinglePhotoViewController: NSViewController {
                 try Task.checkCancellation()
                 // An audio track alone can make AVPlayer report ready and
                 // accept seeks while the video layer never receives pixels.
-                if item.isNativelyPlayableVideo, !videoTracks.isEmpty, videoTrack == nil {
-                    self?.showPlaybackFailure(L("无法解码，请用默认应用打开"), for: item)
+                if item.isNativelyPlayableVideo, !videoTracks.isEmpty || item.url.isSSHLibrary, videoTrack == nil {
+                    let message = item.url.isSSHLibrary ? L("系统无法播放") : L("无法解码，请用默认应用打开")
+                    self?.showPlaybackFailure(source.readError?.localizedDescription ?? message, for: item, error: source.readError)
                     return
                 }
                 var size = CGSize.zero
@@ -946,7 +996,7 @@ final class SinglePhotoViewController: NSViewController {
                 try Task.checkCancellation()
                 let duration = try await asset.load(.duration).seconds
                 try Task.checkCancellation()
-                let player = try await Self.makePlayer(asset: asset, item: item)
+                let player = try await Self.makePlayer(source: source, item: item)
                 guard !Task.isCancelled, let self, self.isActive,
                       self.videoItem == item, self.session.current == item, self.videoAsset === asset else { return }
                 self.previewTolerance = self.session.volume == .network
@@ -966,8 +1016,9 @@ final class SinglePhotoViewController: NSViewController {
                         self.loadDeadline?.cancel()
                         self.loadDeadline = nil
                         guard observed.status == .failed else { return }
-                        self.showPlaybackFailure(observed.error?.localizedDescription ?? L("无法解码，请用默认应用打开"),
-                                                 for: item)
+                        let error = self.videoSource?.readError ?? observed.error
+                        let fallback = item.url.isSSHLibrary ? L("系统无法播放") : L("无法解码，请用默认应用打开")
+                        self.showPlaybackFailure(error?.localizedDescription ?? fallback, for: item, error: error)
                     }
                 }
                 if videoTrack != nil {
@@ -993,7 +1044,7 @@ final class SinglePhotoViewController: NSViewController {
                 self.progress.doubleValue = 0
                 self.totalTime.stringValue = self.progress.isEnabled ? VideoPosterInfo.durationText(of: duration) : "–:––"
                 self.showElapsedTime(0)
-                if autoplay { player.play() }
+                if autoplay, self.view.window?.isMiniaturized != true { player.play() }
                 self.updatePlaybackButton()
                 self.displayedURL = item.url; self.displayedIndex = index
                 self.timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self, weak player] time in
@@ -1017,7 +1068,7 @@ final class SinglePhotoViewController: NSViewController {
                 }
                 self.reportStatus()
                 // MOV identifiers are useful only for a video the user actually opened.
-                if item.url.pathExtension.lowercased() == "mov", self.session.metadata(for: item)?.liveID == nil {
+                if item.url.isFileURL, item.url.pathExtension.lowercased() == "mov", self.session.metadata(for: item)?.liveID == nil {
                     self.movieIdentifierTask = Task { [weak self] in
                         guard let id = try? await LivePhotoPair.movieIdentifier(asset), !Task.isCancelled,
                               let self, self.isActive, self.videoAsset === asset, self.session.current == item else { return }
@@ -1034,29 +1085,40 @@ final class SinglePhotoViewController: NSViewController {
                 }
             } catch {
                 guard !Task.isCancelled, let self, self.videoItem == item else { return }
-                self.showPlaybackFailure(L("无法播放：") + error.localizedDescription, for: item)
+                let reason = self.videoSource?.readError ?? error
+                self.showPlaybackFailure(L("无法播放：") + reason.localizedDescription, for: item, error: reason)
             }
         }
     }
 
-    nonisolated private static func openAsset(_ item: MediaItem) async throws -> AVURLAsset {
+    nonisolated private static func openSource(_ item: MediaItem) async throws -> VideoAssetSource {
         try Task.checkCancellation()
-        guard MediaEnumerator.isRegularFile(item.url) else { throw CocoaError(.fileReadUnknown) }
+        if item.url.isFileURL {
+            guard try await MediaFileWork.read({ _ in MediaEnumerator.isRegularFile(item.url) }) else {
+                throw CocoaError(.fileReadUnknown)
+            }
+        }
         try Task.checkCancellation()
-        return AVURLAsset(url: item.url)
+        return try VideoAssetSource(url: item.url, version: item.version, purpose: .playback)
     }
 
-    nonisolated private static func makePlayer(asset: AVURLAsset, item: MediaItem) async throws -> AVPlayer {
-        guard item.version.matches(ThumbnailCache.stamp(of: item.url)) else { throw CocoaError(.fileReadUnknown) }
+    nonisolated private static func makePlayer(source: VideoAssetSource, item: MediaItem) async throws -> AVPlayer {
+        if item.url.isFileURL {
+            guard try await MediaFileWork.read({ _ in item.version.matches(ThumbnailCache.stamp(of: item.url)) }) else {
+                throw CocoaError(.fileReadUnknown)
+            }
+        }
         try Task.checkCancellation()
-        return AVPlayer(playerItem: AVPlayerItem(asset: asset))
+        return try source.makePlayer()
     }
 
-    private func showPlaybackFailure(_ message: String, for item: MediaItem) {
+    private func showPlaybackFailure(_ message: String, for item: MediaItem, error: Error? = nil) {
         guard videoItem == item, session.current == item else { return }
         teardownPlayer()
-        // Remember the failed selection so a status refresh does not immediately retry it.
+        // A status refresh alone must not retry an unsupported or corrupt file.
         videoItem = item
+        failedPlayback = item
+        if let error { session.networkReadFailed(item.url, error: error) }
         displayedURL = nil
         displayedIndex = nil
         canvas.display(nil, name: item.name)
@@ -1111,18 +1173,19 @@ final class SinglePhotoViewController: NSViewController {
         playerStatus = nil
         videoTask?.cancel(); videoTask = nil
         videoItem = nil; videoPoster = nil
+        failedPlayback = nil; retryOnReload = false
         if let timeObserver { player?.removeTimeObserver(timeObserver) }; timeObserver = nil
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }; endObserver = nil
         player?.pause()
         canvas.detachVideo()
         // Only the view-layer attachment belongs to AppKit. Cancellation and
         // release of the retired player cannot delay the next selection.
-        let old = player, asset = videoAsset
+        let old = player, source = videoSource
         player = nil
-        videoAsset = nil
-        if old != nil || asset != nil {
+        videoSource = nil
+        if old != nil || source != nil {
             Self.retiringPlayers.async {
-                asset?.cancelLoading()
+                source?.cancelLoading()
                 old?.currentItem?.cancelPendingSeeks()
                 old?.replaceCurrentItem(with: nil)
             }
@@ -1134,7 +1197,7 @@ final class SinglePhotoViewController: NSViewController {
     }
 
     func togglePlayback() -> Bool {
-        guard let player else { return false }
+        guard let player else { return retryPlayback() }
         if let videoScrub {
             videoScrub.resumeRate = videoScrub.resumeRate > 0 ? 0 : 1
             updatePlaybackButton()
@@ -1273,12 +1336,30 @@ private final class PlaybackSlider: NSSlider {
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
         mouseTracking = true
-        mouseStart = doubleValue
+        let original = doubleValue
+        mouseStart = original
         super.mouseDown(with: event)
         mouseTracking = false
-        guard mouseStart != nil else { return }
+        guard mouseStart != nil else {
+            // NSSlider may write the mouse-up value after Escape cancelled tracking.
+            doubleValue = original
+            return
+        }
         mouseStart = nil
         sendAction(action, to: target)
+    }
+}
+
+/// Only the visible chevrons have a wider single-click target. The underlying
+/// canvas owns secondary clicks, pressure lookup and double-click sequences.
+private final class NavigationHotspot: NSButton {
+    var acceptsClick = false
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard acceptsClick, let event = NSApp.currentEvent,
+              event.type == .leftMouseDown, event.clickCount == 1,
+              !event.modifierFlags.contains(.control) else { return nil }
+        return super.hitTest(point)
     }
 }
 

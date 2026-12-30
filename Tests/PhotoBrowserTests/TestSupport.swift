@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 import AppKit
 import ImageIO
@@ -72,13 +73,13 @@ class WallTestCase: XCTestCase {
         context.draw(image, in: CGRect(x: -CGFloat(column * side), y: -CGFloat(row * side),
                                        width: CGFloat(image.width), height: CGFloat(image.height)))
         guard let data = context.data else { return nil }
-        let bytes = data.bindMemory(to: UInt8.self, capacity: side * side * 4)
+        let bytes = data.bindMemory(to: UInt8.self, capacity: context.bytesPerRow * side)
         var totals = (0.0, 0.0, 0.0)
         var count = 0.0
         // 只看中心区域，避开边缘插值。
         for y in (side / 4)..<(side * 3 / 4) {
             for x in (side / 4)..<(side * 3 / 4) {
-                let offset = (y * side + x) * 4
+                let offset = y * context.bytesPerRow + x * 4
                 totals.0 += Double(bytes[offset])
                 totals.1 += Double(bytes[offset + 1])
                 totals.2 += Double(bytes[offset + 2])
@@ -98,5 +99,63 @@ class WallTestCase: XCTestCase {
             RunLoop.main.run(until: Date().addingTimeInterval(0.02))
         }
         return condition()
+    }
+}
+
+/// Real libraries are opt-in. Do not probe a disconnected share during ordinary tests.
+func cameraFixtureFolder(_ variable: String = "RAWGLANCE_CAMERA_SAMPLES") throws -> URL {
+    guard let path = ProcessInfo.processInfo.environment[variable], path.hasPrefix("/") else {
+        throw XCTSkip("真实素材未配置，请设置 \(variable) 为绝对目录路径")
+    }
+    let folder = URL(fileURLWithPath: path, isDirectory: true)
+    var directory: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: path, isDirectory: &directory), directory.boolValue else {
+        throw CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: path])
+    }
+    return folder
+}
+
+extension WallTestCase {
+    /// A real, tiny H.264 clip: the video paths must be exercised against a file AVFoundation can
+    /// actually open, not a stub with the right extension.
+    @discardableResult
+    func makeVideo(in folder: URL? = nil, named name: String, seconds: Int,
+                           size: CGSize = CGSize(width: 320, height: 180)) throws -> URL {
+        let directory = folder ?? root!
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent(name)
+        try? FileManager.default.removeItem(at: url)
+        let writer = try AVAssetWriter(outputURL: url, fileType: name.hasSuffix(".mp4") ? .mp4 : .mov)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: Int(size.width), AVVideoHeightKey: Int(size.height)
+        ])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input,
+            sourcePixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32ARGB,
+                                          kCVPixelBufferWidthKey as String: Int(size.width),
+                                          kCVPixelBufferHeightKey as String: Int(size.height)])
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        let frames = seconds * 12
+        for frame in 0..<frames {
+            XCTAssertTrue(spin { input.isReadyForMoreMediaData })
+            var buffer: CVPixelBuffer?
+            XCTAssertEqual(CVPixelBufferPoolCreatePixelBuffer(nil, try XCTUnwrap(adaptor.pixelBufferPool), &buffer),
+                           kCVReturnSuccess)
+            let pixels = try XCTUnwrap(buffer)
+            CVPixelBufferLockBaseAddress(pixels, [])
+            // 每一帧颜色不同，这样"取到的是哪一帧"也能看出来。
+            memset(CVPixelBufferGetBaseAddress(pixels), Int32(40 + frame * 200 / max(1, frames)),
+                   CVPixelBufferGetDataSize(pixels))
+            CVPixelBufferUnlockBaseAddress(pixels, [])
+            XCTAssertTrue(adaptor.append(pixels, withPresentationTime: CMTime(value: Int64(frame), timescale: 12)))
+        }
+        input.markAsFinished()
+        let done = expectation(description: "video fixture encoded")
+        writer.finishWriting { done.fulfill() }
+        wait(for: [done], timeout: 30)
+        XCTAssertEqual(writer.status, .completed)
+        return url
     }
 }
